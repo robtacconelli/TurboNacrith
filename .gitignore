@@ -3,3 +3,5 @@
 # golden originals are committed whatever their extension
 !tests/golden/**
 /bench-results
+# the packed preview is rebuilt by scripts/package-windows.sh
+/dist/*.zip
