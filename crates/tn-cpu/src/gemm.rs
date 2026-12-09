@@ -128,6 +128,15 @@ pub fn have_avx2() -> bool {
 /// SIMD path: x16 [n,k] i16, w8 [m,k] i8 (sign-extended on the fly) (k % 16 == 0, k <= 2048,
 /// m % 4 == 0) -> acc [n,m]. Each i32 lane sums k/16 vpmaddwd pairs (|pair| <= 2^23): exact.
 pub fn gemm_simd(x16: &[i16], w16: &[i8], n: usize, m: usize, k: usize, acc: &mut [i64]) {
+    let p = SendPtr(acc.as_mut_ptr());
+    let p = &p;
+    // SAFETY: every (r, j) is written by exactly one task
+    gemm_simd_sink(x16, w16, n, m, k, &|r, j, v| unsafe { *p.0.add(r * m + j) = v });
+}
+
+/// `gemm_simd` handing each exact sum to `sink(r, j, acc)` (called once per output, from the
+/// worker that computed it), so an epilogue can be fused without an n x m i64 buffer.
+pub fn gemm_simd_sink<S: Fn(usize, usize, i64) + Sync>(x16: &[i16], w16: &[i8], n: usize, m: usize, k: usize, sink: &S) {
     assert!(k % 16 == 0 && m % 4 == 0 && k <= 2048);
     let avx2 = have_avx2();
     // blocks: rows of 64, columns of 64 (weights block = 64*k*2 bytes, stays in L2)
@@ -135,8 +144,6 @@ pub fn gemm_simd(x16: &[i16], w16: &[i8], n: usize, m: usize, k: usize, acc: &mu
     let cb = if n <= 8 { 16 } else { 64 };
     let nrb = n.div_ceil(rb);
     let ncb = m.div_ceil(cb);
-    let p = SendPtr(acc.as_mut_ptr());
-    let p = &p;
     (0..nrb * ncb).into_par_iter().for_each(|t| {
         let (bi, bj) = (t % nrb, t / nrb);
         let (r0, r1) = (bi * rb, ((bi + 1) * rb).min(n));
@@ -154,7 +161,7 @@ pub fn gemm_simd(x16: &[i16], w16: &[i8], n: usize, m: usize, k: usize, acc: &mu
                     };
                     for rr in 0..2 {
                         for c in 0..4 {
-                            unsafe { *p.0.add((r + rr) * m + j + c) = o[rr][c] };
+                            sink(r + rr, j + c, o[rr][c]);
                         }
                     }
                     r += 2;
@@ -172,7 +179,7 @@ pub fn gemm_simd(x16: &[i16], w16: &[i8], n: usize, m: usize, k: usize, acc: &mu
                         }
                     }
                     for c in 0..4 {
-                        unsafe { *p.0.add(r * m + j + c) = o[c] };
+                        sink(r, j + c, o[c]);
                     }
                     r += 1;
                 }

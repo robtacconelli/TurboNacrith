@@ -144,19 +144,33 @@ alice29.txt, wall time of the `tn` command including about 2 s of model load, RT
 
 enwik8 first 1 MB on the GPU: compress 55 to 70 s; decompress 4m44s with 8 streams, 2m16s with 32, 1m28s with 64.
 
-## Speed (numerics-1, 2026-12-09)
+## Speed (numerics-1, 2026-12-09, after the first kernel pass)
 
-Hardware: RTX 5060 through wgpu/Vulkan, and a Ryzen 7 5700 with 16 threads. Decode reads back the full logit row every step,
-with context 1024. Prefill uses batch 1024 and window 2048 + 4 sinks. Raw logs and details are in the research notebook.
+Hardware: an RTX 5060 through wgpu/Vulkan. Decode uses context 1024 and `forward_cdf`: the 2^24 CDF and the coder query
+run on the device, so only 3 integers per stream are read back. Prefill reads 8192 positions in batches of 1024, with window
+2048 + 4 sinks. Everything was timed under the GPU lock. Numbers are the median of 3 repeats; rare 1.7x outliers are
+probably GPU clock states. Raw logs are in turbonacrith-research/raw/2026-12-09_rust-gpu-speed/.
 
-| | GPU att8 | GPU att16 | CPU att8 | CUDA engine (reference) |
+| | GPU att8 | GPU att16 | first version (att8) | CUDA float engine (target) |
 |---|---|---|---|---|
-| prefill tok/s | 1654 | 1389 | 315 | ~12,000 (alice in ~3.5 s) |
-| decode N=1, ms/token | 9.17 | 12.08 | 12.9 | 1.26 |
-| decode N=8 | 1.69 | 2.09 | 3.78 | |
-| decode N=16 | 1.09 | 1.19 | 3.31 | |
-| decode N=32 | 0.92 | 0.97 | 3.28 | |
-| decode N=64 | 0.78 | 0.83 | 3.44 | ~0.27 at N=48 |
+| prefill tok/s | 5,920 | 3,730 | 1,654 | ~12,000 |
+| decode N=1, ms/token | 4.2-5.4 | 4.2-4.7 | 9.17 | 1.26 |
+| decode N=8 | 0.95 | 0.88 | 1.69 | |
+| decode N=16 | 0.59 | 0.59 | 1.09 | |
+| decode N=32 | 0.41 | 0.47 | 0.92 | |
+| decode N=48 | 0.32 | 0.36 | | 0.27 |
+| decode N=64 | 0.27 | 0.32 | 0.78 | |
+| decode N=128 | 0.19 | | | 0.09 |
 
-KV cache per stream (window 2048): att8 25.1 MB, att16 48.7 MB. These WGSL kernels are first versions: simple GEMM,
-one workgroup per (row, head) for attention, and about 270 dispatches per step. They are far from what the hardware can do.
+What changed:
+- Split attention: one workgroup per (row, KV group, 128-key chunk), so the 3 query heads share each K/V load.
+- A GEMV kernel for up to 16 rows, and a generated register-tiled 64x64 dot4 GEMM above that.
+- The on-device CDF.
+- Thread counts tuned per batch size.
+
+Single-stream decode is latency-bound. Each step is about 360 dependent dispatches of about 10 us each: 12 per layer plus
+the head. WGSL has no grid-wide synchronisation, so the CUDA-style persistent kernel is not possible. Fusing RMSNorm into
+the GEMV prologue (TN_FUSE_MAX) saved the dispatches but cost the same time in redundant work, so it is off by default.
+CPU numbers are unchanged from the first version (315 tok/s prefill, 12.9 ms/token at N=1).
+
+KV cache per stream (window 2048): att8 25.1 MB, att16 48.7 MB.
