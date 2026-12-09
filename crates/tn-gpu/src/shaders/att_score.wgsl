@@ -29,11 +29,11 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         if (j < ks.nsk) {
             // sink: rotate the pre-RoPE K to position lo - nsk + j and quantize (= a fresh key)
             let sb = (((p.layer * p.seqs + row.seq) * p.sinks + j) * NKV + g) * 64u;
-            let e = ks.lo - ks.nsk + j;
+            let ro = (r * (1u + p.sinks) + 1u + j) * 64u;   // RoPE row of position lo - nsk + j
             var kt: array<i32, 64>;
             var amax = 0u;
             for (var i = 0u; i < 32u; i++) {
-                let rr = rope_pair(ksink[sb + i], ksink[sb + i + 32u], rope[e * 64u + 2u * i], rope[e * 64u + 2u * i + 1u]);
+                let rr = rope_pair(ksink[sb + i], ksink[sb + i + 32u], rope[ro + 2u * i], rope[ro + 2u * i + 1u]);
                 kt[i] = rr.x;
                 kt[i + 32u] = rr.y;
                 amax = max(amax, max(uabs(rr.x), uabs(rr.y)));

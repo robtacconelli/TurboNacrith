@@ -13,7 +13,20 @@ pub struct Tables {
     pub silu: Vec<i32>,
     /// RoPE: [pos][32] interleaved (cos, sin), round(2^14 * .)
     pub rope: Vec<i32>,
+    /// positions with a precomputed row; any position works (`rope_at` computes the rest)
     pub rope_max_pos: usize,
+    inv_freq: Vec<f64>,
+}
+
+/// One RoPE row: 32 interleaved (cos, sin) pairs at Q14.
+pub type RopeRow = [i32; 64];
+
+fn rope_row_of(p: usize, inv_freq: &[f64], out: &mut [i32]) {
+    for (i, &f) in inv_freq.iter().enumerate() {
+        let (s, c) = sincos(p as f64 * f);
+        out[2 * i] = round_ha(16384.0 * c) as i32;
+        out[2 * i + 1] = round_ha(16384.0 * s) as i32;
+    }
 }
 
 const LN2: f64 = std::f64::consts::LN_2;
@@ -32,19 +45,23 @@ impl Tables {
         let half = head_dim / 2;
         let lt = ln(theta);
         let inv_freq: Vec<f64> = (0..half).map(|i| exp(-((2 * i) as f64 / head_dim as f64) * lt)).collect();
-        let mut rope = Vec::with_capacity(rope_max_pos * half * 2);
-        for p in 0..rope_max_pos {
-            for &f in &inv_freq {
-                let (s, c) = sincos(p as f64 * f);
-                rope.push(round_ha(16384.0 * c) as i32);
-                rope.push(round_ha(16384.0 * s) as i32);
-            }
+        let mut rope = vec![0i32; rope_max_pos * half * 2];
+        for (p, r) in rope.chunks_exact_mut(half * 2).enumerate() {
+            rope_row_of(p, &inv_freq, r);
         }
-        Tables { att_exp2, voc_exp2, log2, silu, rope, rope_max_pos }
+        Tables { att_exp2, voc_exp2, log2, silu, rope, rope_max_pos, inv_freq }
     }
 
-    pub fn rope_row(&self, pos: usize) -> &[i32] {
-        &self.rope[pos * 64..pos * 64 + 64]
+    /// RoPE row of any position: round_ha(2^14 * (cos, sin)(pos * inv_freq_i)) with the
+    /// deterministic sincos; positions are not bounded by the precomputed table.
+    pub fn rope_at(&self, pos: usize) -> RopeRow {
+        let mut r = [0i32; 64];
+        if pos < self.rope_max_pos {
+            r.copy_from_slice(&self.rope[pos * 64..pos * 64 + 64]);
+        } else {
+            rope_row_of(pos, &self.inv_freq, &mut r);
+        }
+        r
     }
 
     pub fn hash(&self) -> u64 {

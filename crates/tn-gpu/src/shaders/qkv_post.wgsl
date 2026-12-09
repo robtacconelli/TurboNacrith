@@ -35,7 +35,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         sa[c] = x;
         workgroupBarrier();
         let i = c % 32u;
-        let rr = rope_pair(sa[i], sa[i + 32u], rope[row.pos * 64u + 2u * i], rope[row.pos * 64u + 2u * i + 1u]);
+        let rr = rope_pair(sa[i], sa[i + 32u], rope[r * (1u + p.sinks) * 64u + 2u * i], rope[r * (1u + p.sinks) * 64u + 2u * i + 1u]);
         let t = select(rr.x, rr.y, c >= 32u);
         let tmax = wg_max_u(c, uabs(t));
         var q = 0;

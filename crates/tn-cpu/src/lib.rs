@@ -186,7 +186,7 @@ impl CpuBackend {
         let cap = self.cap;
         let ns = self.opts.sinks;
         for r in rows {
-            if r.seq as usize >= self.opts.max_seqs || r.pos as usize >= m.tables.rope_max_pos {
+            if r.seq as usize >= self.opts.max_seqs {
                 bail!("row out of range: {r:?}");
             }
         }
@@ -267,7 +267,7 @@ impl CpuBackend {
                 qq.par_chunks_mut(qd).zip(qs.par_chunks_mut(nh)).enumerate().for_each(|(r, (qo, so))| {
                     let row = rows[r];
                     let yr = &y[r * qkvd..(r + 1) * qkvd];
-                    let rope = m.tables.rope_row(row.pos as usize);
+                    let rope = &m.tables.rope_at(row.pos as usize);
                     let mut kq = [0i16; 64];
                     for hh in 0..nh {
                         so[hh] = key_from_q16(&yr[hh * 64..hh * 64 + 64], rope, att16, consts, &mut kq);
@@ -321,11 +321,11 @@ impl CpuBackend {
                         let so = (l * ns + i) * nkv + g;
                         let x = &s.sk[so * 64..so * 64 + 64];
                         if !rule_b {
-                            sk.1 = key_from_q16(x, m.tables.rope_row(lo - nsk + i), att16, consts, &mut sk.0);
+                            sk.1 = key_from_q16(x, &m.tables.rope_at(lo - nsk + i), att16, consts, &mut sk.0);
                         } else {
                             // rotate the quantized key by (lo - nsk) and re-quantize
                             let mut t = [0i32; 64];
-                            let cs = m.tables.rope_row(lo - nsk);
+                            let cs = m.tables.rope_at(lo - nsk);
                             for j in 0..32 {
                                 let (a, b) = (x[j], x[j + 32]);
                                 t[j] = a * cs[2 * j] - b * cs[2 * j + 1];
