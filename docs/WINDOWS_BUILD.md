@@ -151,6 +151,37 @@ driver, so the compiled code is tested; Windows itself (kernel, file system, dri
   window when `tn.exe` is double-clicked.
 - Speed. Nothing was timed here.
 
+## Finding where a GPU device stops (DirectX 12 in particular)
+
+First real Windows result (Intel Iris Plus, integrated): the Vulkan entry works and its files
+are byte-identical to Linux; the DirectX 12 entry of the same chip stays at "measuring this
+device" with no error. To see the stage at which it stops, run `tn.exe` in a terminal:
+
+    set TN_BACKENDS=dx12
+    tn.exe devices --speed --verbose
+
+- `TN_BACKENDS` (comma list of `vulkan`, `dx12`, `metal`, `gl`) restricts the graphics APIs
+  whose adapters are listed (default: Vulkan, Metal, DirectX 12). This renumbers `gpu#<n>`.
+- `--verbose` (or `TN_GPU_VERBOSE=1` for the GUI) prints each stage to stderr with the
+  elapsed time: instance, adapter enumeration, the adapter chosen, device creation, each
+  kernel (WGSL check, then pipeline creation; on DirectX 12 the HLSL compiler runs inside
+  pipeline creation), buffers, and the first forward pass per batch size. The last line
+  printed shows where the device stopped.
+- HLSL compiler: our x86_64-pc-windows-gnu build has no `static-dxc`: wgpu 31 pulls in
+  `mach-dxcompiler-rs` only for `target_env = "msvc"`. wgpu's default (`Auto`) therefore
+  loads `dxcompiler.dll` if Windows finds it (the exe's folder first), and otherwise uses FXC
+  (`d3dcompiler_47.dll`). FXC is known to be very slow on large compute shaders with loops.
+  To compare the compilers without rebuilding (`WGPU_DX12_COMPILER` and `WGPU_DEBUG` are read
+  by wgpu):
+  - `set WGPU_DX12_COMPILER=fxc`: force FXC;
+  - `set WGPU_DX12_COMPILER=dxc` with `dxcompiler.dll` (DXC release 1.8.2502 or newer, x64)
+    placed next to `tn.exe`: use DXC;
+  - `set WGPU_DEBUG=1` with FXC: wgpu passes `D3DCOMPILE_SKIP_OPTIMIZATION`, which shows
+    whether FXC's optimizer is the slow part. The integer results must not change; check
+    with `tn.exe golden check` before trusting such a device.
+- Wine is no substitute here. With vkd3d, `request_device` already fails while wgpu compiles
+  one of its own internal shaders ("Parent device is lost"), before any of ours.
+
 ## What a native MSVC build in GitHub Actions would add
 
 - A `windows-latest` runner builds `x86_64-pc-windows-msvc` and **runs the test suite on

@@ -328,6 +328,7 @@ pub fn shader_header(m: Option<&QModel>, native_dot: bool, att16: bool) -> Strin
 
 pub fn build(gpu: &Gpu, header: &str, body: &str, label: &str, binds: &[(u32, B)]) -> Kernel {
     let src = format!("{header}\n{COMMON}\n{BINDINGS}\n{REDUCE}\n{body}");
+    let t0 = std::time::Instant::now();
     let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.clone().into()) });
     let _ = pollster::block_on(scope.pop());
@@ -362,6 +363,9 @@ pub fn build(gpu: &Gpu, header: &str, body: &str, label: &str, binds: &[(u32, B)
         .collect();
     let layout = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &entries });
     let pl = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+    // the backend's shader compiler (SPIR-V, HLSL -> FXC/DXC, MSL) runs in create_compute_pipeline
+    crate::stage(format_args!("kernel {label}: WGSL checked in {:.3} s; creating the pipeline", t0.elapsed().as_secs_f64()));
+    let t1 = std::time::Instant::now();
     let pipeline = gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(label),
         layout: Some(&pl),
@@ -370,6 +374,7 @@ pub fn build(gpu: &Gpu, header: &str, body: &str, label: &str, binds: &[(u32, B)
         compilation_options: Default::default(),
         cache: None,
     });
+    crate::stage(format_args!("kernel {label}: pipeline created in {:.3} s", t1.elapsed().as_secs_f64()));
     Kernel { pipeline, layout, bindings: binds.iter().map(|b| b.0).collect() }
 }
 

@@ -21,14 +21,51 @@ fn maxch() -> usize {
     W_MAX / kernels::att_ch()
 }
 
+/// Graphics APIs whose adapters are offered: env `TN_BACKENDS` (comma list of vulkan, dx12,
+/// metal, gl), else the primary ones (Vulkan, Metal, DirectX 12). For diagnosis: on Windows
+/// each card is listed once per API, and `TN_BACKENDS=dx12` or `=vulkan` keeps one of them.
+/// Changing it renumbers the `#n` adapter indices.
+pub fn backends() -> wgpu::Backends {
+    static B: std::sync::OnceLock<wgpu::Backends> = std::sync::OnceLock::new();
+    *B.get_or_init(|| match std::env::var("TN_BACKENDS") {
+        Ok(v) if !wgpu::Backends::from_comma_list(&v).is_empty() => wgpu::Backends::from_comma_list(&v),
+        _ => wgpu::Backends::PRIMARY,
+    })
+}
+
+static VERBOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Print each stage of device and engine setup (adapter, device, every pipeline, buffers, the
+/// first forward pass) with the elapsed time on stderr. Also on with env `TN_GPU_VERBOSE=1`.
+pub fn set_verbose(on: bool) {
+    VERBOSE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn verbose() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    VERBOSE.load(std::sync::atomic::Ordering::Relaxed) || *ENV.get_or_init(|| std::env::var_os("TN_GPU_VERBOSE").is_some_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// One line of the verbose stage log: seconds since the first line of this process.
+pub(crate) fn stage(msg: std::fmt::Arguments) {
+    if verbose() {
+        static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let t = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
+        eprintln!("[gpu {t:8.3} s] {msg}");
+    }
+}
+
 /// One wgpu Instance per process, shared by every Gpu: creating many instances (one per device)
 /// made the NVIDIA Vulkan adapter disappear from enumeration after ~15 devices.
 fn instance() -> wgpu::Instance {
     static INST: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
     INST.get_or_init(|| {
+        stage(format_args!("creating the wgpu instance, backends {:?}", backends()));
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-        desc.backends = wgpu::Backends::PRIMARY;
-        wgpu::Instance::new(desc)
+        desc.backends = backends();
+        let inst = wgpu::Instance::new(desc);
+        stage(format_args!("instance ready"));
+        inst
     })
     .clone()
 }
@@ -36,12 +73,12 @@ fn instance() -> wgpu::Instance {
 /// Every adapter wgpu offers (name, backend, device type, driver), in enumeration order.
 pub fn adapter_infos() -> Vec<wgpu::AdapterInfo> {
     let inst = instance();
-    pollster::block_on(inst.enumerate_adapters(wgpu::Backends::PRIMARY)).iter().map(|a| a.get_info()).collect()
+    pollster::block_on(inst.enumerate_adapters(backends())).iter().map(|a| a.get_info()).collect()
 }
 
 pub fn list_adapters() -> Vec<String> {
     let inst = instance();
-    let ads = pollster::block_on(inst.enumerate_adapters(wgpu::Backends::PRIMARY));
+    let ads = pollster::block_on(inst.enumerate_adapters(backends()));
     let lf = inst.wgsl_language_features();
     ads.iter()
         .map(|a| {
@@ -112,7 +149,8 @@ impl Gpu {
     /// CPU implementation.
     pub fn new(filter: &str, force_manual_dot: bool) -> Result<Gpu> {
         let inst = instance();
-        let ads = pollster::block_on(inst.enumerate_adapters(wgpu::Backends::PRIMARY));
+        let ads = pollster::block_on(inst.enumerate_adapters(backends()));
+        stage(format_args!("{} adapter(s) enumerated", ads.len()));
         let f = filter.to_lowercase();
         // `#n`: the n-th adapter of the enumeration (`adapter_infos` order), for machines where
         // one card is listed under two APIs or two cards share a name
@@ -130,6 +168,10 @@ impl Gpu {
         let adapter = cands.into_iter().next().ok_or_else(|| GpuError::NoAdapter(filter.to_string()))?;
         let info = adapter.get_info();
         let limits = adapter.limits();
+        stage(format_args!(
+            "adapter '{}' ({:?}, {:?}, driver {} {}); requesting the device",
+            info.name, info.backend, info.device_type, info.driver, info.driver_info
+        ));
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("tn"),
             required_features: if std::env::var_os("TN_GPU_PROF").is_some() { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() },
@@ -140,6 +182,7 @@ impl Gpu {
             default_queue: Default::default(),
         }))
         .context("request_device")?;
+        stage(format_args!("device ready"));
         let lf = inst.wgsl_language_features();
         let native_dot = !force_manual_dot && lf.contains(wgpu::WgslLanguageFeatures::Packed4x8IntegerDotProduct);
         // Record device errors instead of letting wgpu's default handler panic.
@@ -344,6 +387,8 @@ pub struct GpuBackend {
     /// host recording ~360 dispatches, and the device starts on the first chunk meanwhile.
     pub submit_chunk: usize,
     pub submit_rows_max: usize,
+    /// row counts already run once (verbose stage log)
+    seen_rows: Vec<usize>,
 }
 
 impl GpuBackend {
@@ -353,6 +398,7 @@ impl GpuBackend {
         }
         let gpu = Gpu::new(filter, manual_dot)?;
         let c = &m.cfg;
+        stage(format_args!("compiling the kernels ({})", gpu.name()));
         let k = Kernels::new(&gpu, &m, opts.att16)?;
         let cap = opts.window + opts.max_batch;
         let nmax = opts.max_batch.max(opts.max_seqs);
@@ -492,7 +538,8 @@ impl GpuBackend {
         };
         // buffer allocation failures (out of memory) are reported here, not by a panic
         gpu.check()?;
-        Ok(GpuBackend { gpu, m, opts, k, act, embed_bg, layers, normf, head, cdf_bg, rope, prof, _keep: keep, submit_chunk: std::env::var("TN_SUBMIT_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(60), submit_rows_max: std::env::var("TN_SUBMIT_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(64), fuse_max: std::env::var("TN_FUSE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(4), gemv_max: std::env::var("TN_GEMV_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16), small_max: std::env::var("TN_SMALL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16) })
+        stage(format_args!("engine ready: {} MB of buffers, {} rows per call, {} sequences", gpu.allocated_bytes() >> 20, opts.max_batch, opts.max_seqs));
+        Ok(GpuBackend { gpu, m, opts, k, act, embed_bg, layers, normf, head, cdf_bg, rope, prof, _keep: keep, seen_rows: Vec::new(), submit_chunk: std::env::var("TN_SUBMIT_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(60), submit_rows_max: std::env::var("TN_SUBMIT_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(64), fuse_max: std::env::var("TN_FUSE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(4), gemv_max: std::env::var("TN_GEMV_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16), small_max: std::env::var("TN_SMALL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16) })
     }
 
     fn gemm<'a>(&'a self, d: &mut Vec<Disp<'a>>, name: &'static str, g: &'a GemmCall, n: usize) {
@@ -561,6 +608,11 @@ impl GpuBackend {
     /// Record, submit and wait for one forward pass; optionally read back the logits (Q.16).
     fn run(&mut self, rows: &[Row], read: Out) -> Result<Option<Vec<u8>>> {
         let n = rows.len();
+        // verbose: time the first call of each row count (drivers may finish compiling here)
+        let first = (verbose() && !self.seen_rows.contains(&n)).then(|| {
+            stage(format_args!("first forward pass with {n} row(s): submitting"));
+            std::time::Instant::now()
+        });
         let c = &self.m.cfg;
         let words: Vec<u32> = rows.iter().flat_map(|r| [r.seq, r.pos, r.token]).collect();
         self.gpu.queue.write_buffer(&self.act.rows, 0, bytemuck::cast_slice(&words));
@@ -647,6 +699,10 @@ impl GpuBackend {
             self.gpu.wait()?;
             None
         };
+        if let Some(t) = first {
+            stage(format_args!("first forward pass with {n} row(s): done in {:.3} s", t.elapsed().as_secs_f64()));
+            self.seen_rows.push(n);
+        }
         if self.prof.is_some() {
             let p = self.prof.as_ref().unwrap();
             let bytes = self.gpu.read(&p.resolve, (names.len() * 16) as u64, None)?;

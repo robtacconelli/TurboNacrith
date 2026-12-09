@@ -90,6 +90,10 @@ enum Cmd {
         /// measure each device for a few seconds (compression rate, decoding step time)
         #[arg(long)]
         speed: bool,
+        /// print each stage of the GPU setup with its elapsed time on stderr (adapter, device,
+        /// every kernel pipeline, buffers, first forward pass): shows where a device stops
+        #[arg(long)]
+        verbose: bool,
     },
     /// List wgpu adapters
     Adapters,
@@ -193,7 +197,8 @@ fn run() -> Result<()> {
         Cmd::Bench { what: bench::BenchCmd::Codec { file, stream_counts, device, decode_device, codec, no_decode, save } } => {
             return codec_cmd::bench(cli.model_dir, &file, &stream_counts, &device, decode_device.as_deref(), &codec, no_decode, save.as_deref())
         }
-        Cmd::Devices { speed } => {
+        Cmd::Devices { speed, verbose } => {
+            tn_gpu::set_verbose(verbose);
             for d in tn_runtime::devices() {
                 println!("{:<34} {:<8} {:<13} {}", d.id, d.backend, format!("{:?}", d.kind), d.detail);
                 if speed && d.id != "auto" {
