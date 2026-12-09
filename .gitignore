@@ -2,3 +2,5 @@
 *.bin
 # golden originals are committed whatever their extension
 !tests/golden/**
+# the packed preview is rebuilt by scripts/package-windows.sh
+/dist/*.zip
