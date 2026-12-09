@@ -45,7 +45,7 @@ pub enum BenchCmd {
         #[arg(long, default_value_t = 4)]
         sinks: usize,
         /// read the log-prob rows back each step (a real decoder needs them)
-        #[arg(long, default_value_t = true)]
+        #[arg(long, action = clap::ArgAction::Set, default_value_t = true)]
         readback: bool,
     },
 }

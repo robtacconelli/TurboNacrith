@@ -199,8 +199,8 @@ fn ref_gemm(x: &X, xs: &[Dy], w: &[i8], ws: &[Dy], n: usize, m: usize, k: usize,
     match (x, simd) {
         (X::A8(v), false) => gemm::gemm_scalar(v, w, n, m, k, &mut acc),
         (X::A16(v), false) => gemm::gemm_scalar(v, w, n, m, k, &mut acc),
-        (X::A8(v), true) => gemm::gemm_simd(&gemm::widen(v), &gemm::widen(w), n, m, k, &mut acc),
-        (X::A16(v), true) => gemm::gemm_simd(v, &gemm::widen(w), n, m, k, &mut acc),
+        (X::A8(v), true) => gemm::gemm_simd(&gemm::widen(v), w, n, m, k, &mut acc),
+        (X::A16(v), true) => gemm::gemm_simd(v, w, n, m, k, &mut acc),
     }
     (0..n * m).map(|i| ints::apply64(acc[i], xs[i / m].mul(ws[i % m]), f)).collect()
 }

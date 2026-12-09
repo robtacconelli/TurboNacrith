@@ -32,8 +32,7 @@ pub struct CpuBackend {
     opts: BackendOpts,
     cap: usize,
     kv: Vec<Option<SeqKv>>,
-    /// widened weights for the SIMD path: per layer [qkv, o, gu, d], then head
-    w16: Vec<Vec<i16>>,
+    pool: Arc<rayon::ThreadPool>,
 }
 
 /// Raw pointer wrapper for disjoint parallel writes.
@@ -44,25 +43,17 @@ unsafe impl<T> Sync for P<T> {}
 
 impl CpuBackend {
     pub fn new(m: Arc<QModel>, kernel: Kernel, opts: BackendOpts) -> CpuBackend {
-        let mut w16 = Vec::new();
-        if kernel == Kernel::Simd {
-            for l in &m.layers {
-                for w in [&l.wqkv, &l.wo, &l.wgu, &l.wd] {
-                    w16.push(gemm::widen(&w.q));
-                }
-            }
-            w16.push(gemm::widen(&m.emb.q));
-        }
         let cap = opts.window + opts.max_batch;
-        CpuBackend { kv: (0..opts.max_seqs).map(|_| None).collect(), m, kernel, opts, cap, w16 }
+        let pool = Arc::new(rayon::ThreadPoolBuilder::new().build().expect("thread pool"));
+        CpuBackend { kv: (0..opts.max_seqs).map(|_| None).collect(), m, kernel, opts, cap, pool }
     }
 
     /// Exact W8A16 product: int16 activations x int8 weights -> i64
-    fn matmul(&self, x: &[i16], n: usize, w: &QMat, widx: usize, acc: &mut Vec<i64>) {
+    fn matmul(&self, x: &[i16], n: usize, w: &QMat, _widx: usize, acc: &mut Vec<i64>) {
         acc.resize(n * w.n, 0);
         match self.kernel {
             Kernel::Scalar => gemm::gemm_scalar(&x[..n * w.k], &w.q, n, w.n, w.k, acc),
-            Kernel::Simd => gemm::gemm_simd(&x[..n * w.k], &self.w16[widx], n, w.n, w.k, acc),
+            Kernel::Simd => gemm::gemm_simd(&x[..n * w.k], &w.q, n, w.n, w.k, acc),
         }
     }
 }
@@ -102,7 +93,7 @@ pub fn attend(q: &[i8], qs: Dy, keys: &[KeyRef], lut: &[u32], out: &mut [i32]) {
     let mut sc: Vec<i32> = keys
         .iter()
         .map(|k| match k.rope {
-            None => ints::apply(gemm::dot_i8(q, k.k), qs.mul(k.ks), FS),
+            None => ints::apply(gemm::dot64(q.try_into().unwrap(), k.k.try_into().unwrap()), qs.mul(k.ks), FS),
             Some(cs) => ints::apply(ints::sink_score_acc(q, k.k, cs), qs.mul(k.ks).shl(-7), FS),
         })
         .collect();
@@ -119,13 +110,22 @@ pub fn attend(q: &[i8], qs: Dy, keys: &[KeyRef], lut: &[u32], out: &mut [i32]) {
     }
     let mut acc = [0i64; 64];
     if emax != i32::MIN {
-        for (i, k) in keys.iter().enumerate() {
-            if k.vs.m == 0 {
-                continue;
+        // |w * v| <= 2^16 * 128 = 2^23: chunks of 255 keys sum exactly in i32 (vectorizes)
+        for (ci, chunk) in keys.chunks(255).enumerate() {
+            let mut part = [0i32; 64];
+            for (ii, k) in chunk.iter().enumerate() {
+                if k.vs.m == 0 {
+                    continue;
+                }
+                let i = ci * 255 + ii;
+                let w = ints::rsr64(sc[i] as u64 * k.vs.m as u64, (32 + emax - k.vs.e) as u32) as i32;
+                let v: &[i8; 64] = k.v.try_into().unwrap();
+                for c in 0..64 {
+                    part[c] += w * v[c] as i32;
+                }
             }
-            let w = ints::rsr64(sc[i] as u64 * k.vs.m as u64, (32 + emax - k.vs.e) as u32) as i64;
             for c in 0..64 {
-                acc[c] += w * k.v[c] as i64;
+                acc[c] += part[c] as i64;
             }
         }
     }
@@ -148,6 +148,14 @@ impl Backend for CpuBackend {
     }
 
     fn forward(&mut self, rows: &[Row], out: Option<&mut [i32]>) -> Result<()> {
+        // run on a pool worker so tiny parallel loops execute inline (no cross-thread handoff)
+        let pool = self.pool.clone();
+        pool.install(|| self.forward_inner(rows, out))
+    }
+}
+
+impl CpuBackend {
+    fn forward_inner(&mut self, rows: &[Row], out: Option<&mut [i32]>) -> Result<()> {
         let m = self.m.clone();
         let c = &m.cfg;
         let (n, h, nl) = (rows.len(), c.hidden, c.n_layers);
@@ -209,6 +217,8 @@ impl Backend for CpuBackend {
             });
         };
 
+        let prof = std::env::var_os("TN_PROFILE").is_some();
+        let t0 = std::time::Instant::now();
         for l in 0..nl {
             let lw = &m.layers[l];
             // --- attention block
@@ -325,12 +335,17 @@ impl Backend for CpuBackend {
             epilogue_add(&acc, &xs, &lw.wd.s, &mut res);
         }
 
+        let t1 = std::time::Instant::now();
         // final norm + head + log-softmax
         norm(&res, &m.gf, &mut xq, &mut xs);
         self.matmul(&xq, n, &m.emb, nl * 4, &mut acc);
         let mut lp = vec![0i32; n * voc];
         epilogue(&acc, &xs, &m.head_s, FL, &mut lp);
+        let t2 = std::time::Instant::now();
         lp.par_chunks_mut(voc).for_each(|row| ints::log_softmax_q16(row, &m.tables.voc_exp2, &m.tables.log2));
+        if prof {
+            eprintln!("layers {:?} head {:?} lsm {:?}", t1 - t0, t2 - t1, t2.elapsed());
+        }
         if let Some(o) = out {
             o[..n * voc].copy_from_slice(&lp);
         }
