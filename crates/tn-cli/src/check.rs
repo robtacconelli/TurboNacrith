@@ -10,6 +10,18 @@ use tn_model::{BackendOpts, Row};
 
 #[derive(Subcommand)]
 pub enum CheckCmd {
+    /// coder queries on the 2^24 CDF (forward_cdf) on every backend vs the host reference
+    Cdf {
+        file: std::path::PathBuf,
+        #[arg(long, default_value_t = 300)]
+        n: usize,
+        #[arg(long, default_value = "cpu-simd,gpu")]
+        backends: String,
+        #[arg(long, default_value_t = 64)]
+        batch: usize,
+        #[arg(long)]
+        att16: bool,
+    },
     /// integer primitives (Dy, wide multiply, rounding shifts, dot4) on random inputs
     Prims {
         #[arg(long, default_value_t = 1 << 20)]
@@ -117,6 +129,53 @@ pub fn run(model: &Path, cmd: CheckCmd) -> Result<()> {
             }
         }
         CheckCmd::Matmul { gpus, layers } => matmul(model, &gpus, &layers)?,
+        CheckCmd::Cdf { file, n, backends, batch, att16 } => {
+            use tn_model::ints::{self, CdfQuery};
+            let ids = crate::tokenize(model, &file)?;
+            let mut rows = crate::rows_for(&ids, 0);
+            rows.truncate(n);
+            let n = rows.len();
+            let m = crate::load_model(model, 65536)?;
+            let voc = m.cfg.vocab;
+            let opts = BackendOpts { window: 2048, sinks: 4, att16, max_batch: batch, max_seqs: 1 };
+            // reference: logits from cpu-scalar, answers from ints::cdf_query
+            let mut r = Rng(777);
+            let queries: Vec<CdfQuery> = (0..n)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        CdfQuery::Encode(rows.get(i + 1).map(|x| x.token).unwrap_or(0))
+                    } else {
+                        CdfQuery::Decode(r.u32() >> 8)
+                    }
+                })
+                .collect();
+            let mut be = crate::make_backend("cpu-scalar", m.clone(), opts)?;
+            let mut want = Vec::with_capacity(n);
+            let mut lg = vec![0i32; batch * voc];
+            let mut scratch = Vec::new();
+            for (ci, ch) in rows.chunks(batch).enumerate() {
+                be.forward(ch, Some(&mut lg))?;
+                for i in 0..ch.len() {
+                    want.push(ints::cdf_query(&lg[i * voc..(i + 1) * voc], &m.tables.voc_exp2, queries[ci * batch + i], &mut scratch));
+                }
+            }
+            let mut bad = 0;
+            for name in backends.split(',') {
+                let mut be = crate::make_backend(name, m.clone(), opts)?;
+                let mut got = vec![ints::CdfAnswer::default(); n];
+                for (ci, ch) in rows.chunks(batch).enumerate() {
+                    be.forward_cdf(ch, &queries[ci * batch..ci * batch + ch.len()], &mut got[ci * batch..])?;
+                }
+                let diff = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                let first = got.iter().zip(&want).position(|(a, b)| a != b);
+                println!("cdf {:<56} {n} queries, mismatches {diff} {:?}", be.name(), first.map(|i| (i, got[i], want[i])));
+                bad += diff;
+            }
+            if bad > 0 {
+                bail!("{bad} CDF answers differ");
+            }
+            println!("all CDF answers identical");
+        }
         CheckCmd::Forward { file, n, backends, splits, window, sinks, att16 } => {
             let ids = crate::tokenize(model, &file)?;
             let mut rows = crate::rows_for(&ids, 0);
@@ -282,20 +341,20 @@ fn matmul(model: &Path, gpus: &str, layers: &str) -> Result<()> {
         total += 1;
         line += if ok { " cpu-simd ok" } else { " cpu-simd DIFF" };
         for (gpu, t) in &gpus_t {
-            for tiled in [false, true] {
+            for (variant, vtag) in tn_gpu::tests::GEMM_VARIANTS {
                 let acts = match x {
                     X::A8(v) => Acts::A8(v),
                     X::A16(v) => Acts::A16(v),
                 };
-                let got = t.run(gpu, acts, xs, w, ws, *n, *m, *k, f, tiled)?;
+                let got = t.run(gpu, acts, xs, w, ws, *n, *m, *k, f, variant)?;
                 let ok = got == want;
                 bad += !ok as usize;
                 total += 1;
                 let tag = format!(
-                    " {}{}{}",
+                    " {}{}-{}",
                     if gpu.info.name.to_lowercase().contains("llvmpipe") { "lvp" } else { "nv" },
                     if gpu.native_dot { "-dp4" } else { "-man" },
-                    if tiled { "-T" } else { "-S" }
+                    vtag
                 );
                 line += &tag;
                 line += if ok { ":ok" } else { ":DIFF" };

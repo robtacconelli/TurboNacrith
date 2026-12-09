@@ -39,8 +39,15 @@ pub trait Backend {
     fn reset(&mut self);
     /// Append `rows` (each row's K/V is written before any row of the call
     /// attends, so a call may contain consecutive positions of a sequence).
-    /// If `out` is given it receives n x vocab log2-probabilities in Q16.
+    /// If `out` is given it receives n x vocab logits in Q16 (natural-log units).
     fn forward(&mut self, rows: &[Row], out: Option<&mut [i32]>) -> Result<()>;
+    /// Same as `forward`, but instead of the logits returns, per row, the answer to the coder's
+    /// query on the 2^24 CDF of that row's prediction (`ints::cdf_query`, bit-identical on every
+    /// backend). Only 3 integers per row leave the device.
+    fn forward_cdf(&mut self, rows: &[Row], queries: &[crate::ints::CdfQuery], out: &mut [crate::ints::CdfAnswer]) -> Result<()> {
+        let _ = (rows, queries, out);
+        anyhow::bail!("forward_cdf not supported by {}", self.name())
+    }
 }
 
 /// The keys a query at `pos` attends to: (number of sink keys, first ring position).

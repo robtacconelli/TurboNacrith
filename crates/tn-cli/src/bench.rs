@@ -50,9 +50,12 @@ pub enum BenchCmd {
         /// numerics-1 attention variant: int16 Q/K/V + 15-bit P (default: int8 + 16-bit P)
         #[arg(long)]
         att16: bool,
-        /// read the log-prob rows back each step (a real decoder needs them)
+        /// read the logit rows back each step
         #[arg(long, action = clap::ArgAction::Set, default_value_t = true)]
         readback: bool,
+        /// instead of the logits, answer one coder query per stream on the device (forward_cdf)
+        #[arg(long)]
+        cdf: bool,
     },
 }
 
@@ -82,7 +85,7 @@ pub fn run(model: &Path, cmd: BenchCmd) -> Result<()> {
                 rows.len() as f64 / dt
             );
         }
-        BenchCmd::Decode { file, backend, seqs, context, steps, window, sinks, att16, readback } => {
+        BenchCmd::Decode { file, backend, seqs, context, steps, window, sinks, att16, readback, cdf } => {
             let ids = crate::tokenize(model, &file)?;
             let m = crate::load_model(model, 65536)?;
             let voc = m.cfg.vocab;
@@ -98,6 +101,7 @@ pub fn run(model: &Path, cmd: BenchCmd) -> Result<()> {
                     }
                 }
                 let mut buf = vec![0i32; ns * voc];
+                let mut ans = vec![tn_model::ints::CdfAnswer::default(); ns];
                 let t = Instant::now();
                 for st in 0..steps {
                     let rows: Vec<Row> = (0..ns)
@@ -106,12 +110,18 @@ pub fn run(model: &Path, cmd: BenchCmd) -> Result<()> {
                             Row { seq: s as u32, pos: (context + st) as u32, token: ids[off + context + st] }
                         })
                         .collect();
-                    be.forward(&rows, if readback { Some(&mut buf) } else { None })?;
+                    if cdf {
+                        let q: Vec<tn_model::ints::CdfQuery> = rows.iter().map(|r| tn_model::ints::CdfQuery::Decode(r.token * 341 % (1 << 24))).collect();
+                        be.forward_cdf(&rows, &q, &mut ans)?;
+                    } else {
+                        be.forward(&rows, if readback { Some(&mut buf) } else { None })?;
+                    }
                 }
                 let dt = t.elapsed().as_secs_f64();
                 println!(
-                    "decode {}: {ns} streams, context {context}, {steps} steps, readback {readback}: {:.3} ms/step, {:.3} ms/token",
+                    "decode {}: {ns} streams, context {context}, {steps} steps, {}: {:.3} ms/step, {:.3} ms/token",
                     be.name(),
+                    if cdf { "cdf query" } else if readback { "logit readback" } else { "no readback" },
                     dt * 1e3 / steps as f64,
                     dt * 1e3 / (steps * ns) as f64
                 );

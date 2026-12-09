@@ -160,6 +160,20 @@ impl Backend for CpuBackend {
         let pool = self.pool.clone();
         pool.install(|| self.forward_inner(rows, out))
     }
+
+    fn forward_cdf(&mut self, rows: &[Row], queries: &[ints::CdfQuery], out: &mut [ints::CdfAnswer]) -> Result<()> {
+        let voc = self.m.cfg.vocab;
+        let mut lg = vec![0i32; rows.len() * voc];
+        self.forward(rows, Some(&mut lg))?;
+        let m = self.m.clone();
+        self.pool.install(|| {
+            out[..rows.len()].par_iter_mut().zip(lg.par_chunks(voc)).zip(queries.par_iter()).for_each(|((o, l), &q)| {
+                let mut scratch = Vec::new();
+                *o = ints::cdf_query(l, &m.tables.voc_exp2, q, &mut scratch);
+            });
+        });
+        Ok(())
+    }
 }
 
 impl CpuBackend {

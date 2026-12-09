@@ -547,3 +547,46 @@ mod tests {
 pub fn split16(x: i16) -> (i8, i8) {
     ((x >> 8) as i8, ((x as u16 & 255) as i32 - 128) as i8)
 }
+
+/// What the arithmetic coder needs from one predicted distribution.
+/// `Encode(token)`: the interval of a known token; `Decode(target)`: the token whose interval
+/// contains `target` (< 2^24), and its interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CdfQuery {
+    Encode(u32),
+    Decode(u32),
+}
+
+/// Answer to a `CdfQuery`: token and its CDF interval [lo, hi) out of 2^24.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct CdfAnswer {
+    pub token: u32,
+    pub lo: u32,
+    pub hi: u32,
+}
+
+/// Reference answer (host): counts from `cdf_counts`, intervals in token order.
+pub fn cdf_query(l: &[i32], lut: &[u32], q: CdfQuery, scratch: &mut Vec<u32>) -> CdfAnswer {
+    scratch.resize(l.len(), 0);
+    cdf_counts(l, lut, scratch);
+    let mut lo: u32 = 0;
+    match q {
+        CdfQuery::Encode(t) => {
+            let t = t as usize;
+            for &c in &scratch[..t] {
+                lo += c;
+            }
+            CdfAnswer { token: t as u32, lo, hi: lo + scratch[t] }
+        }
+        CdfQuery::Decode(target) => {
+            for (i, &c) in scratch.iter().enumerate() {
+                if target < lo + c {
+                    return CdfAnswer { token: i as u32, lo, hi: lo + c };
+                }
+                lo += c;
+            }
+            panic!("CDF target {target} out of range");
+        }
+    }
+}

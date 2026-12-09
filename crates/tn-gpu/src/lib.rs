@@ -17,6 +17,8 @@ pub use kernels::Kernels;
 
 /// Longest attention window the GPU kernels support (workgroup score buffer).
 pub const W_MAX: usize = 2048;
+/// keys per attention chunk (att_common.wgsl CH) and chunks per row
+const MAXCH: usize = W_MAX / 128;
 
 fn instance() -> wgpu::Instance {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
@@ -173,7 +175,12 @@ struct Act {
     y: wgpu::Buffer,
     qq: wgpu::Buffer,
     qs: wgpu::Buffer,
-    att: wgpu::Buffer,
+    sc: wgpu::Buffer,
+    qry: wgpu::Buffer,
+    ans: wgpu::Buffer,
+    cmax: wgpu::Buffer,
+    csum: wgpu::Buffer,
+    pacc: wgpu::Buffer,
     lp: wgpu::Buffer,
     kc: wgpu::Buffer,
     ksc: wgpu::Buffer,
@@ -191,7 +198,7 @@ struct LayerBgs {
     qkv: GemmCall,
     post: wgpu::BindGroup,
     att: wgpu::BindGroup,
-    rq: wgpu::BindGroup,
+    att_out: wgpu::BindGroup,
     o: GemmCall,
     norm2: wgpu::BindGroup,
     gu: GemmCall,
@@ -209,10 +216,13 @@ pub struct GpuBackend {
     layers: Vec<LayerBgs>,
     normf: wgpu::BindGroup,
     head: GemmCall,
+    cdf_bg: wgpu::BindGroup,
     _keep: Vec<wgpu::Buffer>,
     prof: Option<Prof>,
     /// rows up to which the small-batch GEMM is used (tiled above)
     pub small_max: usize,
+    /// rows up to which the GEMV-style kernel is used
+    pub gemv_max: usize,
 }
 
 impl GpuBackend {
@@ -244,7 +254,12 @@ impl GpuBackend {
             y: gpu.storage_rw("y", (nmax * (2 * mlp).max(c.qkv_dim()) * 4) as u64),
             qq: gpu.storage_rw("qq", (nmax * qd * if opts.att16 { 2 } else { 1 }) as u64),
             qs: gpu.storage_rw("qs", (nmax * c.n_heads * 8) as u64),
-            att: gpu.storage_rw("att", (nmax * qd * 4) as u64),
+            qry: gpu.storage_rw("qry", (nmax * 8) as u64),
+            ans: gpu.storage_rw("ans", (nmax * 16) as u64),
+            sc: gpu.storage_rw("sc", (nmax * c.n_heads * W_MAX * 4) as u64),
+            cmax: gpu.storage_rw("cmax", (nmax * c.n_heads * MAXCH * 4) as u64),
+            csum: gpu.storage_rw("csum", (nmax * c.n_heads * MAXCH * 4) as u64),
+            pacc: gpu.storage_rw("pacc", (nmax * c.n_heads * MAXCH * 64 * 4) as u64),
             lp: gpu.storage_rw("lp", lp_bytes),
             kc: gpu.storage_rw("kc", kv_words * 4),
             ksc: gpu.storage_rw("ksc", heads * 8),
@@ -305,10 +320,13 @@ impl GpuBackend {
                 qkv: gemm_call(&mut keep, &mats[0].0, &mats[0].1, &mats[0].2, mats[0].3, &act.y, false, ints::FX),
                 post: k.bg(&k.qkv_post, &[&act.call, &pl, &act.rows, &act.y, &rope, &act.qq, &act.qs, &act.kc, &act.ksc, &act.vc, &act.ksink, &vscale]),
                 att: k.bg(
-                    &k.attention,
-                    &[&act.call, &pl, &act.rows, &act.qq, &act.qs, &act.kc, &act.ksc, &act.vc, &act.ksink, &att_lut, &act.att, &rope, &vscale],
+                    &k.att_score,
+                    &[
+                        &act.call, &pl, &act.rows, &act.qq, &act.qs, &act.kc, &act.ksc, &act.vc, &act.ksink, &att_lut, &act.sc, &rope, &vscale,
+                        &act.cmax, &act.csum, &act.pacc,
+                    ],
                 ),
-                rq: k.bg(&k.rowquant, &[&act.call, &pl, &act.att, &act.xq, &act.xs, &act.xl]),
+                att_out: k.bg(&k.att_out, &[&act.call, &pl, &act.rows, &vscale, &act.pacc, &act.xq, &act.xs, &act.xl]),
                 o: gemm_call(&mut keep, &mats[1].0, &mats[1].1, &mats[1].2, mats[1].3, &act.res, true, ints::FR),
                 norm2: norm_bg(&mut keep, &lw.g2),
                 gu: gemm_call(&mut keep, &mats[2].0, &mats[2].1, &mats[2].2, mats[2].3, &act.y, false, ints::FX),
@@ -324,24 +342,44 @@ impl GpuBackend {
         }
         let normf = norm_bg(&mut keep, &m.gf);
         let head = gemm_call(&mut keep, &emb_w, &head_s, &m.emb.row_sums(), h, &act.lp, false, ints::FL);
-        keep.extend([emb_w, emb_s, head_s, rope, silu, att_lut, vscale]);
+        let voc_lut = gpu.storage_ro("voc_exp2", &m.tables.voc_exp2);
+        let pl0 = uni(base);
+        let cdf_bg = k.bg(&k.cdf, &[&act.call, &pl0, &act.lp, &voc_lut, &act.qry, &act.ans]);
+        keep.extend([emb_w, emb_s, head_s, rope, silu, att_lut, vscale, voc_lut, pl0]);
         let prof = if std::env::var_os("TN_GPU_PROF").is_some() {
-            let cnt = 2 * (16 * c.n_layers as u32 + 8);
+            let cnt = 2 * (20 * c.n_layers as u32 + 8);
             let qs = gpu.device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("ts"), ty: wgpu::QueryType::Timestamp, count: cnt });
             let resolve = gpu.buf("resolve", cnt as u64 * 8, wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
             Some(Prof { qs, resolve, acc: Default::default(), calls: Default::default() })
         } else {
             None
         };
-        Ok(GpuBackend { gpu, m, opts, k, act, embed_bg, layers, normf, head, prof, _keep: keep, small_max: std::env::var("TN_SMALL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX) })
+        Ok(GpuBackend { gpu, m, opts, k, act, embed_bg, layers, normf, head, cdf_bg, prof, _keep: keep, gemv_max: std::env::var("TN_GEMV_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(64), small_max: std::env::var("TN_SMALL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX) })
     }
 
     fn gemm<'a>(&'a self, d: &mut Vec<Disp<'a>>, name: &'static str, g: &'a GemmCall, n: usize) {
-        if n <= self.small_max {
+        if n <= self.gemv_max {
+            // up to 8 rows per workgroup (weights read once per 8 rows)
+            let r = self.k.gemm_v.iter().map(|x| x.0).find(|&r| r >= n.min(8)).unwrap_or(8);
+            let kk = &self.k.gemm_v.iter().find(|x| x.0 == r).unwrap().1;
+            d.push(Disp { name, pipe: &kk.pipeline, bg: &g.bg, wg: [(g.ncols / 16) as u32, n.div_ceil(r) as u32, 1] });
+        } else if n <= self.small_max {
             d.push(Disp { name, pipe: &self.k.gemm_small.pipeline, bg: &g.bg, wg: [(g.ncols / 4) as u32, n.div_ceil(8) as u32, 1] });
         } else {
             d.push(Disp { name, pipe: &self.k.gemm_tiled.pipeline, bg: &g.bg, wg: [(g.ncols / 64) as u32, n.div_ceil(64) as u32, 1] });
         }
+    }
+
+    fn check_rows(&self, rows: &[Row]) -> Result<()> {
+        if rows.len() > self.opts.max_batch.max(self.opts.max_seqs) {
+            bail!("too many rows");
+        }
+        for r in rows {
+            if r.seq as usize >= self.opts.max_seqs || r.pos as usize >= self.m.tables.rope_max_pos {
+                bail!("row out of range: {r:?}");
+            }
+        }
+        Ok(())
     }
 
     /// The dispatch list of one forward pass over n rows.
@@ -355,8 +393,11 @@ impl GpuBackend {
             d.push(Disp { name: "rmsnorm", pipe: &k.rmsnorm.pipeline, bg: &lb.norm1, wg: [nn, 1, 1] });
             self.gemm(&mut d, "gemm_qkv", &lb.qkv, n);
             d.push(Disp { name: "qkv_post", pipe: &k.qkv_post.pipeline, bg: &lb.post, wg: [nn, (c.n_heads + 2 * c.n_kv) as u32, 1] });
-            d.push(Disp { name: "attention", pipe: &k.attention.pipeline, bg: &lb.att, wg: [nn, c.n_heads as u32, 1] });
-            d.push(Disp { name: "rowquant", pipe: &k.rowquant.pipeline, bg: &lb.rq, wg: [nn, 1, 1] });
+            let ag = [nn, c.n_kv as u32, MAXCH as u32];
+            d.push(Disp { name: "att_score", pipe: &k.att_score.pipeline, bg: &lb.att, wg: ag });
+            d.push(Disp { name: "att_exp", pipe: &k.att_exp.pipeline, bg: &lb.att, wg: ag });
+            d.push(Disp { name: "att_pv", pipe: &k.att_pv.pipeline, bg: &lb.att, wg: ag });
+            d.push(Disp { name: "att_out", pipe: &k.att_out.pipeline, bg: &lb.att_out, wg: [nn, 1, 1] });
             self.gemm(&mut d, "gemm_o", &lb.o, n);
             d.push(Disp { name: "rmsnorm", pipe: &k.rmsnorm.pipeline, bg: &lb.norm2, wg: [nn, 1, 1] });
             self.gemm(&mut d, "gemm_gu", &lb.gu, n);
@@ -369,14 +410,27 @@ impl GpuBackend {
     }
 
     /// Record, submit and wait for one forward pass; optionally read back the logits (Q.16).
-    fn run(&mut self, rows: &[Row], read: bool) -> Result<Option<Vec<u8>>> {
+    fn run(&mut self, rows: &[Row], read: Out) -> Result<Option<Vec<u8>>> {
         let n = rows.len();
         let c = &self.m.cfg;
         let words: Vec<u32> = rows.iter().flat_map(|r| [r.seq, r.pos, r.token]).collect();
         self.gpu.queue.write_buffer(&self.act.rows, 0, bytemuck::cast_slice(&words));
         self.gpu.queue.write_buffer(&self.act.call, 0, bytemuck::cast_slice(&[n as u32, 0, 0, 0]));
+        if let Out::Cdf(q) = &read {
+            let w: Vec<[u32; 2]> = q
+                .iter()
+                .map(|q| match *q {
+                    ints::CdfQuery::Encode(t) => [0, t],
+                    ints::CdfQuery::Decode(v) => [1, v],
+                })
+                .collect();
+            self.gpu.queue.write_buffer(&self.act.qry, 0, bytemuck::cast_slice(&w));
+        }
         let mut enc = self.gpu.device.create_command_encoder(&Default::default());
-        let disp = self.dispatches(n);
+        let mut disp = self.dispatches(n);
+        if let Out::Cdf(_) = read {
+            disp.push(Disp { name: "cdf", pipe: &self.k.cdf.pipeline, bg: &self.cdf_bg, wg: [n as u32, 1, 1] });
+        }
         match &self.prof {
             None => {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
@@ -406,8 +460,10 @@ impl GpuBackend {
         }
         let names: Vec<&'static str> = disp.iter().map(|d| d.name).collect();
         drop(disp);
-        let out = if read {
+        let out = if let Out::Logits = read {
             Some(self.gpu.read(&self.act.lp, (n * c.vocab * 4) as u64, Some(enc))?)
+        } else if let Out::Cdf(_) = read {
+            Some(self.gpu.read(&self.act.ans, (n * 16) as u64, Some(enc))?)
         } else {
             self.gpu.queue.submit([enc.finish()]);
             self.gpu.wait()?;
@@ -428,6 +484,13 @@ impl GpuBackend {
         }
         Ok(out)
     }
+}
+
+/// What a forward pass returns to the host.
+enum Out<'a> {
+    None,
+    Logits,
+    Cdf(&'a [ints::CdfQuery]),
 }
 
 /// One recorded dispatch.
@@ -479,17 +542,24 @@ impl Backend for GpuBackend {
         if n == 0 {
             return Ok(());
         }
-        if n > self.opts.max_batch.max(self.opts.max_seqs) {
-            bail!("too many rows");
-        }
-        for r in rows {
-            if r.seq as usize >= self.opts.max_seqs || r.pos as usize >= self.m.tables.rope_max_pos {
-                bail!("row out of range: {r:?}");
-            }
-        }
-        let bytes = self.run(rows, out.is_some())?;
+        self.check_rows(rows)?;
+        let bytes = self.run(rows, if out.is_some() { Out::Logits } else { Out::None })?;
         if let (Some(o), Some(b)) = (out, bytes) {
             o[..n * self.m.cfg.vocab].copy_from_slice(bytemuck::cast_slice(&b));
+        }
+        Ok(())
+    }
+
+    fn forward_cdf(&mut self, rows: &[Row], queries: &[ints::CdfQuery], out: &mut [ints::CdfAnswer]) -> Result<()> {
+        let n = rows.len();
+        if n == 0 {
+            return Ok(());
+        }
+        self.check_rows(rows)?;
+        let b = self.run(rows, Out::Cdf(&queries[..n]))?.unwrap();
+        let w: &[u32] = bytemuck::cast_slice(&b);
+        for i in 0..n {
+            out[i] = ints::CdfAnswer { token: w[4 * i], lo: w[4 * i + 1], hi: w[4 * i + 2] };
         }
         Ok(())
     }

@@ -24,11 +24,16 @@ pub struct Kernel {
 pub struct Kernels {
     pub embed: Kernel,
     pub rmsnorm: Kernel,
-    pub rowquant: Kernel,
     pub swiglu: Kernel,
     pub qkv_post: Kernel,
-    pub attention: Kernel,
+    pub att_score: Kernel,
+    pub att_exp: Kernel,
+    pub att_pv: Kernel,
+    pub att_out: Kernel,
     pub gemm_small: Kernel,
+    pub cdf: Kernel,
+    /// gemm_v with R = 1, 2, 4, 8 rows per workgroup
+    pub gemm_v: Vec<(usize, Kernel)>,
     pub gemm_tiled: Kernel,
     device: wgpu::Device,
 }
@@ -38,6 +43,78 @@ fn dy_const(name: &str, d: Dy) -> String {
 }
 
 /// Constants and dot4 prepended to every shader.
+const ATT: &str = include_str!("shaders/att_common.wgsl");
+
+/// GEMV-style W8A16 GEMM for few rows: 256 threads = 16 output columns x 16 lanes splitting K,
+/// 16-byte loads, R rows per workgroup with unrolled scalar accumulators. Exact: i32 partials
+/// (|sum w*hi| <= K*127*128 < 2^31), exact i64 total (gemm_total).
+pub fn gemm_v_src(r: usize) -> String {
+    let mut decl = String::new();
+    let mut body = String::new();
+    let mut store = String::new();
+    for i in 0..r {
+        decl += &format!("    var h{i} = 0;\n    var l{i} = 0;\n    let o{i} = min(r0 + {i}u, call.n - 1u) * k16;\n");
+        body += &format!(
+            "        let a{i} = xh4[o{i} + kv];\n        h{i} += dot4(a{i}.x, wv.x) + dot4(a{i}.y, wv.y) + dot4(a{i}.z, wv.z) + dot4(a{i}.w, wv.w);\n        if (!a8) {{ let b{i} = xl4[o{i} + kv];\n        l{i} += dot4(b{i}.x, wv.x) + dot4(b{i}.y, wv.y) + dot4(b{i}.z, wv.z) + dot4(b{i}.w, wv.w); }}\n"
+        );
+        store += &format!("    red[({i}u * 256u + t) * 2u] = h{i};\n    red[({i}u * 256u + t) * 2u + 1u] = l{i};\n");
+    }
+    format!(
+        r#"
+@group(0) @binding(2) var<storage, read> xh4: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read> xs: array<vec2<u32>>;
+@group(0) @binding(4) var<storage, read> w4: array<vec4<u32>>;
+@group(0) @binding(5) var<storage, read> ws: array<vec2<u32>>;
+@group(0) @binding(6) var<storage, read_write> out: array<i32>;
+@group(0) @binding(7) var<storage, read> xl4: array<vec4<u32>>;
+@group(0) @binding(8) var<storage, read> wsum: array<i32>;
+
+const R: u32 = {r}u;
+var<workgroup> red: array<i32, {red}>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
+    let col = wid.x * 16u + t / 16u;
+    let lane = t % 16u;
+    let r0 = wid.y * R;
+    let k16 = p.k4 / 4u;
+    let a8 = p.a8 != 0u;
+{decl}
+    for (var kv = lane; kv < k16; kv += 16u) {{
+        let wv = w4[col * k16 + kv];
+{body}
+    }}
+{store}
+    workgroupBarrier();
+    // finalize: thread t < 16 * R handles (column t % 16, row t / 16)
+    if (t < 16u * R) {{
+        let ci = t % 16u;
+        let ri = t / 16u;
+        let rr = r0 + ri;
+        if (rr < call.n) {{
+            var sh = 0;
+            var sl = 0;
+            for (var l = 0u; l < 16u; l++) {{
+                sh += red[(ri * 256u + ci * 16u + l) * 2u];
+                sl += red[(ri * 256u + ci * 16u + l) * 2u + 1u];
+            }}
+            let cc = wid.x * 16u + ci;
+            let tot = gemm_total(sh, sl, wsum[cc], a8);
+            let d = dy_mul(dy_load(xs[rr]), dy_load(ws[cc]));
+            let o = rr * p.ncols + cc;
+            if (p.mode == 0u) {{
+                out[o] = apply64(tot, d, p.f);
+            }} else {{
+                out[o] = res_add(out[o], apply64(tot, d, FR));
+            }}
+        }}
+    }}
+}}
+"#,
+        red = 512 * r
+    )
+}
+
 pub fn shader_header(m: Option<&QModel>, native_dot: bool, att16: bool) -> String {
     let mut s = String::new();
     if let Some(m) = m {
@@ -138,15 +215,26 @@ impl Kernels {
         use B::*;
         let h = shader_header(Some(m), gpu.native_dot, att16);
         let gemm_b = seq(&[U, U, Ro, Ro, Ro, Ro, Rw, Ro, Ro]);
+        let att_b = seq(&[U, U, Ro, Ro, Ro, Ro, Ro, Ro, Ro, Ro, Rw, Ro, Ro, Rw, Rw, Rw]);
         let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let k = Kernels {
             embed: build(gpu, &h, include_str!("shaders/embed.wgsl"), "embed", &seq(&[U, U, Ro, Ro, Ro, Rw])),
             rmsnorm: build(gpu, &h, include_str!("shaders/rmsnorm.wgsl"), "rmsnorm", &seq(&[U, U, Ro, Ro, Rw, Rw, Rw])),
-            rowquant: build(gpu, &h, include_str!("shaders/rowquant.wgsl"), "rowquant", &[(0, U), (1, U), (2, Ro), (4, Rw), (5, Rw), (6, Rw)]),
             swiglu: build(gpu, &h, include_str!("shaders/swiglu.wgsl"), "swiglu", &seq(&[U, U, Ro, Ro, Rw, Rw, Rw])),
             qkv_post: build(gpu, &h, include_str!("shaders/qkv_post.wgsl"), "qkv_post", &seq(&[U, U, Ro, Ro, Ro, Rw, Rw, Rw, Rw, Rw, Rw, Ro])),
-            attention: build(gpu, &h, include_str!("shaders/attention.wgsl"), "attention", &seq(&[U, U, Ro, Ro, Ro, Ro, Ro, Ro, Ro, Ro, Rw, Ro, Ro])),
+            att_score: build(gpu, &h, &format!("{ATT}\n{}", include_str!("shaders/att_score.wgsl")), "att_score", &att_b),
+            att_exp: build(gpu, &h, &format!("{ATT}\n{}", include_str!("shaders/att_exp.wgsl")), "att_exp", &att_b),
+            att_pv: build(gpu, &h, &format!("{ATT}\n{}", include_str!("shaders/att_pv.wgsl")), "att_pv", &att_b),
+            att_out: build(
+                gpu,
+                &h,
+                &format!("{ATT}\n{}", include_str!("shaders/att_out.wgsl")),
+                "att_out",
+                &[(0, U), (1, U), (2, Ro), (12, Ro), (15, Rw), (16, Rw), (17, Rw), (18, Rw)],
+            ),
             gemm_small: build(gpu, &h, include_str!("shaders/gemm_small.wgsl"), "gemm_small", &gemm_b),
+            cdf: build(gpu, &h, include_str!("shaders/cdf.wgsl"), "cdf", &seq(&[U, U, Rw, Ro, Ro, Rw])),
+            gemm_v: [1usize, 2, 4, 8].iter().map(|&r| (r, build(gpu, &h, &gemm_v_src(r), "gemm_v", &gemm_b))).collect(),
             gemm_tiled: build(gpu, &h, include_str!("shaders/gemm_tiled.wgsl"), "gemm_tiled", &gemm_b),
             device: gpu.device.clone(),
         };

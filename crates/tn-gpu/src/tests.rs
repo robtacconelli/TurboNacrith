@@ -110,7 +110,11 @@ pub enum Acts<'a> {
 pub struct MatmulTester {
     small: Kernel,
     tiled: Kernel,
+    gemv: Vec<(usize, Kernel)>,
 }
+
+/// GEMM kernels under test: 0 = gemm_small, 1 = gemm_tiled, 2 = gemm_v.
+pub const GEMM_VARIANTS: [(usize, &str); 3] = [(0, "S"), (1, "T"), (2, "V")];
 
 impl MatmulTester {
     pub fn new(gpu: &Gpu) -> MatmulTester {
@@ -119,12 +123,13 @@ impl MatmulTester {
         MatmulTester {
             small: build(gpu, &h, include_str!("shaders/gemm_small.wgsl"), "gemm_small", &b),
             tiled: build(gpu, &h, include_str!("shaders/gemm_tiled.wgsl"), "gemm_tiled", &b),
+            gemv: [1usize, 2, 4, 8].iter().map(|&r| (r, build(gpu, &h, &kernels::gemm_v_src(r), "gemm_v", &b))).collect(),
         }
     }
 
     /// out[r][j] = apply64(sum_k x[r][k] w[j][k], xs[r] * ws[j], f). m % 64 == 0, k % 64 == 0.
     #[allow(clippy::too_many_arguments)]
-    pub fn run(&self, gpu: &Gpu, x: Acts, xs: &[Dy], w: &[i8], ws: &[Dy], n: usize, m: usize, k: usize, f: i32, tiled: bool) -> Result<Vec<i32>> {
+    pub fn run(&self, gpu: &Gpu, x: Acts, xs: &[Dy], w: &[i8], ws: &[Dy], n: usize, m: usize, k: usize, f: i32, variant: usize) -> Result<Vec<i32>> {
         let (hi, lo, a8): (Vec<i8>, Vec<i8>, bool) = match x {
             Acts::A8(v) => (v.to_vec(), vec![0; v.len()], true),
             Acts::A16(v) => {
@@ -146,17 +151,22 @@ impl MatmulTester {
         let wsb = gpu.storage_ro("ws", &dy_words(ws));
         let wsumb = gpu.storage_ro("wsum", &wsum);
         let out = gpu.storage_rw("out", (n * m * 4) as u64);
-        let kk = if tiled { &self.tiled } else { &self.small };
+        let r = self.gemv.iter().map(|x| x.0).find(|&r| r >= n.min(8)).unwrap_or(8);
+        let kk = match variant {
+            0 => &self.small,
+            1 => &self.tiled,
+            _ => &self.gemv.iter().find(|x| x.0 == r).unwrap().1,
+        };
         let bg = kernels::bg(&gpu.device, kk, &[&call, &p, &xh, &xsb, &wb, &wsb, &out, &xl, &wsumb]);
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&kk.pipeline);
             pass.set_bind_group(0, &bg, &[]);
-            if tiled {
-                pass.dispatch_workgroups((m / 64) as u32, n.div_ceil(64) as u32, 1);
-            } else {
-                pass.dispatch_workgroups((m / 4) as u32, n.div_ceil(8) as u32, 1);
+            match variant {
+                0 => pass.dispatch_workgroups((m / 4) as u32, n.div_ceil(8) as u32, 1),
+                1 => pass.dispatch_workgroups((m / 64) as u32, n.div_ceil(64) as u32, 1),
+                _ => pass.dispatch_workgroups((m / 16) as u32, n.div_ceil(r) as u32, 1),
             }
         }
         let b = gpu.read(&out, (n * m * 4) as u64, Some(enc))?;
