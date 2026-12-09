@@ -80,6 +80,14 @@ pub const DEFAULT_MIN_STREAM_TOKENS: usize = 4096;
 /// about 2 % (alice29 gets 10 streams: 18,253 bytes, +1.7 %), and a full 4 MiB block with 32 streams
 /// loses 0.1 %. Above 32 the decoding speed still grows on a GPU, but the memory of the
 /// key/value cache grows with it (about 27 MB of device memory per stream at window 2048).
+/// On 1 MB of enwik8 (one block): 32 streams 105,869 bytes, 64: +1.1 %, decoding 35 % faster;
+/// 128: +3.3 %, 256: +7.4 % with ever smaller gains in time.
+///
+/// The CPU column is from the kernels of that day's morning. With the CPU kernels of commit
+/// 1caec35 (AVX2 attention, int8 KV cache) the same 32-stream file decodes at about 515
+/// tok/s on the same loaded machine; the kernel benchmark finds the CPU rate flat above
+/// about 32 streams, so 32 is the right cap for the CPU as well. All speeds here are
+/// indicative (shared machine); sizes are exact.
 pub const RECOMMENDED_STREAMS: usize = DEFAULT_MAX_STREAMS;
 pub const DEFAULT_STREAM_TOKEN_CAP: usize = 1 << 18;
 pub const DEFAULT_HEAD_SHIFT: u32 = 10;
