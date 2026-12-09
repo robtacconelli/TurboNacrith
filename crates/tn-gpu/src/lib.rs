@@ -157,7 +157,9 @@ pub struct Params {
     pub cap: u32,
     pub window: u32,
     pub dy0: [u32; 2],
-    pub pad: [u32; 2],
+    /// gemm: 1 = int8 activations (W8A8 test path), 0 = int16 as two int8 planes
+    pub a8: u32,
+    pub pad: u32,
 }
 
 struct Act {
@@ -165,6 +167,7 @@ struct Act {
     call: wgpu::Buffer,
     res: wgpu::Buffer,
     xq: wgpu::Buffer,
+    xl: wgpu::Buffer,
     xs: wgpu::Buffer,
     y: wgpu::Buffer,
     qq: wgpu::Buffer,
@@ -232,6 +235,7 @@ impl GpuBackend {
             call: gpu.buf("call", 16, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
             res: gpu.storage_rw("res", (nmax * h * 4) as u64),
             xq: gpu.storage_rw("xq", (nmax * mlp.max(h)) as u64),
+            xl: gpu.storage_rw("xl", (nmax * mlp.max(h)) as u64),
             xs: gpu.storage_rw("xs", (nmax * 8) as u64),
             y: gpu.storage_rw("y", (nmax * (2 * mlp).max(c.qkv_dim()) * 4) as u64),
             qq: gpu.storage_rw("qq", (nmax * qd) as u64),
@@ -261,16 +265,19 @@ impl GpuBackend {
         keep.push(p0);
 
         #[allow(clippy::too_many_arguments)]
-        let gemm_call = |keep: &mut Vec<wgpu::Buffer>, w: &wgpu::Buffer, s: &wgpu::Buffer, n: usize, kk: usize, out: &wgpu::Buffer, add: bool, f: i32| {
+        let gemm_call = |keep: &mut Vec<wgpu::Buffer>, w: &wgpu::Buffer, s: &wgpu::Buffer, wsum: &[i32], kk: usize, out: &wgpu::Buffer, add: bool, f: i32| {
+            let n = wsum.len();
             let pb = uni(Params { k4: (kk / 4) as u32, ncols: n as u32, f, mode: add as u32, ..base });
-            let bg = k.bg(&k.gemm_small, &[&act.call, &pb, &act.xq, &act.xs, w, s, out]);
+            let wsb = gpu.storage_ro("wsum", wsum);
+            let bg = k.bg(&k.gemm_small, &[&act.call, &pb, &act.xq, &act.xs, w, s, out, &act.xl, &wsb]);
             keep.push(pb);
+            keep.push(wsb);
             GemmCall { bg, ncols: n }
         };
         let norm_bg = |keep: &mut Vec<wgpu::Buffer>, g: &tn_model::quant::QGamma| {
             let gb = gpu.storage_ro("gamma", &g.g);
             let pb = uni(Params { dy0: [g.s.m, g.s.e as u32], ..base });
-            let bg = k.bg(&k.rmsnorm, &[&act.call, &pb, &act.res, &gb, &act.xq, &act.xs]);
+            let bg = k.bg(&k.rmsnorm, &[&act.call, &pb, &act.res, &gb, &act.xq, &act.xs, &act.xl]);
             keep.push(gb);
             keep.push(pb);
             bg
@@ -281,22 +288,22 @@ impl GpuBackend {
             let pl = uni(Params { layer: l as u32, ..base });
             let mut mats = Vec::new();
             for q in [&lw.wqkv, &lw.wo, &lw.wgu, &lw.wd] {
-                mats.push((gpu.storage_ro("w", &q.packed()), gpu.storage_ro("ws", &dy_words(&q.s)), q.n, q.k));
+                mats.push((gpu.storage_ro("w", &q.packed()), gpu.storage_ro("ws", &dy_words(&q.s)), q.row_sums(), q.k));
             }
             let lb = LayerBgs {
                 norm1: norm_bg(&mut keep, &lw.g1),
-                qkv: gemm_call(&mut keep, &mats[0].0, &mats[0].1, mats[0].2, mats[0].3, &act.y, false, ints::FX),
+                qkv: gemm_call(&mut keep, &mats[0].0, &mats[0].1, &mats[0].2, mats[0].3, &act.y, false, ints::FX),
                 post: k.bg(&k.qkv_post, &[&act.call, &pl, &act.rows, &act.y, &rope, &act.qq, &act.qs, &act.kc, &act.ksc, &act.vc, &act.vsc]),
                 att: k.bg(
                     &k.attention,
                     &[&act.call, &pl, &act.rows, &act.qq, &act.qs, &act.kc, &act.ksc, &act.vc, &act.vsc, &att_lut, &act.att],
                 ),
-                rq: k.bg(&k.rowquant, &[&act.call, &pl, &act.att, &act.xq, &act.xs]),
-                o: gemm_call(&mut keep, &mats[1].0, &mats[1].1, mats[1].2, mats[1].3, &act.res, true, ints::FR),
+                rq: k.bg(&k.rowquant, &[&act.call, &pl, &act.att, &act.xq, &act.xs, &act.xl]),
+                o: gemm_call(&mut keep, &mats[1].0, &mats[1].1, &mats[1].2, mats[1].3, &act.res, true, ints::FR),
                 norm2: norm_bg(&mut keep, &lw.g2),
-                gu: gemm_call(&mut keep, &mats[2].0, &mats[2].1, mats[2].2, mats[2].3, &act.y, false, ints::FX),
-                swiglu: k.bg(&k.swiglu, &[&act.call, &pl, &act.y, &silu, &act.xq, &act.xs]),
-                d: gemm_call(&mut keep, &mats[3].0, &mats[3].1, mats[3].2, mats[3].3, &act.res, true, ints::FR),
+                gu: gemm_call(&mut keep, &mats[2].0, &mats[2].1, &mats[2].2, mats[2].3, &act.y, false, ints::FX),
+                swiglu: k.bg(&k.swiglu, &[&act.call, &pl, &act.y, &silu, &act.xq, &act.xs, &act.xl]),
+                d: gemm_call(&mut keep, &mats[3].0, &mats[3].1, &mats[3].2, mats[3].3, &act.res, true, ints::FR),
             };
             for (w, s, _, _) in mats {
                 keep.push(w);
@@ -306,7 +313,7 @@ impl GpuBackend {
             layers.push(lb);
         }
         let normf = norm_bg(&mut keep, &m.gf);
-        let head = gemm_call(&mut keep, &emb_w, &head_s, voc, h, &act.lp, false, ints::FL);
+        let head = gemm_call(&mut keep, &emb_w, &head_s, &m.emb.row_sums(), h, &act.lp, false, ints::FL);
         let pl = uni(base);
         let lsm = k.bg(&k.logsoftmax, &[&act.call, &pl, &act.lp, &voc_lut, &log_lut]);
         keep.extend([pl, emb_w, emb_s, head_s, rope, silu, att_lut, voc_lut, log_lut]);

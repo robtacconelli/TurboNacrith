@@ -3,7 +3,7 @@ use anyhow::{bail, Result};
 use clap::Subcommand;
 use std::path::Path;
 use tn_cpu::gemm;
-use tn_gpu::tests::{prims_gpu, prims_ref, MatmulTester, PRIM_OUTS};
+use tn_gpu::tests::{prims_gpu, prims_ref, Acts, MatmulTester, PRIM_OUTS};
 use tn_gpu::Gpu;
 use tn_model::ints::{self, Dy};
 use tn_model::{BackendOpts, Row};
@@ -186,57 +186,69 @@ pub fn run(model: &Path, cmd: CheckCmd) -> Result<()> {
     Ok(())
 }
 
-fn ref_gemm(x: &[i8], xs: &[Dy], w: &[i8], ws: &[Dy], n: usize, m: usize, k: usize, f: i32, simd: bool) -> Vec<i32> {
-    let mut acc = vec![0i32; n * m];
-    if simd {
-        gemm::gemm_simd(&gemm::widen(x), &gemm::widen(w), n, m, k, &mut acc);
-    } else {
-        gemm::gemm_scalar(x, w, n, m, k, &mut acc);
-    }
-    (0..n * m).map(|i| ints::apply(acc[i], xs[i / m].mul(ws[i % m]), f)).collect()
+enum X {
+    A8(Vec<i8>),
+    A16(Vec<i16>),
 }
+
+fn ref_gemm(x: &X, xs: &[Dy], w: &[i8], ws: &[Dy], n: usize, m: usize, k: usize, f: i32, simd: bool) -> Vec<i32> {
+    let mut acc = vec![0i64; n * m];
+    match (x, simd) {
+        (X::A8(v), false) => gemm::gemm_scalar(v, w, n, m, k, &mut acc),
+        (X::A16(v), false) => gemm::gemm_scalar(v, w, n, m, k, &mut acc),
+        (X::A8(v), true) => gemm::gemm_simd(&gemm::widen(v), &gemm::widen(w), n, m, k, &mut acc),
+        (X::A16(v), true) => gemm::gemm_simd(v, &gemm::widen(w), n, m, k, &mut acc),
+    }
+    (0..n * m).map(|i| ints::apply64(acc[i], xs[i / m].mul(ws[i % m]), f)).collect()
+}
+
+type Case = (String, usize, usize, usize, X, Vec<Dy>, Vec<i8>, Vec<Dy>);
 
 fn matmul(model: &Path, gpus: &str, layers: &str) -> Result<()> {
     let mut r = Rng(777);
-    let mut cases: Vec<(String, usize, usize, usize, Vec<i8>, Vec<Dy>, Vec<i8>, Vec<Dy>)> = Vec::new();
+    let mut cases: Vec<Case> = Vec::new();
     let rand_dy = |r: &mut Rng| Dy { m: r.u32() | 0x8000_0000, e: -(40 + (r.next() % 20) as i32) };
     let batches = [1usize, 2, 3, 5, 8, 9, 16, 17, 31, 32, 33, 63, 64, 65, 100, 128, 255, 513, 1024];
     for &(m, k) in &[(64usize, 64usize), (960, 576), (576, 576), (3072, 576), (576, 1536), (128, 1536)] {
         for &n in &batches {
-            if m * k * n > 3072 * 576 * 1024 {
-                continue;
-            }
             if n > 128 && (m, k) != (576, 1536) && (m, k) != (3072, 576) {
                 continue;
             }
-            let x: Vec<i8> = (0..n * k).map(|_| r.i8()).collect();
-            let w: Vec<i8> = (0..m * k).map(|_| r.i8()).collect();
-            let xs = (0..n).map(|_| rand_dy(&mut r)).collect();
-            let ws = (0..m).map(|_| rand_dy(&mut r)).collect();
-            cases.push((format!("random {n}x{k} * {m}x{k}"), n, m, k, x, xs, w, ws));
+            for a16 in [true, false] {
+                if !a16 && n > 64 {
+                    continue;
+                }
+                // full ranges (incl. -128 / -32768) to stress the kernels
+                let x = if a16 { X::A16((0..n * k).map(|_| (r.next() >> 48) as u16 as i16).collect()) } else { X::A8((0..n * k).map(|_| r.i8()).collect()) };
+                let w: Vec<i8> = (0..m * k).map(|_| r.i8()).collect();
+                let xs = (0..n).map(|_| rand_dy(&mut r)).collect();
+                let ws = (0..m).map(|_| rand_dy(&mut r)).collect();
+                cases.push((format!("rand {} {n}x{k}*{m}", if a16 { "A16" } else { "A8" }), n, m, k, x, xs, w, ws));
+            }
         }
     }
-    // real weight matrices (with their scales), random int8 activations with realistic scales
+    // real weight matrices (with their scales), random int16 activations with realistic scales
     let qm = tn_model::QModel::load(model, 16)?;
+    let act16 = |r: &mut Rng, len: usize| X::A16((0..len).map(|_| ((r.next() >> 48) as u16 as i16).max(-32767)).collect());
     for l in layers.split(',').filter(|s| !s.is_empty()) {
         let l: usize = l.parse()?;
         let lw = &qm.layers[l];
         for (nm, mat) in [("qkv", &lw.wqkv), ("o", &lw.wo), ("gate_up", &lw.wgu), ("down", &lw.wd)] {
             for &n in &[1usize, 8, 32, 512] {
-                let x: Vec<i8> = (0..n * mat.k).map(|_| (r.i8() as i32).clamp(-127, 127) as i8).collect();
-                let xs = (0..n).map(|_| Dy { m: r.u32() | 0x8000_0000, e: -33 - (r.next() % 6) as i32 }).collect();
-                cases.push((format!("layer {l} {nm} n={n}"), n, mat.n, mat.k, x, xs, mat.q.clone(), mat.s.clone()));
+                let x = act16(&mut r, n * mat.k);
+                let xs = (0..n).map(|_| Dy { m: r.u32() | 0x8000_0000, e: -41 - (r.next() % 6) as i32 }).collect();
+                cases.push((format!("layer {l} {nm} A16 n={n}"), n, mat.n, mat.k, x, xs, mat.q.clone(), mat.s.clone()));
             }
         }
     }
     let head_n = 64;
     cases.push((
-        format!("head n={head_n}"),
+        format!("head A16 n={head_n}"),
         head_n,
         qm.emb.n,
         qm.emb.k,
-        (0..head_n * qm.emb.k).map(|_| (r.i8() as i32).clamp(-127, 127) as i8).collect(),
-        (0..head_n).map(|_| Dy { m: r.u32() | 0x8000_0000, e: -33 }).collect(),
+        act16(&mut r, head_n * qm.emb.k),
+        (0..head_n).map(|_| Dy { m: r.u32() | 0x8000_0000, e: -41 }).collect(),
         qm.emb.q.clone(),
         qm.head_s.clone(),
     ));
@@ -254,7 +266,7 @@ fn matmul(model: &Path, gpus: &str, layers: &str) -> Result<()> {
     for (name, n, m, k, x, xs, w, ws) in &cases {
         let f = if name.contains("layer") || name.contains("head") { 16 } else { 30 };
         let want = ref_gemm(x, xs, w, ws, *n, *m, *k, f, false);
-        let mut line = format!("{name:<32}");
+        let mut line = format!("{name:<30}");
         let simd = ref_gemm(x, xs, w, ws, *n, *m, *k, f, true);
         let ok = simd == want;
         bad += !ok as usize;
@@ -262,7 +274,11 @@ fn matmul(model: &Path, gpus: &str, layers: &str) -> Result<()> {
         line += if ok { " cpu-simd ok" } else { " cpu-simd DIFF" };
         for (gpu, t) in &gpus_t {
             for tiled in [false, true] {
-                let got = t.run(gpu, x, xs, w, ws, *n, *m, *k, f, tiled)?;
+                let acts = match x {
+                    X::A8(v) => Acts::A8(v),
+                    X::A16(v) => Acts::A16(v),
+                };
+                let got = t.run(gpu, acts, xs, w, ws, *n, *m, *k, f, tiled)?;
                 let ok = got == want;
                 bad += !ok as usize;
                 total += 1;

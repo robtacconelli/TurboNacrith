@@ -62,6 +62,7 @@ pub fn shader_header(m: Option<&QModel>, native_dot: bool) -> String {
     s += &format!("const W_MAX: u32 = {}u;\n", crate::W_MAX);
     s += &format!("const FR: i32 = {};\nconst FX: i32 = {};\nconst FS: i32 = {};\nconst FL: i32 = {};\n", ints::FR, ints::FX, ints::FS, ints::FL);
     s += &dy_const("INV127", ints::inv127());
+    s += &dy_const("INV32767", ints::inv32767());
     if native_dot {
         s += "fn dot4(a: u32, b: u32) -> i32 { return dot4I8Packed(a, b); }\n";
     } else {
@@ -115,13 +116,13 @@ impl Kernels {
     pub fn new(gpu: &Gpu, m: &QModel) -> Result<Kernels> {
         use B::*;
         let h = shader_header(Some(m), gpu.native_dot);
-        let gemm_b = seq(&[U, U, Ro, Ro, Ro, Ro, Rw]);
+        let gemm_b = seq(&[U, U, Ro, Ro, Ro, Ro, Rw, Ro, Ro]);
         let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let k = Kernels {
             embed: build(gpu, &h, include_str!("shaders/embed.wgsl"), "embed", &seq(&[U, U, Ro, Ro, Ro, Rw])),
-            rmsnorm: build(gpu, &h, include_str!("shaders/rmsnorm.wgsl"), "rmsnorm", &seq(&[U, U, Ro, Ro, Rw, Rw])),
-            rowquant: build(gpu, &h, include_str!("shaders/rowquant.wgsl"), "rowquant", &[(0, U), (1, U), (2, Ro), (4, Rw), (5, Rw)]),
-            swiglu: build(gpu, &h, include_str!("shaders/swiglu.wgsl"), "swiglu", &seq(&[U, U, Ro, Ro, Rw, Rw])),
+            rmsnorm: build(gpu, &h, include_str!("shaders/rmsnorm.wgsl"), "rmsnorm", &seq(&[U, U, Ro, Ro, Rw, Rw, Rw])),
+            rowquant: build(gpu, &h, include_str!("shaders/rowquant.wgsl"), "rowquant", &[(0, U), (1, U), (2, Ro), (4, Rw), (5, Rw), (6, Rw)]),
+            swiglu: build(gpu, &h, include_str!("shaders/swiglu.wgsl"), "swiglu", &seq(&[U, U, Ro, Ro, Rw, Rw, Rw])),
             qkv_post: build(gpu, &h, include_str!("shaders/qkv_post.wgsl"), "qkv_post", &seq(&[U, U, Ro, Ro, Ro, Rw, Rw, Rw, Rw, Rw, Rw])),
             attention: build(gpu, &h, include_str!("shaders/attention.wgsl"), "attention", &seq(&[U, U, Ro, Ro, Ro, Ro, Ro, Ro, Ro, Ro, Rw])),
             gemm_small: build(gpu, &h, include_str!("shaders/gemm_small.wgsl"), "gemm_small", &gemm_b),

@@ -76,16 +76,27 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     var a2 = vec2<u32>(0u, 0u);
     var a3 = vec2<u32>(0u, 0u);
     if (emax != I32_MIN) {
-        for (var j = kg; j < nk; j += 4u) {
-            let w = bitcast<i32>(sh[j]);
-            if (w != 0) {
+        // |w * v| <= 2^16 * 128 = 2^23: up to 255 terms fit an i32 partial sum exactly
+        var j = kg;
+        while (j < nk) {
+            var s0 = 0;
+            var s1 = 0;
+            var s2 = 0;
+            var s3 = 0;
+            let jend = min(nk, j + 4u * 255u);
+            for (; j < jend; j += 4u) {
+                let w = bitcast<i32>(sh[j]);
                 let idx = (kbase + (lo + j) % p.cap) * NKV + g;
                 let vw = vc[idx * 16u + cg];
-                a0 = add64(a0, i64_from_i32(w * sext8(vw, 0u)));
-                a1 = add64(a1, i64_from_i32(w * sext8(vw, 1u)));
-                a2 = add64(a2, i64_from_i32(w * sext8(vw, 2u)));
-                a3 = add64(a3, i64_from_i32(w * sext8(vw, 3u)));
+                s0 += w * sext8(vw, 0u);
+                s1 += w * sext8(vw, 1u);
+                s2 += w * sext8(vw, 2u);
+                s3 += w * sext8(vw, 3u);
             }
+            a0 = add64(a0, i64_from_i32(s0));
+            a1 = add64(a1, i64_from_i32(s1));
+            a2 = add64(a2, i64_from_i32(s2));
+            a3 = add64(a3, i64_from_i32(s3));
         }
     }
     pacc[t * 4u] = a0;

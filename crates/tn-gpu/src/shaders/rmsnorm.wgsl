@@ -2,8 +2,9 @@
 // Mirrors ints::rmsnorm_quant. Thread lid owns element groups g = lid + 64 i (4 elements each).
 @group(0) @binding(2) var<storage, read> res: array<i32>;
 @group(0) @binding(3) var<storage, read> gamma: array<i32>;
-@group(0) @binding(4) var<storage, read_write> xq: array<u32>;
+@group(0) @binding(4) var<storage, read_write> xh: array<u32>;
 @group(0) @binding(5) var<storage, read_write> xs: array<vec2<u32>>;
+@group(0) @binding(6) var<storage, read_write> xl: array<u32>;
 
 const NG: u32 = HIDDEN / 4u;
 const GPT: u32 = (NG + 63u) / 64u;
@@ -27,7 +28,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     if (amax == 0u) {
         for (var i = 0u; i < GPT; i++) {
             let g = lid + 64u * i;
-            if (g < NG) { xq[r * NG + g] = 0u; }
+            if (g < NG) { xh[r * NG + g] = 0u; xl[r * NG + g] = 0x80808080u; }
         }
         if (lid == 0u) { xs[r] = dy_pack(dy_zero()); }
         return;
@@ -51,14 +52,18 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     tmax = wg_max_u(lid, tmax);
     let ms = dy_add(dy_shl(dy_mul(dy_from_u64(ss), INV_HIDDEN), 2 * bitcast<i32>(k1) - 2 * FR), EPS);
     let base = dy_shl(dy_mul(dy_load(p.dy0), dy_rsqrt(ms)), bitcast<i32>(k1) - FR);
-    let k = sat_sub_u32(bitlen32(tmax), 24u);
+    let k = sat_sub_u32(bitlen32(tmax), 16u);
     let am = rsr32(tmax, k);
     for (var i = 0u; i < GPT; i++) {
         let g = lid + 64u * i;
         if (g < NG) {
-            xq[r * NG + g] = pack4(quant1(v[4u * i], k, am), quant1(v[4u * i + 1u], k, am),
-                                   quant1(v[4u * i + 2u], k, am), quant1(v[4u * i + 3u], k, am));
+            let q0 = quant16(v[4u * i], k, am);
+            let q1 = quant16(v[4u * i + 1u], k, am);
+            let q2 = quant16(v[4u * i + 2u], k, am);
+            let q3 = quant16(v[4u * i + 3u], k, am);
+            xh[r * NG + g] = pack_hi(q0, q1, q2, q3);
+            xl[r * NG + g] = pack_lo(q0, q1, q2, q3);
         }
     }
-    if (lid == 0u) { xs[r] = dy_pack(quant_scale(base, tmax)); }
+    if (lid == 0u) { xs[r] = dy_pack(quant_scale16(base, tmax)); }
 }

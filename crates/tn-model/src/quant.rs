@@ -22,6 +22,10 @@ pub struct QMat {
 }
 
 impl QMat {
+    /// sum_k w[j][k] per output row (used by the GPU split-int16 GEMM)
+    pub fn row_sums(&self) -> Vec<i32> {
+        self.q.chunks_exact(self.k).map(|r| r.iter().map(|&x| x as i32).sum()).collect()
+    }
     pub fn row(&self, j: usize) -> &[i8] {
         &self.q[j * self.k..(j + 1) * self.k]
     }
@@ -115,6 +119,7 @@ impl QModel {
         let tables = Tables::new(cfg.rope_theta, cfg.head_dim, rope_max_pos);
         let consts = ints::RowConsts {
             inv127: ints::inv127(),
+            inv32767: ints::inv32767(),
             inv_hidden: ints::inv_hidden(cfg.hidden),
             eps: Dy::from_f64(cfg.rms_eps),
         };
@@ -148,7 +153,7 @@ impl QModel {
             put_mat(&mut b, &l.wd);
         }
         put_g(&mut b, &self.gf);
-        for d in [self.consts.inv127, self.consts.inv_hidden, self.consts.eps, self.att_c] {
+        for d in [self.consts.inv127, self.consts.inv32767, self.consts.inv_hidden, self.consts.eps, self.att_c] {
             b.extend_from_slice(&d.m.to_le_bytes());
             b.extend_from_slice(&d.e.to_le_bytes());
         }

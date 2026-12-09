@@ -52,34 +52,32 @@ impl CpuBackend {
         CpuBackend { kv: (0..opts.max_seqs).map(|_| None).collect(), m, kernel, opts, cap, w16 }
     }
 
-    fn matmul(&self, x: &[i8], n: usize, w: &QMat, widx: usize, acc: &mut Vec<i32>) {
+    /// Exact W8A16 product: int16 activations x int8 weights -> i64
+    fn matmul(&self, x: &[i16], n: usize, w: &QMat, widx: usize, acc: &mut Vec<i64>) {
         acc.resize(n * w.n, 0);
         match self.kernel {
-            Kernel::Scalar => gemm::gemm_scalar(x, &w.q, n, w.n, w.k, acc),
-            Kernel::Simd => {
-                let x16 = gemm::widen(&x[..n * w.k]);
-                gemm::gemm_simd(&x16, &self.w16[widx], n, w.n, w.k, acc)
-            }
+            Kernel::Scalar => gemm::gemm_scalar(&x[..n * w.k], &w.q, n, w.n, w.k, acc),
+            Kernel::Simd => gemm::gemm_simd(&x[..n * w.k], &self.w16[widx], n, w.n, w.k, acc),
         }
     }
 }
 
 /// y[r][j] = apply(acc[r][j], xs[r] * ws[j], f)
-fn epilogue(acc: &[i32], xs: &[Dy], ws: &[Dy], f: i32, out: &mut [i32]) {
+fn epilogue(acc: &[i64], xs: &[Dy], ws: &[Dy], f: i32, out: &mut [i32]) {
     let m = ws.len();
     out.par_chunks_mut(m).zip(acc.par_chunks(m)).enumerate().for_each(|(r, (o, a))| {
         for j in 0..m {
-            o[j] = ints::apply(a[j], xs[r].mul(ws[j]), f);
+            o[j] = ints::apply64(a[j], xs[r].mul(ws[j]), f);
         }
     });
 }
 
 /// R[r][j] += apply(acc, xs[r] * ws[j], FR), saturating
-fn epilogue_add(acc: &[i32], xs: &[Dy], ws: &[Dy], res: &mut [i32]) {
+fn epilogue_add(acc: &[i64], xs: &[Dy], ws: &[Dy], res: &mut [i32]) {
     let m = ws.len();
     res.par_chunks_mut(m).zip(acc.par_chunks(m)).enumerate().for_each(|(r, (o, a))| {
         for j in 0..m {
-            o[j] = ints::sat_add(o[j], ints::apply(a[j], xs[r].mul(ws[j]), FR));
+            o[j] = ints::sat_add(o[j], ints::apply64(a[j], xs[r].mul(ws[j]), FR));
         }
     });
 }
@@ -190,7 +188,7 @@ impl Backend for CpuBackend {
             }
         });
 
-        let mut xq = vec![0i8; n * mlp.max(h)];
+        let mut xq = vec![0i16; n * mlp.max(h)];
         let mut xs = vec![Dy::ZERO; n];
         let mut acc = Vec::new();
         let mut y = vec![0i32; n * (2 * mlp).max(c.qkv_dim())];
@@ -199,7 +197,7 @@ impl Backend for CpuBackend {
         let mut att = vec![0i32; n * qd];
         let consts = &m.consts;
 
-        let norm = |res: &[i32], g: &tn_model::quant::QGamma, xq: &mut [i8], xs: &mut [Dy]| {
+        let norm = |res: &[i32], g: &tn_model::quant::QGamma, xq: &mut [i16], xs: &mut [Dy]| {
             xq[..n * h].par_chunks_mut(h).zip(xs.par_iter_mut()).enumerate().for_each(|(r, (o, s))| {
                 let mut tmp = vec![0i32; h];
                 *s = ints::rmsnorm_quant(&res[r * h..(r + 1) * h], &g.g, g.s, consts, &mut tmp, o);
@@ -275,7 +273,7 @@ impl Backend for CpuBackend {
                 });
             }
             xq[..n * qd].par_chunks_mut(qd).zip(xs.par_iter_mut()).enumerate().for_each(|(r, (o, s))| {
-                *s = ints::row_quant(&att[r * qd..(r + 1) * qd], Dy::from_u32(1).shl(-FX), consts.inv127, o);
+                *s = ints::row_quant16(&att[r * qd..(r + 1) * qd], Dy::from_u32(1).shl(-FX), consts.inv32767, o);
             });
             self.matmul(&xq, n, &lw.wo, l * 4 + 1, &mut acc);
             epilogue_add(&acc, &xs, &lw.wo.s, &mut res);
@@ -289,7 +287,7 @@ impl Backend for CpuBackend {
                 xq[..n * mlp].par_chunks_mut(mlp).zip(xs.par_iter_mut()).enumerate().for_each(|(r, (o, s))| {
                     let yr = &y[r * 2 * mlp..(r + 1) * 2 * mlp];
                     let mut tmp = vec![0i32; mlp];
-                    *s = ints::swiglu_quant(&yr[..mlp], &yr[mlp..], &m.tables.silu, consts.inv127, &mut tmp, o);
+                    *s = ints::swiglu_quant(&yr[..mlp], &yr[mlp..], &m.tables.silu, consts.inv32767, &mut tmp, o);
                 });
             }
             self.matmul(&xq, n, &lw.wd, l * 4 + 3, &mut acc);

@@ -87,7 +87,13 @@ pub fn prims_gpu(gpu: &Gpu, inputs: &[[u32; 4]]) -> Result<Vec<u32>> {
     Ok(bytemuck::cast_slice(&b).to_vec())
 }
 
-/// Stand-alone int8 GEMM with the production kernels (epilogue mode 0).
+/// GEMM activations for the tester.
+pub enum Acts<'a> {
+    A8(&'a [i8]),
+    A16(&'a [i16]),
+}
+
+/// Stand-alone GEMM with the production kernels (epilogue mode 0).
 pub struct MatmulTester {
     small: Kernel,
     tiled: Kernel,
@@ -96,25 +102,39 @@ pub struct MatmulTester {
 impl MatmulTester {
     pub fn new(gpu: &Gpu) -> MatmulTester {
         let h = shader_header(None, gpu.native_dot);
-        let b = [(0, B::U), (1, B::U), (2, B::Ro), (3, B::Ro), (4, B::Ro), (5, B::Ro), (6, B::Rw)];
+        let b = [(0, B::U), (1, B::U), (2, B::Ro), (3, B::Ro), (4, B::Ro), (5, B::Ro), (6, B::Rw), (7, B::Ro), (8, B::Ro)];
         MatmulTester {
             small: build(gpu, &h, include_str!("shaders/gemm_small.wgsl"), "gemm_small", &b),
             tiled: build(gpu, &h, include_str!("shaders/gemm_tiled.wgsl"), "gemm_tiled", &b),
         }
     }
 
-    /// out[r][j] = apply(sum_k x[r][k] w[j][k], xs[r] * ws[j], f). m % 64 == 0, k % 64 == 0.
+    /// out[r][j] = apply64(sum_k x[r][k] w[j][k], xs[r] * ws[j], f). m % 64 == 0, k % 64 == 0.
     #[allow(clippy::too_many_arguments)]
-    pub fn run(&self, gpu: &Gpu, x: &[i8], xs: &[Dy], w: &[i8], ws: &[Dy], n: usize, m: usize, k: usize, f: i32, tiled: bool) -> Result<Vec<i32>> {
+    pub fn run(&self, gpu: &Gpu, x: Acts, xs: &[Dy], w: &[i8], ws: &[Dy], n: usize, m: usize, k: usize, f: i32, tiled: bool) -> Result<Vec<i32>> {
+        let (hi, lo, a8): (Vec<i8>, Vec<i8>, bool) = match x {
+            Acts::A8(v) => (v.to_vec(), vec![0; v.len()], true),
+            Acts::A16(v) => {
+                let (h, l): (Vec<i8>, Vec<i8>) = v.iter().map(|&q| ints::split16(q)).unzip();
+                (h, l, false)
+            }
+        };
+        let wsum: Vec<i32> = w.chunks_exact(k).map(|r| r.iter().map(|&q| q as i32).sum()).collect();
         let call = gpu.buf_init("call", &[n as u32, 0, 0, 0], wgpu::BufferUsages::UNIFORM);
-        let p = gpu.buf_init("p", &[Params { k4: (k / 4) as u32, ncols: m as u32, f, ..Default::default() }], wgpu::BufferUsages::UNIFORM);
-        let xb = gpu.storage_ro("x", &pack_i8(x));
+        let p = gpu.buf_init(
+            "p",
+            &[Params { k4: (k / 4) as u32, ncols: m as u32, f, a8: a8 as u32, ..Default::default() }],
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let xh = gpu.storage_ro("xh", &pack_i8(&hi));
+        let xl = gpu.storage_ro("xl", &pack_i8(&lo));
         let xsb = gpu.storage_ro("xs", &dy_words(xs));
         let wb = gpu.storage_ro("w", &pack_i8(w));
         let wsb = gpu.storage_ro("ws", &dy_words(ws));
+        let wsumb = gpu.storage_ro("wsum", &wsum);
         let out = gpu.storage_rw("out", (n * m * 4) as u64);
         let kk = if tiled { &self.tiled } else { &self.small };
-        let bg = kernels::bg(&gpu.device, kk, &[&call, &p, &xb, &xsb, &wb, &wsb, &out]);
+        let bg = kernels::bg(&gpu.device, kk, &[&call, &p, &xh, &xsb, &wb, &wsb, &out, &xl, &wsumb]);
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());

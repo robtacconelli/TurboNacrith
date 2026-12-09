@@ -220,6 +220,7 @@ pub const FS: i32 = 10;
 pub const FL: i32 = 16;
 
 pub fn inv127() -> Dy { Dy::from_f64(1.0 / 127.0) }
+pub fn inv32767() -> Dy { Dy::from_f64(1.0 / 32767.0) }
 pub fn log2e() -> Dy { Dy::from_f64(std::f64::consts::LOG2_E) }
 /// log2(e) / sqrt(head_dim) for head_dim 64.
 pub fn att_c() -> Dy { Dy::from_f64(std::f64::consts::LOG2_E / 8.0) }
@@ -247,6 +248,24 @@ pub fn row_quant(t: &[i32], base: Dy, inv127: Dy, out: &mut [i8]) -> Dy {
     base.mul(Dy::from_u32(am)).shl(k as i32).mul(inv127)
 }
 
+/// Symmetric per-row int16 quantization (GEMM activations, W8A16):
+/// q = round(32767 * a / am) with a, am = |t|, max|t| rounded to <= 2^16 first.
+pub fn row_quant16(t: &[i32], base: Dy, inv32767: Dy, out: &mut [i16]) -> Dy {
+    let amax = t.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
+    if amax == 0 {
+        out.iter_mut().for_each(|o| *o = 0);
+        return Dy::ZERO;
+    }
+    let k = bitlen32(amax).saturating_sub(16);
+    let am = rsr32(amax, k);
+    for (o, &x) in out.iter_mut().zip(t) {
+        let a = rsr32(x.unsigned_abs(), k);
+        let q = ((65534 * a + am) / (2 * am)) as i32;
+        *o = (if x < 0 { -q } else { q }) as i16;
+    }
+    base.mul(Dy::from_u32(am)).shl(k as i32).mul(inv32767)
+}
+
 /// Shift so that max |x| <= 2^bits; returns the shift.
 #[inline]
 pub fn fit_shift(amax: u32, bits: u32) -> u32 {
@@ -255,6 +274,7 @@ pub fn fit_shift(amax: u32, bits: u32) -> u32 {
 
 pub struct RowConsts {
     pub inv127: Dy,
+    pub inv32767: Dy,
     pub inv_hidden: Dy,
     pub eps: Dy,
 }
@@ -262,7 +282,7 @@ pub struct RowConsts {
 /// RMSNorm (with integer gamma) followed by per-row int8 quantization.
 /// `r`: residual (unit 2^-FR); `g`: gamma ints (|g| < 2^15) with scale `sg`.
 /// The 1/rms factor only enters the returned scale.
-pub fn rmsnorm_quant(r: &[i32], g: &[i32], sg: Dy, c: &RowConsts, tmp: &mut [i32], out: &mut [i8]) -> Dy {
+pub fn rmsnorm_quant(r: &[i32], g: &[i32], sg: Dy, c: &RowConsts, tmp: &mut [i32], out: &mut [i16]) -> Dy {
     let amax = r.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
     if amax == 0 {
         out.iter_mut().for_each(|o| *o = 0);
@@ -278,7 +298,7 @@ pub fn rmsnorm_quant(r: &[i32], g: &[i32], sg: Dy, c: &RowConsts, tmp: &mut [i32
     // mean square = ss * 2^(2 k1 - 2 FR) / hidden ; + eps
     let ms = Dy::from_u64(ss).mul(c.inv_hidden).shl(2 * k1 as i32 - 2 * FR).add(c.eps);
     let base = sg.mul(ms.rsqrt()).shl(k1 as i32 - FR);
-    row_quant(tmp, base, c.inv127, out)
+    row_quant16(tmp, base, c.inv32767, out)
 }
 
 /// SiLU from the LUT (input/output Q16, LUT step 2^-6 on [-16, 16]).
@@ -300,7 +320,7 @@ pub fn silu_q16(g: i32, lut: &[i32]) -> i32 {
 }
 
 /// silu(gate) * up, then per-row int8 quantization. gate/up are Q16.
-pub fn swiglu_quant(gate: &[i32], up: &[i32], lut: &[i32], inv127: Dy, tmp: &mut [i32], out: &mut [i8]) -> Dy {
+pub fn swiglu_quant(gate: &[i32], up: &[i32], lut: &[i32], inv32767: Dy, tmp: &mut [i32], out: &mut [i16]) -> Dy {
     let mut amax_s = 0u32;
     let mut amax_u = 0u32;
     for i in 0..gate.len() {
@@ -315,7 +335,7 @@ pub fn swiglu_quant(gate: &[i32], up: &[i32], lut: &[i32], inv127: Dy, tmp: &mut
         tmp[i] = srs32(tmp[i], ks) * srs32(up[i], ku);
     }
     let base = Dy::from_u32(1).shl(ks as i32 + ku as i32 - 2 * FX);
-    row_quant(tmp, base, inv127, out)
+    row_quant16(tmp, base, inv32767, out)
 }
 
 /// One 64-wide head vector (Q16): optional RoPE with a Q15 (cos, sin) row, then int8 quant.
@@ -401,4 +421,12 @@ mod tests {
         let s = Dy::from_f64(1.5).add(Dy::from_f64(0.25));
         assert!((s.to_f64() - 1.75).abs() < 1e-9);
     }
+}
+
+/// Exact split of an int16 activation into two signed int8 halves for int8 dot-product hardware:
+/// x = 256*hi + lo + 128, hi = x >> 8, lo = (x & 255) - 128 (both in [-128, 127]).
+/// sum_k w*x = 256*sum(w*hi) + sum(w*lo) + 128*sum(w).
+#[inline]
+pub fn split16(x: i16) -> (i8, i8) {
+    ((x >> 8) as i8, ((x as u16 & 255) as i32 - 128) as i8)
 }

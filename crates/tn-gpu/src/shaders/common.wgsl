@@ -216,3 +216,36 @@ fn quant1(x: i32, k: u32, am: u32) -> i32 {
     let q = bitcast<i32>((254u * a + am) / (2u * am));
     return select(q, -q, x < 0);
 }
+
+// ---- int16 activations (W8A16), stored as two packed int8 planes ----
+// x = 256*hi + lo' + 128 with hi = x >> 8 in [-128,127], lo' = (x & 255) - 128 in [-128,127].
+// Then sum w*x = 256*sum(w*hi) + sum(w*lo') + 128*sum(w): two dot4I8Packed per 4 elements, exact.
+fn quant16(x: i32, k: u32, am: u32) -> i32 {
+    if (am == 0u) { return 0; }
+    let a = rsr32(uabs(x), k);
+    let q = bitcast<i32>((65534u * a + am) / (2u * am));
+    return select(q, -q, x < 0);
+}
+
+fn hi_byte(x: i32) -> u32 { return bitcast<u32>(x >> 8u) & 0xffu; }
+fn lo_byte(x: i32) -> u32 { return (bitcast<u32>(x) & 0xffu) ^ 0x80u; }
+
+fn pack_hi(a: i32, b: i32, c: i32, d: i32) -> u32 {
+    return hi_byte(a) | (hi_byte(b) << 8u) | (hi_byte(c) << 16u) | (hi_byte(d) << 24u);
+}
+fn pack_lo(a: i32, b: i32, c: i32, d: i32) -> u32 {
+    return lo_byte(a) | (lo_byte(b) << 8u) | (lo_byte(c) << 16u) | (lo_byte(d) << 24u);
+}
+
+fn quant_scale16(base: Dy, amax: u32) -> Dy {
+    let k = sat_sub_u32(bitlen32(amax), 16u);
+    let am = rsr32(amax, k);
+    return dy_mul(dy_shl(dy_mul(base, dy_from_u32(am)), bitcast<i32>(k)), INV32767);
+}
+
+// exact GEMM total: 256*acc_h + acc_l + 128*wsum (a8: acc_h only), as two's complement i64
+fn gemm_total(acc_h: i32, acc_l: i32, wsum: i32, a8: bool) -> vec2<u32> {
+    if (a8) { return i64_from_i32(acc_h); }
+    let t = add64(shl64(i64_from_i32(acc_h), 8u), i64_from_i32(acc_l));
+    return add64(t, shl64(i64_from_i32(wsum), 7u));
+}

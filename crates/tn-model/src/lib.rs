@@ -9,6 +9,7 @@
 pub mod api;
 pub mod config;
 pub mod detmath;
+pub mod format;
 pub mod ints;
 pub mod quant;
 pub mod safetensors;
@@ -20,7 +21,7 @@ pub use quant::QModel;
 
 /// Version of the (provisional) integer numerics. Must be bumped whenever any
 /// bit of the output can change. Goes into the file header later.
-pub const NUMERICS_VERSION: &str = "prov-0.1";
+pub const NUMERICS_VERSION: &str = "prov-0.2";
 
 pub fn hash_bytes(b: &[u8]) -> u64 {
     xxhash_rust::xxh3::xxh3_64(b)

@@ -1,0 +1,52 @@
+# turbonacrith-rs
+
+This is the portable successor of the TurboNacrith compression engine, currently at the **prototype** stage.
+It runs SmolLM2-135M using only integer arithmetic, on the GPU through wgpu (WGSL compute over Vulkan, Metal or DX12) and on the CPU.
+Every backend produces **bit-identical** next-token log-probabilities, whatever the vendor, driver, OS or batch split.
+That property is what an arithmetic-coding compressor needs so that a file made on one machine decodes on any other.
+
+This phase proves feasibility and measures speed. The compressor itself (ensemble + arithmetic coder) is not in this repo yet.
+
+- Design and determinism rules: [docs/DESIGN.md](docs/DESIGN.md)
+- Current (provisional) integer scheme: [docs/PROVISIONAL_NUMERICS.md](docs/PROVISIONAL_NUMERICS.md). The final scheme will come from the quality study in docs/NUMERICS.md.
+
+## Build
+
+```sh
+. /work/rust/env.sh          # RUSTUP_HOME / CARGO_HOME / TMPDIR on /work (this machine)
+cargo build --release                    # binary: target/release/tn
+```
+
+The model folder holds the Hugging Face files `config.json`, `model.safetensors` (BF16) and `tokenizer.json`. The default is
+`/work/basalt-models/smollm2-135m`; override it with `--model DIR` or `TN_MODEL_DIR`.
+Weights are quantized when the model is loaded (about 2 s).
+
+## Run
+
+```sh
+tn adapters                                   # wgpu adapters (e.g. NVIDIA Vulkan, llvmpipe = lavapipe)
+tn info                                       # numerics version + hash of every model integer and table
+tn tokens alice29.txt                         # 41,933 tokens (bytes, CRLF kept; same ids as Python tokenizers)
+tn logits alice29.txt --backend gpu:nvidia --n 2048 --out lp.i32   # Q16 log2-probs [n, 49152]
+tn check prims                                # integer primitives: GPU vs Rust, every adapter, both dot4 modes
+tn check matmul                               # int8 GEMM: CPU scalar / AVX2 / GPU small+tiled / dp4 vs manual
+tn check forward alice29.txt --n 300          # full model: backends x batch splits x 2-stream decode, bitwise
+tn bench prefill alice29.txt --backend gpu:nvidia --batch 1024
+tn bench decode  alice29.txt --backend gpu:nvidia --seqs 1,8,16,32
+```
+
+Backends: `cpu-scalar` (reference loops), `cpu-simd` (AVX2 matmul, rayon), `gpu[:name-substring][:manual]`
+(`:manual` replaces `dot4I8Packed` with manual unpacking). Example: `gpu:llvmpipe` selects lavapipe.
+
+## Status
+
+See the end of this file for the measured numbers.
+
+- Tokenizer: alice29 gives 41,933 tokens with ids identical to the Python `tokenizers` output.
+- Integer primitives and int8 GEMM: bit-identical on NVIDIA RTX 5060 (Vulkan), lavapipe, CPU scalar and CPU AVX2, with both
+  `dot4I8Packed` and manual dot4 (1M random primitive inputs; 1,359 GEMM comparisons, batch 1-1024, random data and real layers).
+- Full forward pass: implemented on CPU and GPU, with sliding-window attention, a per-sequence ring KV cache and multi-sequence
+  batches. Cross-backend and batch-split results are below.
+- Quality with the provisional numerics (alice29, 513 positions vs float64): CE 3.880 vs 3.798 bits/token (+2.2%), top-1 agreement 85.8%.
+
+Not done yet: the ensemble and arithmetic coder, model download, the file format, and Metal / DX12 / AMD / Intel testing (planned in DESIGN.md).

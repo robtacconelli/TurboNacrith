@@ -1,0 +1,112 @@
+# Design: portable bit-exact SmolLM2 engine (Rust + wgpu + CPU)
+
+## Goal
+
+A file compressed on any machine must decompress on any other machine:
+Windows, Linux or macOS; NVIDIA, AMD, Intel or Apple GPU; or CPU only.
+The arithmetic coder needs the *identical* probability distribution on both sides, so the model output must be bit-identical
+across vendors, drivers, shader compilers, operating systems and the CPU path.
+
+## Why integers
+
+We cannot control how a driver's shader compiler treats floating point: FMA contraction, reassociation, fast-math, denormal
+flushing and transcendental accuracy all differ between vendors and versions. The rule is:
+
+> **No floating point in anything that affects the probabilities.** Every value from the token embedding to the output log-probs
+> is an integer, and every rounding step is written out in code.
+
+Integer addition and multiplication are exact (we never overflow: every range is bounded and documented in `ints.rs`).
+Integer max and sum are associative and commutative, so **any reduction order, tiling, split-K, warp/wavefront size or thread
+count gives the same bits**. A backend therefore only has to evaluate the same integer expression, not reproduce an
+evaluation order. This is the key difference from basalt-smol, which is bit-exact only on one GPU type: its fp32
+results depend on a fixed reduction order.
+
+Floating point appears in only two places, both on the CPU at model load time, both using only IEEE-754 basic operations
+(which every conforming platform evaluates identically; Rust does not contract to FMA and uses SSE2/NEON, never x87):
+1. weight quantization (`round(w*127/max|w|)` from BF16 values; exact f64);
+2. table generation (exp2, log2, SiLU, RoPE) with our own exp/ln/sin/cos in `detmath.rs`. The platform libm is never used.
+The resulting integers are hashed (`tn info`). A CI check of this hash on every platform catches any deviation.
+
+The current scheme is in [PROVISIONAL_NUMERICS.md](PROVISIONAL_NUMERICS.md). The final one will be in NUMERICS.md (quality study).
+
+## Architecture
+
+```
+crates/
+  tn-model   config, safetensors (BF16/F16/F32), quantization -> QModel, tables,
+             ints.rs = the definition of every integer operation (scalar Rust)
+  tn-cpu     CPU backend: scalar reference + AVX2 (vpmaddwd) matmul, rayon threads
+  tn-gpu     wgpu backend: WGSL kernels (shaders/*.wgsl), each a line-by-line mirror of ints.rs
+  tn-cli     `tn` binary: tokens, logits, check, bench, adapters, info
+```
+
+API (`tn_model::Backend`): `forward(rows: &[Row{seq,pos,token}], out)` appends tokens to per-sequence KV caches and
+returns n x 49152 log2-probabilities (Q16). Rows of a call may belong to different sequences (multi-stream decode)
+or be consecutive positions of one sequence (prefill). All K/V of a call is written before any row attends.
+Attention covers keys `pos-W+1..=pos` (sliding window, ring buffer of `W + max_batch` slots, RoPE at absolute positions).
+
+GPU pipeline per forward call (one command buffer, one submit): embed, then per layer
+`rmsnorm_quant -> gemm(qkv) -> qkv_post (rope+quant, K/V write) -> attention -> rowquant -> gemm(o, +res) ->
+rmsnorm_quant -> gemm(gate|up) -> swiglu_quant -> gemm(down, +res)`, then `rmsnorm_quant -> gemm(head) -> logsoftmax`.
+GEMM uses `gemm_small` (4 columns x 8 rows per workgroup, K split over 16 lanes) up to 16 rows and `gemm_tiled` (64x64 tiles)
+above. Both are exact, so the switch point does not change results.
+
+`dot4I8Packed` (WGSL packed_4x8_integer_dot_product) is used when the instance reports it. Otherwise a manual
+sign-extend-and-multiply `dot4` is substituted. Both are the same integer function by definition, and checks run both.
+
+## Batch invariance
+
+A token's output depends only on its own row and on the K/V entries of its own sequence at positions `pos-W+1..=pos`:
+- every row operation (norm, quantization, SiLU, RoPE, log-softmax) reads only its row;
+- GEMM rows are independent, and their exact integer sums do not depend on tiling or batch size;
+- per-token K/V entries are a deterministic function of the token's row, whichever call produced them;
+- attention for a query reduces over its own window with exact integer sums.
+So splitting a text into calls of any size, mixing sequences in a batch, or decoding one token at a time all give identical
+bits. `tn check forward` verifies this (splits 1/7/64/300 with irregular composition, plus a 2-sequence interleaved decode).
+
+## Keeping backends identical
+
+- One definition: `ints.rs`. The CPU calls it directly. WGSL mirrors it function by function, emulating u64 as `vec2<u32>`
+  and never relying on shifts of 32 or more bits (WGSL masks the shift amount, Rust forbids it). Integer division is only
+  done by non-zero values.
+- `tn check prims`: about 1M random and edge-case inputs through every primitive on each adapter, compared with Rust.
+- `tn check matmul`: CPU scalar vs CPU SIMD vs every adapter x {dot4I8Packed, manual} x {small, tiled}, on random data
+  (full int8 range) for batch 1-1024 and on real weight matrices.
+- `tn check forward`: full model across backends and batch splits, compared bitwise (hash plus element count).
+- lavapipe (Mesa's software Vulkan, `llvmpipe`) is used as a second, completely different Vulkan implementation on this machine.
+
+## Cross-platform test plan (later)
+
+| target | path | what to run |
+| --- | --- | --- |
+| macOS arm64 (Apple GPU) | wgpu Metal (naga MSL) | `tn check prims/matmul/forward`, compare hashes with the Linux reference |
+| macOS arm64 CPU | NEON (portable i16 path auto-vectorizes to smlal; add explicit `sdot` kernel) | same |
+| Windows x64 NVIDIA/AMD/Intel | wgpu DX12 (naga HLSL, `dot4add_i8packed` on SM6.4) and Vulkan | same |
+| Linux AMD (RADV), Intel (ANV) | wgpu Vulkan | same; note wave64 is irrelevant (exact sums) |
+| CPU only, any OS | tn-cpu | same |
+
+CI: a golden file per numerics version holding the hash of the model + tables, of the primitive outputs on a fixed
+seed, and of the full output on a fixed text prefix. Every platform job must reproduce all three. Cross-decode test:
+compress on platform A, decompress on platform B, for every pair in the matrix (once the coder exists).
+
+Watch points: WGSL integer overflow wraps (we never overflow); `countLeadingZeros`, `dot4I8Packed` and arithmetic `>>` on
+i32 are fully specified; the 16 KiB workgroup memory minimum (attention uses 8 KiB for W <= 2048 plus 4 KiB);
+`max_storage_buffer_binding_size` (lavapipe 128 MiB limits the full log-prob output to about 680 rows per call; DX12 and Metal
+limits must be checked); buffer counts per stage (qkv_post and attention use 9 storage buffers; K/V buffers can be merged if
+an adapter allows only 8).
+
+## File format versioning (idea)
+
+The stream header carries `model id` (e.g. `HuggingFaceTB/SmolLM2-135M`), `revision` (commit hash of the HF files,
+checked against the safetensors SHA-256 on download), `numerics version` (e.g. `prov-0.1`, later `int-1.0`; bumped whenever
+any output bit can change), plus the window and other stream parameters. A decoder refuses a stream whose numerics
+version it does not implement; old numerics versions stay supported as long as their files must decode.
+The model + tables hash can be stored too as a cheap end-to-end guard.
+
+## Performance notes
+
+See README.md for measured numbers. The main levers left:
+- GEMM: `gemm_tiled` is a plain 64x64 tile with 4x4 per thread. Larger register tiles and double buffering would help.
+- attention: one workgroup per (row, head) re-reads K/V for each of the 3 query heads of a KV group. Grouping them, and
+  i32 partial sums instead of the 64-bit adds, are both easy wins.
+- decode: about 300 dispatches per step and a host round trip per step. Batching streams already amortizes the weight reads.

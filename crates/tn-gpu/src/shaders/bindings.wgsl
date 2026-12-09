@@ -10,7 +10,7 @@ struct P {
     cap: u32,
     window: u32,
     dy0: vec2<u32>,
-    pad0: u32,
+    a8: u32,      // gemm: 1 = int8 activations (W8A8 test path)
     pad1: u32,
 }
 struct Row { seq: u32, pos: u32, token: u32 }

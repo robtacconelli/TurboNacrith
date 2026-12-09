@@ -1,4 +1,5 @@
-//! int8 x int8 -> i32 matrix products. acc[r][j] = sum_k x[r][k] * w[j][k].
+//! Exact integer matrix products acc[r][j] = sum_k x[r][k] * w[j][k] (i64 result).
+//! Activations are int16 (W8A16, the production path) or int8 (W8A8, kept for tests).
 //! All variants give identical results (exact integer sums).
 
 use rayon::prelude::*;
@@ -11,7 +12,7 @@ pub enum Kernel {
     Simd,
 }
 
-struct SendPtr(*mut i32);
+struct SendPtr(*mut i64);
 unsafe impl Send for SendPtr {}
 unsafe impl Sync for SendPtr {}
 
@@ -23,26 +24,31 @@ pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
     s
 }
 
-/// Scalar reference: x [n,k] i8, w [m,k] i8 -> acc [n,m]
-pub fn gemm_scalar(x: &[i8], w: &[i8], n: usize, m: usize, k: usize, acc: &mut [i32]) {
+/// Scalar reference: x [n,k] (i8 or i16), w [m,k] i8 -> acc [n,m] (exact i64)
+pub fn gemm_scalar<X: Copy + Into<i64> + Sync>(x: &[X], w: &[i8], n: usize, m: usize, k: usize, acc: &mut [i64]) {
     acc[..n * m].par_chunks_mut(m).enumerate().for_each(|(r, out)| {
         let xr = &x[r * k..(r + 1) * k];
         for j in 0..m {
-            out[j] = dot_i8(xr, &w[j * k..(j + 1) * k]);
+            let wr = &w[j * k..(j + 1) * k];
+            let mut s = 0i64;
+            for i in 0..k {
+                s += xr[i].into() * wr[i] as i64;
+            }
+            out[j] = s;
         }
     });
 }
 
 #[inline]
-fn dot_i16_portable(a: &[i16], b: &[i16]) -> i32 {
-    // written so LLVM vectorizes it to pmaddwd / smlal
+fn dot_i16_portable(a: &[i16], b: &[i16]) -> i64 {
+    // written so LLVM vectorizes it to pmaddwd / smlal; lanes stay exact in i32 for k <= 4096
     let mut s = [0i32; 8];
     for (ca, cb) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
         for l in 0..8 {
             s[l] += ca[l] as i32 * cb[l] as i32;
         }
     }
-    s.iter().sum()
+    s.iter().map(|&v| v as i64).sum()
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -50,18 +56,18 @@ mod avx2 {
     use std::arch::x86_64::*;
 
     #[inline(always)]
-    unsafe fn hsum(v: __m256i) -> i32 {
-        let lo = _mm256_castsi256_si128(v);
-        let hi = _mm256_extracti128_si256(v, 1);
-        let s = _mm_add_epi32(lo, hi);
-        let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b01_00_11_10));
-        let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b10_11_00_01));
-        _mm_cvtsi128_si32(s)
+    unsafe fn hsum(v: __m256i) -> i64 {
+        // widen the 8 exact i32 lanes to i64 before adding them
+        let lo = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(v));
+        let hi = _mm256_cvtepi32_epi64(_mm256_extracti128_si256(v, 1));
+        let s = _mm256_add_epi64(lo, hi);
+        let s2 = _mm_add_epi64(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
+        _mm_cvtsi128_si64(s2) + _mm_extract_epi64(s2, 1)
     }
 
     /// 2 activation rows x 4 weight rows; k multiple of 16.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn tile_2x4(x0: *const i16, x1: *const i16, w: *const i16, k: usize, out: &mut [[i32; 4]; 2]) {
+    pub unsafe fn tile_2x4(x0: *const i16, x1: *const i16, w: *const i16, k: usize, out: &mut [[i64; 4]; 2]) {
         let mut a = [_mm256_setzero_si256(); 8];
         let mut i = 0;
         while i < k {
@@ -81,7 +87,7 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub unsafe fn tile_1x4(x0: *const i16, w: *const i16, k: usize, out: &mut [i32; 4]) {
+    pub unsafe fn tile_1x4(x0: *const i16, w: *const i16, k: usize, out: &mut [i64; 4]) {
         let mut a = [_mm256_setzero_si256(); 4];
         let mut i = 0;
         while i < k {
@@ -109,9 +115,10 @@ pub fn have_avx2() -> bool {
     }
 }
 
-/// SIMD path: x16 [n,k] i16, w16 [m,k] i16 (k % 16 == 0, m % 4 == 0) -> acc [n,m]
-pub fn gemm_simd(x16: &[i16], w16: &[i16], n: usize, m: usize, k: usize, acc: &mut [i32]) {
-    assert!(k % 16 == 0 && m % 4 == 0);
+/// SIMD path: x16 [n,k] i16, w16 [m,k] i16 (int8 values widened) (k % 16 == 0, k <= 2048,
+/// m % 4 == 0) -> acc [n,m]. Each i32 lane sums k/16 vpmaddwd pairs (|pair| <= 2^23): exact.
+pub fn gemm_simd(x16: &[i16], w16: &[i16], n: usize, m: usize, k: usize, acc: &mut [i64]) {
+    assert!(k % 16 == 0 && m % 4 == 0 && k <= 2048);
     let avx2 = have_avx2();
     // blocks: rows of 64, columns of 64 (weights block = 64*k*2 bytes, stays in L2)
     let rb = 64usize;
@@ -130,7 +137,7 @@ pub fn gemm_simd(x16: &[i16], w16: &[i16], n: usize, m: usize, k: usize, acc: &m
             let mut r = r0;
             while r < r1 {
                 if avx2 && r + 1 < r1 {
-                    let mut o = [[0i32; 4]; 2];
+                    let mut o = [[0i64; 4]; 2];
                     #[cfg(target_arch = "x86_64")]
                     unsafe {
                         avx2::tile_2x4(x16.as_ptr().add(r * k), x16.as_ptr().add((r + 1) * k), wj.as_ptr(), k, &mut o)
@@ -142,7 +149,7 @@ pub fn gemm_simd(x16: &[i16], w16: &[i16], n: usize, m: usize, k: usize, acc: &m
                     }
                     r += 2;
                 } else {
-                    let mut o = [0i32; 4];
+                    let mut o = [0i64; 4];
                     if avx2 {
                         #[cfg(target_arch = "x86_64")]
                         unsafe {
