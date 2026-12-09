@@ -1,0 +1,2 @@
+tests/golden/*.orig binary
+tests/golden/*.tnc binary
