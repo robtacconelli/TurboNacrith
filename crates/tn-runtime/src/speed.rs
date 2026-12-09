@@ -33,19 +33,61 @@ impl Speed {
     /// `longest_stream_tokens` tokens (both are in the block list of `inspect_file`).
     /// A block takes as many steps as its longest stream has tokens.
     pub fn decode_secs(&self, streams: usize, longest_stream_tokens: u64) -> f64 {
-        let pick = |list: &[(usize, f64)]| -> (usize, f64) {
-            // the measured count at or above `streams`, else the largest one (used in several groups)
-            list.iter().copied().find(|&(n, _)| n >= streams).or(list.last().copied()).unwrap_or((1, 0.0))
-        };
-        let (n, full) = pick(&self.decode_step_secs);
-        let (_, start) = pick(&self.decode_step_secs_start);
-        let groups = streams.max(1).div_ceil(n.max(1)) as f64;
+        let streams = streams.max(1);
+        let largest = self.decode_step_secs.last().map(|x| x.0).unwrap_or(1).max(1);
+        // more streams than were measured together are stepped in several groups
+        let groups = streams.div_ceil(largest) as f64;
+        let n = streams.min(largest);
+        let (full, start) = (step_at(&self.decode_step_secs, n), step_at(&self.decode_step_secs_start, n));
         // the step time grows from `start` to `full` over the first `window` tokens
         let w = self.window.max(1) as f64;
         let l = longest_stream_tokens as f64;
         let ramp = l.min(w);
         let ramp_secs = ramp * (start + (start + (full - start) * ramp / w)) / 2.0;
         groups * (ramp_secs + (l - ramp) * full)
+    }
+}
+
+/// Step time for `n` streams from measurements at a few counts (linear in between).
+fn step_at(list: &[(usize, f64)], n: usize) -> f64 {
+    let Some(&(n0, t0)) = list.first() else { return 0.0 };
+    if n <= n0 {
+        return t0;
+    }
+    for pair in list.windows(2) {
+        let ((a, ta), (b, tb)) = (pair[0], pair[1]);
+        if n <= b {
+            return ta + (tb - ta) * (n - a) as f64 / (b - a) as f64;
+        }
+    }
+    list.last().unwrap().1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimate_interpolates_streams_and_context() {
+        let engine = EngineInfo { name: "x".into(), is_gpu: true, max_seqs: 32, max_batch: 256, device_bytes: 0 };
+        // the figures measured on the RTX 5060 (ms per step, window full / start of a stream)
+        let s = Speed {
+            engine,
+            load_secs: 0.0,
+            compress_tokens_per_sec: 3600.0,
+            decode_step_secs: vec![(1, 0.0051), (8, 0.0079), (32, 0.0169)],
+            decode_step_secs_start: vec![(1, 0.0037), (8, 0.0057), (32, 0.0095)],
+            window: 2048,
+        };
+        // alice29: 1 stream of 41,933 tokens decoded in 230 s, 10 streams of 4,194 in 32.6 s,
+        // 32 streams of 1,311 in 15.1 s, 8 streams of 5,242 in 38.3 s
+        for (streams, longest, real) in [(1usize, 41_933u64, 230.0f64), (10, 4_194, 32.6), (32, 1_311, 15.1), (8, 5_242, 38.3)] {
+            let est = s.decode_secs(streams, longest);
+            assert!((est / real - 1.0).abs() < 0.15, "{streams} streams: estimated {est:.1} s, measured {real} s");
+        }
+        // more streams than one group: two groups of 32
+        assert!((s.decode_secs(64, 100) / s.decode_secs(32, 100) - 2.0).abs() < 1e-9);
+        assert_eq!(step_at(&[], 4), 0.0);
     }
 }
 
