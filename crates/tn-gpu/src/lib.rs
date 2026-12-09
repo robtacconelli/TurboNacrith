@@ -63,7 +63,36 @@ pub fn list_adapters() -> Vec<String> {
         .collect()
 }
 
+/// A device failure reported by wgpu outside an error scope. Without a handler wgpu panics
+/// on these; `Gpu` records the first one instead and every later call on that device returns
+/// it (`err.downcast_ref::<GpuError>()`). A `Gpu` that reported one must be dropped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GpuError {
+    /// a buffer could not be allocated (device memory exhausted)
+    OutOfMemory,
+    /// the device went away (driver reset, adapter removed); the text is the driver's reason
+    DeviceLost(String),
+    /// any other error raised by the device (a validation or internal error: a bug)
+    Device(String),
+}
+
+impl std::fmt::Display for GpuError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GpuError::OutOfMemory => write!(f, "the GPU ran out of memory"),
+            GpuError::DeviceLost(why) => write!(f, "the GPU device was lost ({why})"),
+            GpuError::Device(what) => write!(f, "GPU device error: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for GpuError {}
+
+type Fault = Arc<std::sync::Mutex<Option<GpuError>>>;
+
 pub struct Gpu {
+    /// first device error seen by the uncaptured-error or device-lost callbacks
+    fault: Fault,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub info: wgpu::AdapterInfo,
@@ -101,7 +130,32 @@ impl Gpu {
         .context("request_device")?;
         let lf = inst.wgsl_language_features();
         let native_dot = !force_manual_dot && lf.contains(wgpu::WgslLanguageFeatures::Packed4x8IntegerDotProduct);
-        Ok(Gpu { device, queue, info, native_dot, limits })
+        // Record device errors instead of letting wgpu's default handler panic.
+        let fault: Fault = Arc::default();
+        let slot = fault.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            let g = match &e {
+                wgpu::Error::OutOfMemory { .. } => GpuError::OutOfMemory,
+                other => GpuError::Device(other.to_string()),
+            };
+            slot.lock().unwrap().get_or_insert(g);
+        }));
+        let slot = fault.clone();
+        device.set_device_lost_callback(move |reason, why| {
+            // `Destroyed` is the normal end of a device (it was dropped)
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                *slot.lock().unwrap() = Some(GpuError::DeviceLost(why));
+            }
+        });
+        Ok(Gpu { fault, device, queue, info, native_dot, limits })
+    }
+
+    /// `Err(GpuError)` once the device reported an error (see [`GpuError`]).
+    pub fn check(&self) -> Result<()> {
+        match self.fault.lock().unwrap().clone() {
+            Some(e) => Err(e.into()),
+            None => Ok(()),
+        }
     }
 
     pub fn name(&self) -> String {
@@ -139,7 +193,10 @@ impl Gpu {
         sl.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| anyhow!("poll: {e:?}"))?;
+        let polled = self.device.poll(wgpu::PollType::wait_indefinitely());
+        // a recorded device error explains whatever failed after it
+        self.check()?;
+        polled.map_err(|e| anyhow!("poll: {e:?}"))?;
         rx.recv()?.map_err(|e| anyhow!("map: {e:?}"))?;
         let v = sl.get_mapped_range().map_err(|e| anyhow!("{e:?}"))?.to_vec();
         st.unmap();
@@ -147,7 +204,9 @@ impl Gpu {
     }
 
     pub fn wait(&self) -> Result<()> {
-        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| anyhow!("poll: {e:?}"))?;
+        let polled = self.device.poll(wgpu::PollType::wait_indefinitely());
+        self.check()?;
+        polled.map_err(|e| anyhow!("poll: {e:?}"))?;
         Ok(())
     }
 }
@@ -386,6 +445,8 @@ impl GpuBackend {
         } else {
             None
         };
+        // buffer allocation failures (out of memory) are reported here, not by a panic
+        gpu.check()?;
         Ok(GpuBackend { gpu, m, opts, k, act, embed_bg, layers, normf, head, cdf_bg, rope, prof, _keep: keep, fuse_max: std::env::var("TN_FUSE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(4), gemv_max: std::env::var("TN_GEMV_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16), small_max: std::env::var("TN_SMALL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16) })
     }
 
@@ -597,6 +658,7 @@ impl Backend for GpuBackend {
             return Ok(());
         }
         self.check_rows(rows)?;
+        self.gpu.check()?;
         let bytes = self.run(rows, if out.is_some() { Out::Logits } else { Out::None })?;
         if let (Some(o), Some(b)) = (out, bytes) {
             o[..n * self.m.cfg.vocab].copy_from_slice(bytemuck::cast_slice(&b));
@@ -610,6 +672,7 @@ impl Backend for GpuBackend {
             return Ok(());
         }
         self.check_rows(rows)?;
+        self.gpu.check()?;
         let b = self.run(rows, Out::Cdf(&queries[..n]))?.unwrap();
         let w: &[u32] = bytemuck::cast_slice(&b);
         for i in 0..n {

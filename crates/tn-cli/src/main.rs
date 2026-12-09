@@ -156,8 +156,23 @@ pub fn hash_i32(h: u64, x: &[i32]) -> u64 {
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("error: {e:#}");
+        eprintln!("error: {e:#}{}", hint(&e));
         std::process::exit(1);
+    }
+}
+
+/// What to do about an error, in command-line terms (the library's messages are neutral).
+fn hint(e: &anyhow::Error) -> String {
+    use tn_runtime::codec::CodecError;
+    use tn_runtime::{ErrorKind, GpuError, ModelError};
+    match tn_runtime::error_kind(e) {
+        ErrorKind::Codec(CodecError::OutputExists { .. }) => " (use --force to overwrite)".into(),
+        ErrorKind::Codec(CodecError::IsArchive { .. }) => ": `tn decompress FILE -o FOLDER`".into(),
+        ErrorKind::Model(ModelError::Missing { dir, .. }) => format!(". Run `tn model download --model-dir {}` or point to a complete folder", dir.display()),
+        ErrorKind::Model(ModelError::Mismatch { .. }) => ". Restore the files with `tn model download`".into(),
+        ErrorKind::Gpu(GpuError::OutOfMemory) => ". Close other programs that use the GPU, or use --device cpu".into(),
+        ErrorKind::Gpu(GpuError::DeviceLost(_)) => ". Run the command again, or use --device cpu".into(),
+        _ => String::new(),
     }
 }
 

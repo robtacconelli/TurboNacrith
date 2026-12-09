@@ -9,6 +9,7 @@ use std::time::Instant;
 use tn_codec::container::Header;
 use tn_codec::pipeline::{Engine, EngineReq, ModelInfo, ModelProvider};
 use tn_codec::tokens::TextTokenizer;
+use tn_gpu::GpuError;
 use tn_model::{BackendOpts, QModel};
 
 /// Rows per call on the CPU (keeps the logit buffer and the progress steps small).
@@ -32,7 +33,28 @@ pub struct LocalProvider {
     pool: Vec<Pooled>,
     /// what the engine currently lent to the pipeline was built for
     lent: Option<EngineReq>,
+    /// the engine made or reused last
+    last: Option<EngineInfo>,
 }
+
+/// The engine a provider handed out last: what `auto` resolved to and the real batch limits
+/// (the adapter's buffer limits and memory can make them smaller than requested).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineInfo {
+    /// backend name as shown in results, e.g. `gpu: NVIDIA GeForce RTX 5060 (Vulkan, dot4I8Packed)` or `cpu-simd-avx2`
+    pub name: String,
+    pub is_gpu: bool,
+    /// sequences (streams) stepped together when decoding
+    pub max_seqs: usize,
+    /// rows per model call when compressing
+    pub max_batch: usize,
+}
+
+// A provider can be built on one thread and used on another (it is not `Sync`: one run at a time).
+const _: fn() = || {
+    fn is_send<T: Send>() {}
+    is_send::<LocalProvider>();
+};
 
 #[derive(Clone)]
 struct GpuInfo {
@@ -65,7 +87,23 @@ impl LocalProvider {
 
     /// Like `new`, with the messages, download progress and cancellation routed through `hooks`.
     pub fn with_hooks(model_dir_flag: Option<PathBuf>, device: &str, hooks: Hooks) -> LocalProvider {
-        LocalProvider { model_dir_flag, device: device.to_string(), hooks, spec: None, dir: None, qm: None, tk: None, gpu: None, pool: Vec::new(), lent: None }
+        LocalProvider { model_dir_flag, device: device.to_string(), hooks, spec: None, dir: None, qm: None, tk: None, gpu: None, pool: Vec::new(), lent: None, last: None }
+    }
+
+    /// Route the model download's progress and cancellation to the `Progress` of the next
+    /// run (a `Progress` belongs to one run; the provider lives for the application).
+    pub fn set_progress(&mut self, progress: Option<Arc<tn_codec::Progress>>) {
+        self.hooks.progress = progress;
+    }
+
+    /// The engine handed out last, `None` before the first run that needed the model.
+    pub fn last_engine(&self) -> Option<&EngineInfo> {
+        self.last.as_ref()
+    }
+
+    /// Drop the idle engines (they hold device memory) and keep the loaded model.
+    pub fn release_engines(&mut self) {
+        self.pool.clear();
     }
 
     fn dir(&self) -> Result<&Path> {
@@ -176,7 +214,7 @@ impl ModelProvider for LocalProvider {
             // a software rasterizer (lavapipe, WARP) is slower than the CPU backend
             cpu_kernel = Some(tn_cpu::gemm::Kernel::Simd);
         }
-        let (max_batch, max_seqs) = match (&cpu_kernel, &self.gpu) {
+        let (max_batch, mut max_seqs) = match (&cpu_kernel, &self.gpu) {
             (Some(_), _) => (req.max_batch.min(CPU_BATCH).max(1), req.max_seqs.max(1)),
             (None, Some(g)) => gpu_capacity(g.max_binding, &m, req),
             (None, None) => unreachable!(),
@@ -190,18 +228,24 @@ impl ModelProvider for LocalProvider {
             let mut e = p.engine;
             e.backend.reset();
             self.lent = Some(p.req);
+            self.last = Some(EngineInfo { name: e.name.clone(), is_gpu: cpu_kernel.is_none(), max_seqs: e.max_seqs, max_batch: e.max_batch });
             return Ok(e);
         }
-        let opts = BackendOpts { window: req.window, sinks: req.sinks, att16: req.att16, max_batch, max_seqs };
-        let backend: Box<dyn tn_model::Backend> = match (cpu_kernel, &self.gpu) {
-            (Some(k), _) => Box::new(tn_cpu::CpuBackend::new(m.clone(), k, opts)),
-            (None, Some(g)) => match tn_gpu::GpuBackend::new(m.clone(), opts.clone(), &g.name, manual) {
-                Ok(b) => Box::new(b),
-                Err(e) if self.pool.is_empty() => return Err(e),
-                Err(_) => {
+        let backend: Box<dyn tn_model::Backend + Send> = match (cpu_kernel, self.gpu.clone()) {
+            (Some(k), _) => Box::new(tn_cpu::CpuBackend::new(m.clone(), k, BackendOpts { window: req.window, sinks: req.sinks, att16: req.att16, max_batch, max_seqs })),
+            (None, Some(g)) => loop {
+                let opts = BackendOpts { window: req.window, sinks: req.sinks, att16: req.att16, max_batch, max_seqs };
+                match tn_gpu::GpuBackend::new(m.clone(), opts, &g.name, manual) {
+                    Ok(b) => break Box::new(b),
                     // idle engines hold device memory: free them and try once more
-                    self.pool.clear();
-                    Box::new(tn_gpu::GpuBackend::new(m.clone(), opts, &g.name, manual)?)
+                    Err(_) if !self.pool.is_empty() => self.pool.clear(),
+                    // Not enough device memory for this many sequences: decoding works with
+                    // fewer (the streams are stepped in several groups), only slower.
+                    Err(e) if matches!(e.downcast_ref::<GpuError>(), Some(GpuError::OutOfMemory)) && max_seqs > 1 => {
+                        self.hooks.say(&format!("not enough GPU memory to step {max_seqs} streams together; trying {}", max_seqs / 2));
+                        max_seqs /= 2;
+                    }
+                    Err(e) => return Err(e.context(format!("cannot create the engine on {}", g.name))),
                 }
             },
             (None, None) => unreachable!(),
@@ -209,11 +253,14 @@ impl ModelProvider for LocalProvider {
         let name = backend.name();
         // an engine serves any position
         self.lent = Some(EngineReq { max_pos: usize::MAX, ..req.clone() });
+        self.last = Some(EngineInfo { name: name.clone(), is_gpu: cpu_kernel.is_none(), max_seqs, max_batch });
         Ok(Engine { backend, name, max_seqs, max_batch, vocab, cdf_lut: lut, device_cdf: true })
     }
 
     fn recycle(&mut self, engine: Engine) {
         let Some(req) = self.lent.take() else { return };
+        // an engine whose device reported an error is not reused
+        // (the pipeline only returns engines after a success or a cancellation)
         self.pool.push(Pooled { req, engine });
         while self.pool.len() > POOL {
             self.pool.remove(0);

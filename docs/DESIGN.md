@@ -53,14 +53,36 @@ Library API for front ends (see the crate docs of `tn-runtime` for a complete ex
   number of files and folders (then it writes an archive); `read_header` tells a single file from an archive;
   `read_ends` returns the file table without the model; `extract_archive` extracts below a folder and removes what it
   created if it fails or is cancelled.
+- `compress_file_with` / `compress_paths_with` take `WriteOptions { overwrite, verify }`. With `verify` the unfinished
+  output is decoded again before it gets its name (block checksums, BLAKE3 of the whole content, and the checksum of
+  every file of an archive); a mismatch removes it. `PartFile::part_path()` is public for callers that do their own check.
+- `tn_codec::files::probe(paths)`: estimated split into text (for the model) and other data (for Brotli), and how much
+  of the other data is already dense (compressed or encrypted), from at most three 64 KiB samples per file.
 - `tn_codec::Progress`: shared state of a run. `snapshot()` (or a callback via `set_callback`) gives the phase
   (scanning, downloading model, loading model, compressing, decoding, verifying, done), bytes and tokens done / total,
-  blocks, model steps, and where the time went (model, coder, host I/O, load) in nanoseconds. `cancel()` stops the run
-  at the next model call (one decoding step, or one batch when encoding); the run returns the error `Cancelled`
-  (`tn_codec::is_cancelled(&err)`).
+  blocks, model steps, the pass (1 during the read-back check), for archives the file at the current position
+  (`entry_index`, `entry_count`, `entry_path`), and where the time went (model, coder, host I/O, load) in nanoseconds.
+  `cancel()` stops the run at the next model call (one decoding step, or one batch when encoding); the run returns the
+  error `Cancelled`. `reset()` makes the object ready for another run.
+  The time split is real on every device, and with the default settings it reads about 100 % model: the search of the
+  coder's interval in the CDF is done by the backend (inside the model call), so the host range coder costs tens of
+  nanoseconds per token against milliseconds for the model step.
+- Errors are `anyhow::Error` carrying typed values; never match message text. `tn_runtime::error_kind(&err)` returns
+  `Cancelled`, `Codec(&CodecError)` (output exists, unsafe archive entry, duplicate input, archive / single-file mix-up,
+  entry checksum), `Format(&FormatError)` (not a `.tnc`, unsupported version, truncated, corrupt), `Model(&ModelError)`
+  (unknown, missing, mismatch, download), `Gpu(&GpuError)` (out of memory, device lost, device error), `Io`, `Other`.
+  Messages are neutral; the CLI adds its own hints (`--force`, `tn model download`).
+- GPU failures are errors, not panics: `tn_gpu::Gpu` installs wgpu's uncaptured-error and device-lost callbacks and every
+  later call on that device returns the recorded `GpuError`. When an engine does not fit in device memory,
+  `LocalProvider` halves the number of streams stepped together until it does (decoding then runs in several groups);
+  only if one stream does not fit is `GpuError::OutOfMemory` returned. The provider stays usable after an error.
 - `tn_runtime::devices()`: `auto`, the CPU and every wgpu adapter with name, backend and kind; pass a `DeviceInfo::id`
-  to `LocalProvider::new` / `with_hooks`. `Hooks` routes messages and model-download progress to the application.
+  to `LocalProvider::new` / `with_hooks`. `Hooks` routes messages and model-download progress to the application;
+  `LocalProvider::set_progress` points the download at the `Progress` of the next run. `LocalProvider` is `Send` (build
+  it anywhere, use it from one thread at a time); `last_engine()` tells what `auto` chose and the real batch limits.
 - `tn_runtime::model_store::{status, install}`: is the model installed, how many bytes a download would fetch, fetch it.
+- `tn_codec::RECOMMENDED_STREAMS` (32, the default upper bound of streams per block) with the measurement behind it in
+  its documentation; `pipeline::stream_count` is the rule the encoder applies (one stream per 4096 tokens up to the bound).
 
 API (`tn_model::Backend`): `forward(rows: &[Row{seq,pos,token}], out)` appends tokens to per-sequence KV caches and
 returns n x 49152 logits (Q16, natural-log units). Rows of a call may belong to different sequences (multi-stream decode)

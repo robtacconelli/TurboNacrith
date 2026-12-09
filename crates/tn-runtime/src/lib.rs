@@ -39,8 +39,9 @@
 pub mod model_store;
 pub mod provider;
 
-pub use model_store::Hooks;
-pub use provider::LocalProvider;
+pub use model_store::{Hooks, ModelError};
+pub use provider::{EngineInfo, LocalProvider};
+pub use tn_gpu::GpuError;
 /// The codec library (pipeline, container, progress).
 pub use tn_codec as codec;
 
@@ -93,4 +94,50 @@ pub fn devices() -> Vec<DeviceInfo> {
         out.push(DeviceInfo { id: format!("gpu:{}", a.name), name: a.name.clone(), backend: format!("{:?}", a.backend), kind, detail: format!("{} {}", a.driver, a.driver_info).trim().to_string() });
     }
     out
+}
+
+/// What an error of a run is, for a front end that explains it. Every variant that carries
+/// a reference gives access to the details (paths, entry names, the driver's reason).
+#[derive(Clone, Copy, Debug)]
+pub enum ErrorKind<'a> {
+    /// `Progress::cancel` was called; nothing was left behind
+    Cancelled,
+    /// output exists, unsafe archive entry, duplicate input, archive / single-file mix-up, ...
+    Codec(&'a codec::CodecError),
+    /// not a `.tnc` file, unsupported version, truncated or damaged file
+    Format(&'a codec::FormatError),
+    /// model unknown to this build, missing, altered, or its download failed
+    Model(&'a ModelError),
+    /// out of device memory, device lost, or another device error
+    Gpu(&'a GpuError),
+    /// an operating-system error on a file or folder (not found, permission, disk full)
+    Io(&'a std::io::Error),
+    /// anything else: show the text
+    Other,
+}
+
+/// Classify an error returned by `tn-codec` / `tn-runtime`, looking through added context.
+/// This replaces matching on message text.
+pub fn error_kind(e: &anyhow::Error) -> ErrorKind<'_> {
+    for c in e.chain() {
+        if c.downcast_ref::<codec::Cancelled>().is_some() {
+            return ErrorKind::Cancelled;
+        }
+        if let Some(x) = c.downcast_ref::<codec::CodecError>() {
+            return ErrorKind::Codec(x);
+        }
+        if let Some(x) = c.downcast_ref::<codec::FormatError>() {
+            return ErrorKind::Format(x);
+        }
+        if let Some(x) = c.downcast_ref::<ModelError>() {
+            return ErrorKind::Model(x);
+        }
+        if let Some(x) = c.downcast_ref::<GpuError>() {
+            return ErrorKind::Gpu(x);
+        }
+    }
+    match e.chain().find_map(|c| c.downcast_ref::<std::io::Error>()) {
+        Some(io) => ErrorKind::Io(io),
+        None => ErrorKind::Other,
+    }
 }
