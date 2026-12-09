@@ -50,6 +50,31 @@ pub struct Params {
 pub const DEFAULT_BLOCK_SIZE: usize = 4 << 20;
 pub const DEFAULT_MAX_STREAMS: usize = 32;
 pub const DEFAULT_MIN_STREAM_TOKENS: usize = 4096;
+
+/// The recommended upper bound of streams per block (the default of `Params::max_streams`).
+///
+/// Streams are what makes decoding fast: all streams of a block are decoded together, one
+/// batched model call per token position. Each stream starts from an empty context, which
+/// costs about 30 bytes on English prose plus 4 bytes of metadata.
+///
+/// Measured on alice29.txt (152,089 bytes, 41,933 tokens), 2026-12-09, kernels of commit
+/// 1feff5a, whole-file sizes, decoding speed on an RTX 5060 (Vulkan) / Ryzen 7 5700 (16
+/// threads, machine shared with other jobs, so the CPU figures are lower bounds):
+///
+/// | streams | file bytes | vs 1 stream | GPU decode | CPU decode |
+/// |---|---|---|---|---|
+/// | 1  | 17,943 |        |   183 tok/s |  43 tok/s |
+/// | 8  | 18,163 | +1.2 % | 1,094 tok/s |  92 tok/s |
+/// | 32 | 19,028 | +6.0 % | 2,771 tok/s | 174 tok/s |
+/// | 64 | 19,938 | +11.1 % | (0.25 ms per token in the kernel benchmark, 1.6 times the rate of 32) | |
+///
+/// The size cost is per stream, not per byte, so the defaults bound it relative to the
+/// text: one stream per `DEFAULT_MIN_STREAM_TOKENS` (4096) tokens, at most 32 per block.
+/// A stream of 4096 tokens of prose is about 1.7 KB compressed, so the loss stays below
+/// about 2 % (alice29 gets 10 streams: 18,253 bytes, +1.7 %), and a full 4 MiB block with 32 streams
+/// loses 0.1 %. Above 32 the decoding speed still grows on a GPU, but the memory of the
+/// key/value cache grows with it (about 27 MB of device memory per stream at window 2048).
+pub const RECOMMENDED_STREAMS: usize = DEFAULT_MAX_STREAMS;
 pub const DEFAULT_STREAM_TOKEN_CAP: usize = 1 << 18;
 pub const DEFAULT_HEAD_SHIFT: u32 = 10;
 
@@ -94,7 +119,8 @@ pub struct EngineReq {
 }
 
 pub struct Engine {
-    pub backend: Box<dyn Backend>,
+    /// `Send`, so that a provider and its engines can be built on one thread and used on another
+    pub backend: Box<dyn Backend + Send>,
     pub name: String,
     pub max_seqs: usize,
     pub max_batch: usize,

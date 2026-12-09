@@ -86,7 +86,11 @@ enum Cmd {
         what: bench::BenchCmd,
     },
     /// Devices a run can use: the values of --device
-    Devices,
+    Devices {
+        /// measure each device for a few seconds (compression rate, decoding step time)
+        #[arg(long)]
+        speed: bool,
+    },
     /// List wgpu adapters
     Adapters,
     /// With a FILE: print the header and summary of a .tnc file. Without: model / table
@@ -156,8 +160,24 @@ pub fn hash_i32(h: u64, x: &[i32]) -> u64 {
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("error: {e:#}");
+        eprintln!("error: {e:#}{}", hint(&e));
         std::process::exit(1);
+    }
+}
+
+/// What to do about an error, in command-line terms (the library's messages are neutral).
+fn hint(e: &anyhow::Error) -> String {
+    use tn_runtime::codec::CodecError;
+    use tn_runtime::{ErrorKind, GpuError, ModelError};
+    match tn_runtime::error_kind(e) {
+        ErrorKind::Codec(CodecError::OutputExists { .. }) => " (use --force to overwrite)".into(),
+        ErrorKind::Codec(CodecError::IsArchive { .. }) => ": `tn decompress FILE -o FOLDER`".into(),
+        ErrorKind::Model(ModelError::Missing { dir, .. }) => format!(". Run `tn model download --model-dir {}` or point to a complete folder", dir.display()),
+        ErrorKind::Model(ModelError::Mismatch { .. }) => ". Restore the files with `tn model download`".into(),
+        ErrorKind::Gpu(GpuError::OutOfMemory) => ". Close other programs that use the GPU, or use --device cpu".into(),
+        ErrorKind::Gpu(GpuError::DeviceLost(_)) => ". Run the command again, or use --device cpu".into(),
+        ErrorKind::Gpu(GpuError::NoAdapter(_)) => " (`tn devices` lists the choices)".into(),
+        _ => String::new(),
     }
 }
 
@@ -173,9 +193,25 @@ fn run() -> Result<()> {
         Cmd::Bench { what: bench::BenchCmd::Codec { file, stream_counts, device, decode_device, codec, no_decode, save } } => {
             return codec_cmd::bench(cli.model_dir, &file, &stream_counts, &device, decode_device.as_deref(), &codec, no_decode, save.as_deref())
         }
-        Cmd::Devices => {
+        Cmd::Devices { speed } => {
             for d in tn_runtime::devices() {
                 println!("{:<34} {:<8} {:<13} {}", d.id, d.backend, format!("{:?}", d.kind), d.detail);
+                if speed && d.id != "auto" {
+                    let mut prov = engine::LocalProvider::new(cli.model_dir.clone(), &d.id, true);
+                    match tn_runtime::benchmark(&mut prov, &tn_runtime::codec::Progress::new()) {
+                        Ok(s) => {
+                            let steps: Vec<String> = s
+                                .decode_step_secs
+                                .iter()
+                                .zip(&s.decode_step_secs_start)
+                                .map(|((n, full), (_, start))| format!("{n} stream(s) {:.1} ms/step = {:.0} tok/s ({:.1} ms at the start of a stream)", full * 1e3, *n as f64 / full, start * 1e3))
+                                .collect();
+                            println!("    compress {:.0} tok/s; decode {}; load {:.1} s; device memory {} MB", s.compress_tokens_per_sec, steps.join(", "), s.load_secs, s.engine.device_bytes >> 20);
+                            println!("    estimate for a 150 KB text (42,000 tokens): extract {:.0} s as written by default (10 streams), {:.0} s with 1 stream", s.decode_secs(10, 4200), s.decode_secs(1, 42_000));
+                        }
+                        Err(e) => println!("    not usable: {e:#}"),
+                    }
+                }
             }
             return Ok(());
         }
@@ -191,7 +227,7 @@ fn run() -> Result<()> {
     let model = engine::model_dir(cli.model_dir.as_deref(), model_store::by_name(model_store::DEFAULT_MODEL)?, &model_store::Hooks::stderr())?;
     let cli = LegacyCli { model };
     match cmd {
-        Cmd::Compress(_) | Cmd::Decompress(_) | Cmd::Model { .. } | Cmd::Golden { .. } | Cmd::Devices => unreachable!(),
+        Cmd::Compress(_) | Cmd::Decompress(_) | Cmd::Model { .. } | Cmd::Golden { .. } | Cmd::Devices { .. } => unreachable!(),
         Cmd::Tokens { file, out } => {
             let ids = tokenize(&cli.model, &file)?;
             let bytes: Vec<u8> = ids.iter().flat_map(|x| x.to_le_bytes()).collect();

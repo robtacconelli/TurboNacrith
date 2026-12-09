@@ -85,6 +85,9 @@ pub struct CompressArgs {
     /// overwrite the output file
     #[arg(short, long)]
     pub force: bool,
+    /// decode the result again and compare before keeping it (costs a full decompression)
+    #[arg(long)]
+    pub verify: bool,
     /// no progress line
     #[arg(short, long)]
     pub quiet: bool,
@@ -361,7 +364,8 @@ pub fn compress(model_dir: Option<PathBuf>, a: CompressArgs) -> Result<()> {
     let mut prov = CliProvider::new(model_dir, &a.device, a.quiet);
     let prog = Arc::new(Progress::new());
     let ui = ProgressUi::start("Compressing", prog.clone(), !a.quiet);
-    let res = files::compress_paths(&a.inputs, &output, a.force, &a.codec.params(), &mut prov, &prog);
+    let w = files::WriteOptions { overwrite: a.force, verify: a.verify };
+    let res = files::compress_paths_with(&a.inputs, &output, w, &a.codec.params(), &mut prov, &prog);
     ui.finish(res.is_ok());
     let (st, skipped) = res?;
     let wall = t0.elapsed().as_secs_f64();
@@ -392,7 +396,24 @@ pub fn compress(model_dir: Option<PathBuf>, a: CompressArgs) -> Result<()> {
         commas((st.tokens as f64 / st.code_secs.max(1e-9)).round() as u64),
         st.engine.map(|e| format!(" on {e}")).unwrap_or_default()
     );
+    if a.verify {
+        println!("  verified    the file was decoded again and matches the input");
+    }
+    println!("{}", split_line(&prog.snapshot()));
     Ok(())
+}
+
+/// Where the time went (the buckets of `Progress`).
+fn split_line(s: &tn_codec::Snapshot) -> String {
+    let run = (s.model_ns + s.coder_ns + s.host_ns).max(1) as f64;
+    let pct = |ns: u64| 100.0 * ns as f64 / run;
+    format!(
+        "  where       model {:.1}%, range coder {:.2}%, host (reading, tokenizer, Brotli, checksums, writing) {:.1}%; {} model call(s)",
+        pct(s.model_ns),
+        pct(s.coder_ns),
+        pct(s.host_ns),
+        commas(s.steps)
+    )
 }
 
 pub fn decompress(model_dir: Option<PathBuf>, a: DecompressArgs) -> Result<()> {
@@ -435,6 +456,7 @@ pub fn decompress(model_dir: Option<PathBuf>, a: DecompressArgs) -> Result<()> {
         commas((st.tokens as f64 / st.code_secs.max(1e-9)).round() as u64),
         st.engine.map(|e| format!(" on {e}")).unwrap_or_default()
     );
+    println!("{}", split_line(&prog.snapshot()));
     Ok(())
 }
 

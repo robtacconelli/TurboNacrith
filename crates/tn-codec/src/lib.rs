@@ -6,11 +6,14 @@
 //! - `blob`: general-purpose compressor for binary segments
 //! - `head`: optional integer adaptive head
 //! - `pipeline`: compress / scan / decompress with streaming I/O
+//! - `archive`, `files`: archives and the path-to-path entry points
+//! - `error`, `progress`: typed errors; progress, timing and cancellation for front ends
 //! - `mock`: a fake model for tests of everything around the model
 
 pub mod archive;
 pub mod blob;
 pub mod container;
+pub mod error;
 pub mod files;
 pub mod head;
 pub mod mock;
@@ -21,6 +24,7 @@ pub mod segment;
 pub mod tokens;
 
 pub use container::{FormatError, Header, Trailer};
-pub use pipeline::{compress, decompress, scan, CompressStats, DecodeOptions, DecompressStats, Engine, EngineReq, FileIndex, ModelInfo, ModelProvider, Params};
-pub use files::{compress_file, compress_paths, decompress_file, extract_archive, inspect_file};
+pub use error::CodecError;
+pub use files::{compress_file, compress_file_with, compress_paths, compress_paths_with, decompress_file, extract_archive, inspect_file, probe, Probe, WriteOptions};
+pub use pipeline::{compress, decompress, scan, CompressStats, DecodeOptions, DecompressStats, Engine, EngineReq, FileIndex, ModelInfo, ModelProvider, Params, RECOMMENDED_STREAMS};
 pub use progress::{is_cancelled, Bucket, Cancelled, Phase, Progress, Snapshot};
