@@ -30,8 +30,10 @@ pub mod tag {
     pub const CONTEXT: u16 = 0x0011;
     pub const PREDICTOR: u16 = 0x0012;
     pub const CODER: u16 = 0x0013;
+    pub const CONTENT: u16 = 0x0014;
     pub const ORIGINAL: u16 = 0x0020;
     pub const TOTALS: u16 = 0x0021;
+    pub const ENTRIES: u16 = 0x0022;
     pub const CREATOR: u16 = 0x0030;
 }
 
@@ -42,6 +44,16 @@ pub const CODER_RC56: u64 = 1;
 /// Blob methods (block metadata).
 pub const BLOB_RAW: u64 = 0;
 pub const BLOB_BROTLI: u64 = 1;
+/// Content kinds (CONTENT section).
+pub const CONTENT_FILE: u64 = 0;
+pub const CONTENT_ARCHIVE: u64 = 1;
+/// End record size limit of an archive (its file table can be large).
+pub const MAX_ARCHIVE_END_LEN: usize = (1 << 31) - 64;
+/// File table limits.
+pub const MAX_ENTRIES: u64 = 1 << 32;
+pub const MAX_TABLE_LEN: u64 = 1 << 30;
+pub const MAX_PATH_LEN: usize = 4096;
+pub const MAX_COMPONENT_LEN: usize = 255;
 /// Predictor keys (PREDICTOR section). Every key is critical: an unknown key is refused.
 pub const KEY_ADAPTIVE_HEAD: &str = "adaptive_head_shift";
 
@@ -132,8 +144,201 @@ pub struct Header {
     pub cdf_bits: u64,
     pub min_count: u64,
     pub creator: Option<String>,
+    /// `CONTENT_FILE` (one file) or `CONTENT_ARCHIVE` (file table in the end record)
+    pub content_kind: u64,
     /// unknown optional sections, kept for round trips
     pub unknown: Vec<Section>,
+}
+
+/// Type of an archive entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EntryKind {
+    #[default]
+    File,
+    Dir,
+    Symlink,
+}
+
+/// One entry of an archive's file table (FORMAT.md section 5).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Entry {
+    pub kind: EntryKind,
+    /// relative, `/`-separated, UTF-8
+    pub path: String,
+    /// bytes in the content stream (files only)
+    pub size: u64,
+    /// xxh3-64 of the file's bytes (files only)
+    pub xxh3: u64,
+    /// link target (symbolic links only)
+    pub target: String,
+    /// (seconds since the Unix epoch, nanoseconds)
+    pub mtime: Option<(i64, u32)>,
+    /// permission bits (`mode & 0o7777`)
+    pub unix_mode: Option<u32>,
+    /// Windows FILE_ATTRIBUTE_* bits
+    pub win_attr: Option<u32>,
+}
+
+/// Why a path is not acceptable in an archive, or `None`.
+pub fn path_problem(path: &str) -> Option<&'static str> {
+    if path.is_empty() {
+        return Some("empty path");
+    }
+    if path.len() > MAX_PATH_LEN {
+        return Some("path longer than 4096 bytes");
+    }
+    if path.contains('\0') {
+        return Some("NUL in path");
+    }
+    if path.starts_with('/') {
+        return Some("absolute path");
+    }
+    for c in path.split('/') {
+        match c {
+            "" => return Some("empty path component"),
+            "." | ".." => return Some("'.' or '..' path component"),
+            _ if c.len() > MAX_COMPONENT_LEN => return Some("path component longer than 255 bytes"),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Check a file table against the rules of FORMAT.md section 5 (paths, duplicates, order,
+/// sizes). `content_size` is the ORIGINAL size.
+pub fn validate_entries(entries: &[Entry], content_size: u64) -> FResult<()> {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(entries.len());
+    let mut parents: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut total = 0u64;
+    for (i, e) in entries.iter().enumerate() {
+        if let Some(why) = path_problem(&e.path) {
+            return corrupt(format!("archive entry {i}: {why}"));
+        }
+        if !seen.insert(e.path.as_str()) {
+            return corrupt(format!("archive entry {i}: duplicate path '{}'", e.path));
+        }
+        if e.kind == EntryKind::Dir && parents.contains(e.path.as_str()) {
+            return corrupt(format!("archive entry {i}: directory '{}' is listed after its contents", e.path));
+        }
+        let mut p = e.path.as_str();
+        while let Some(k) = p.rfind('/') {
+            p = &p[..k];
+            if !parents.insert(p) {
+                break;
+            }
+        }
+        if e.kind != EntryKind::File && (e.size != 0 || e.xxh3 != 0) {
+            return corrupt(format!("archive entry {i}: only files have content"));
+        }
+        if let Some((_, ns)) = e.mtime {
+            if ns >= 1_000_000_000 {
+                return corrupt(format!("archive entry {i}: invalid time"));
+            }
+        }
+        total = total.checked_add(e.size).ok_or_else(|| FormatError::Corrupt("archive: file sizes overflow".into()))?;
+    }
+    // a file must not also be used as a directory
+    for e in entries {
+        if e.kind != EntryKind::Dir && parents.contains(e.path.as_str()) {
+            return corrupt(format!("archive: '{}' is both a file and a directory", e.path));
+        }
+    }
+    if total != content_size {
+        return corrupt(format!("archive: the files add up to {total} bytes but the content has {content_size}"));
+    }
+    Ok(())
+}
+
+fn encode_entries(entries: &[Entry]) -> Vec<u8> {
+    let mut t = Vec::with_capacity(entries.len() * 48);
+    for e in entries {
+        let kind = match e.kind {
+            EntryKind::File => 0u8,
+            EntryKind::Dir => 1,
+            EntryKind::Symlink => 2,
+        };
+        t.push(kind | (e.mtime.is_some() as u8) << 2 | (e.unix_mode.is_some() as u8) << 3 | (e.win_attr.is_some() as u8) << 4);
+        put_str(&mut t, &e.path);
+        match e.kind {
+            EntryKind::File => {
+                put_varint(&mut t, e.size);
+                t.extend_from_slice(&e.xxh3.to_le_bytes());
+            }
+            EntryKind::Symlink => put_str(&mut t, &e.target),
+            EntryKind::Dir => {}
+        }
+        if let Some((s, ns)) = e.mtime {
+            put_svarint(&mut t, s);
+            put_varint(&mut t, ns as u64);
+        }
+        if let Some(m) = e.unix_mode {
+            put_varint(&mut t, (m & 0o7777) as u64);
+        }
+        if let Some(a) = e.win_attr {
+            put_varint(&mut t, a as u64);
+        }
+    }
+    let (method, stored) = crate::blob::pack(&t, crate::blob::DEFAULT_QUALITY);
+    let mut d = Vec::with_capacity(stored.len() + 16);
+    put_varint(&mut d, entries.len() as u64);
+    put_varint(&mut d, method);
+    put_varint(&mut d, t.len() as u64);
+    d.extend_from_slice(&stored);
+    d
+}
+
+fn parse_entries(data: &[u8]) -> FResult<Vec<Entry>> {
+    let mut d = Reader::new(data);
+    let count = d.varint()?;
+    let method = d.varint()?;
+    let raw_len = d.varint()?;
+    if count > MAX_ENTRIES || raw_len > MAX_TABLE_LEN || count > raw_len {
+        return corrupt("archive: file table size is implausible");
+    }
+    let stored = d.rest();
+    let table = crate::blob::unpack(method, stored, raw_len as usize).map_err(|e| FormatError::Corrupt(format!("archive: file table: {e}")))?;
+    let mut r = Reader::new(&table);
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let kf = r.u8()?;
+        if kf >> 5 != 0 {
+            return Err(FormatError::UnknownCritical(format!("archive entry {i}: unknown flags {kf:#04x}")));
+        }
+        let kind = match kf & 3 {
+            0 => EntryKind::File,
+            1 => EntryKind::Dir,
+            2 => EntryKind::Symlink,
+            _ => return Err(FormatError::UnknownCritical(format!("archive entry {i}: unknown entry type"))),
+        };
+        let mut e = Entry { kind, path: r.str()?, ..Default::default() };
+        match kind {
+            EntryKind::File => {
+                e.size = r.varint()?;
+                e.xxh3 = r.u64()?;
+            }
+            EntryKind::Symlink => e.target = r.str()?,
+            EntryKind::Dir => {}
+        }
+        if kf & 4 != 0 {
+            let s = r.svarint()?;
+            let ns = r.varint()?;
+            if ns >= 1_000_000_000 {
+                return corrupt(format!("archive entry {i}: invalid time"));
+            }
+            e.mtime = Some((s, ns as u32));
+        }
+        if kf & 8 != 0 {
+            e.unix_mode = Some((r.varint()? & 0o7777) as u32);
+        }
+        if kf & 16 != 0 {
+            e.win_attr = Some(r.varint()? as u32);
+        }
+        out.push(e);
+    }
+    if !r.done() {
+        return corrupt("archive: file table has trailing bytes");
+    }
+    Ok(out)
 }
 
 /// End record: what is only known once the whole input has been read.
@@ -144,6 +349,8 @@ pub struct Trailer {
     pub checksum: Vec<u8>,
     pub block_count: u64,
     pub token_count: u64,
+    /// the file table of an archive (`None` for a single file)
+    pub entries: Option<Vec<Entry>>,
     pub unknown: Vec<Section>,
 }
 
@@ -181,6 +388,12 @@ impl<'a> Reader<'a> {
     }
     pub fn done(&self) -> bool {
         self.i >= self.b.len()
+    }
+    /// Everything not yet read.
+    pub fn rest(&mut self) -> &'a [u8] {
+        let s = &self.b[self.i..];
+        self.i = self.b.len();
+        s
     }
     pub fn bytes(&mut self, n: usize) -> FResult<&'a [u8]> {
         if n > self.b.len() - self.i {
@@ -311,6 +524,11 @@ impl Header {
         put_varint(&mut d, self.cdf_bits);
         put_varint(&mut d, self.min_count);
         put_section(&mut s, tag::CODER, true, &d);
+        if self.content_kind != CONTENT_FILE {
+            d.clear();
+            put_varint(&mut d, self.content_kind);
+            put_section(&mut s, tag::CONTENT, true, &d);
+        }
         if let Some(c) = &self.creator {
             d.clear();
             put_str(&mut d, c);
@@ -415,6 +633,7 @@ impl Header {
                     h.min_count = d.varint()?;
                 }
                 tag::CREATOR => h.creator = Some(d.str()?),
+                tag::CONTENT => h.content_kind = d.varint()?,
                 _ => return Ok(false),
             }
             if !d.done() {
@@ -440,6 +659,9 @@ impl Header {
                 "coder id {} with {}-bit total and minimum count {} is not supported",
                 self.coder_id, self.cdf_bits, self.min_count
             )));
+        }
+        if self.content_kind != CONTENT_FILE && self.content_kind != CONTENT_ARCHIVE {
+            return Err(FormatError::UnknownCritical(format!("content kind {} is not supported", self.content_kind)));
         }
         if self.attention_bits != 8 && self.attention_bits != 16 {
             return Err(FormatError::UnknownCritical(format!("attention variant {} is not supported", self.attention_bits)));
@@ -693,7 +915,7 @@ pub fn read_item(r: &mut impl Read, h: &Header, next_index: u64) -> FResult<Item
         let mut l = [0u8; 4];
         read_exact(r, &mut l, trunc)?;
         let n = u32::from_le_bytes(l) as usize;
-        if n > MAX_HEADER_LEN {
+        if n > if h.content_kind == CONTENT_ARCHIVE { MAX_ARCHIVE_END_LEN } else { MAX_HEADER_LEN } {
             return corrupt(format!("end record length {n} is implausible"));
         }
         let mut body = vec![0u8; n];
@@ -706,7 +928,8 @@ pub fn read_item(r: &mut impl Read, h: &Header, next_index: u64) -> FResult<Item
         if u32::from_le_bytes(tail[8..12].try_into().unwrap()) as usize != n + 14 || &tail[12..] != TAIL_MAGIC {
             return corrupt("end record tail is damaged");
         }
-        Ok(Item::End(Trailer::parse_sections(&body)?))
+        let t = Trailer::parse_sections(&body)?;
+        Ok(Item::End(t))
     } else {
         corrupt(format!("expected block {next_index} or the end record, found bytes {:02x} {:02x}", mark[0], mark[1]))
     }
@@ -728,6 +951,9 @@ impl Trailer {
         put_varint(&mut d, self.block_count);
         put_varint(&mut d, self.token_count);
         put_section(&mut s, tag::TOTALS, true, &d);
+        if let Some(e) = &self.entries {
+            put_section(&mut s, tag::ENTRIES, true, &encode_entries(e));
+        }
         for u in &self.unknown {
             put_section(&mut s, u.tag, u.critical, &u.data);
         }
@@ -758,6 +984,7 @@ impl Trailer {
                     t.block_count = d.varint()?;
                     t.token_count = d.varint()?;
                 }
+                tag::ENTRIES => t.entries = Some(parse_entries(d.rest())?),
                 _ => return Ok(false),
             }
             if !d.done() {
@@ -771,6 +998,9 @@ impl Trailer {
             if !seen.contains(&need) {
                 return corrupt(format!("end record: missing section {need:#06x}"));
             }
+        }
+        if let Some(e) = &t.entries {
+            validate_entries(e, t.original_size)?;
         }
         Ok(t)
     }
@@ -795,8 +1025,8 @@ impl Trailer {
             return corrupt("end record tail is damaged");
         }
         r.seek(SeekFrom::End(-(back as i64) - 8)).map_err(io)?;
-        // read_item needs the header only for blocks
-        match read_item(r, &Header::default(), 0)? {
+        // read_item needs the header only for blocks and for the size limit
+        match read_item(r, &Header { content_kind: CONTENT_ARCHIVE, ..Header::default() }, 0)? {
             Item::End(t) => Ok(t),
             Item::Block(_) => corrupt("end record tail is damaged"),
         }
@@ -832,6 +1062,7 @@ mod tests {
             cdf_bits: 24,
             min_count: 1,
             creator: Some("tn 0.1".into()),
+            content_kind: CONTENT_FILE,
             unknown: vec![],
         }
     }
@@ -903,7 +1134,7 @@ mod tests {
     fn block_and_trailer_roundtrip() {
         let h = sample();
         let bm = sample_block();
-        let t = Trailer { original_size: 1000, checksum_alg: CHECKSUM_BLAKE3_256, checksum: blake3_256(b"x"), block_count: 1, token_count: 239, unknown: vec![] };
+        let t = Trailer { original_size: 1000, checksum_alg: CHECKSUM_BLAKE3_256, checksum: blake3_256(b"x"), block_count: 1, token_count: 239, entries: None, unknown: vec![] };
         let mut f = h.encode();
         let hl = f.len();
         f.extend(bm.encode());
@@ -978,6 +1209,41 @@ mod tests {
         let mut b = sample_block();
         put_section(&mut b.ext, 0x99, false, &[1]);
         assert!(enc(&b).is_ok());
+    }
+
+    #[test]
+    fn archive_table_roundtrip() {
+        let entries = vec![
+            Entry { kind: EntryKind::Dir, path: "d".into(), mtime: Some((-5, 999_999_999)), unix_mode: Some(0o755), ..Default::default() },
+            Entry { kind: EntryKind::File, path: "d/a.txt".into(), size: 700, xxh3: 0x1122334455667788, mtime: Some((1_700_000_000, 5)), unix_mode: Some(0o644), win_attr: Some(0x21), ..Default::default() },
+            Entry { kind: EntryKind::Symlink, path: "d/l".into(), target: "a.txt".into(), ..Default::default() },
+            Entry { kind: EntryKind::File, path: "z".into(), size: 300, xxh3: 7, ..Default::default() },
+        ];
+        let mut h = sample();
+        h.content_kind = CONTENT_ARCHIVE;
+        let (h2, hl) = Header::decode(&h.encode()).unwrap();
+        assert_eq!(h2, h);
+        // a single-file header carries no CONTENT section at all
+        assert_eq!(sample().encode().len() + 5, hl);
+        let t = Trailer { original_size: 1000, checksum_alg: CHECKSUM_BLAKE3_256, checksum: blake3_256(b"x"), block_count: 0, token_count: 0, entries: Some(entries.clone()), unknown: vec![] };
+        let bytes = t.encode();
+        match read_item(&mut &bytes[..], &h, 0).unwrap() {
+            Item::End(t2) => assert_eq!(t2, t),
+            _ => panic!(),
+        }
+        // a table whose sizes do not match the content is refused
+        let bad = Trailer { original_size: 999, ..t.clone() };
+        assert!(matches!(read_item(&mut &bad.encode()[..], &h, 0), Err(FormatError::Corrupt(_))));
+        // unknown entry flags are refused as "newer version"
+        let mut raw = Vec::new();
+        raw.push(0x20u8);
+        put_str(&mut raw, "x");
+        let mut d = Vec::new();
+        put_varint(&mut d, 1);
+        put_varint(&mut d, BLOB_RAW);
+        put_varint(&mut d, raw.len() as u64);
+        d.extend(&raw);
+        assert!(matches!(parse_entries(&d), Err(FormatError::UnknownCritical(_))));
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! a partial output behind. The data is written to `<output>.part` and renamed when the run
 //! has succeeded; on an error or a cancellation the `.part` file is removed.
 
+use crate::archive::{self, ArchiveSink, ArchiveSource, ExtractOptions, ExtractReport};
+use crate::container::{self, Header, Trailer};
 use crate::pipeline::{self, CompressStats, DecodeOptions, DecompressStats, FileIndex, ModelProvider, Params};
 use crate::progress::Progress;
 use anyhow::{bail, Context, Result};
@@ -15,7 +17,7 @@ pub const EXTENSION: &str = "tnc";
 /// Output that appears under its final name only when complete.
 pub struct PartFile {
     final_path: PathBuf,
-    part_path: PathBuf,
+    pub(crate) part_path: PathBuf,
     file: Option<BufWriter<File>>,
 }
 
@@ -94,7 +96,10 @@ pub fn decompress_file(input: &Path, output: &Path, overwrite: bool, opts: &Deco
     let f = File::open(input).with_context(|| format!("cannot open {}", input.display()))?;
     let mut reader = BufReader::with_capacity(1 << 20, f);
     // look at the input before touching the output path
-    crate::container::Header::read(&mut reader)?;
+    let h = Header::read(&mut reader)?;
+    if h.content_kind == container::CONTENT_ARCHIVE {
+        bail!("{} is an archive of several files: extract it into a folder", input.display());
+    }
     let mut out = PartFile::create(output, overwrite)?;
     let st = pipeline::decompress(&mut reader, out.writer(), prov, opts, prog)?;
     out.commit()?;
@@ -106,4 +111,72 @@ pub fn decompress_file(input: &Path, output: &Path, overwrite: bool, opts: &Deco
 pub fn inspect_file(input: &Path, verify_payloads: bool) -> Result<FileIndex> {
     let f = File::open(input).with_context(|| format!("cannot open {}", input.display()))?;
     pipeline::scan(&mut BufReader::with_capacity(1 << 20, f), verify_payloads)
+}
+
+/// Whether `inputs` make an archive (several inputs, or a folder) rather than a single file.
+pub fn needs_archive(inputs: &[PathBuf]) -> bool {
+    inputs.len() != 1 || std::fs::metadata(&inputs[0]).map(|m| m.is_dir()).unwrap_or(false)
+}
+
+/// Compress one file, or several files and folders into an archive (FORMAT.md section 5).
+/// Returns the statistics and, for an archive, what was left out and why (unreadable
+/// names, special files).
+pub fn compress_paths(inputs: &[PathBuf], output: &Path, overwrite: bool, p: &Params, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<(CompressStats, Vec<String>)> {
+    if inputs.is_empty() {
+        bail!("nothing to compress");
+    }
+    if !needs_archive(inputs) {
+        return Ok((compress_file(&inputs[0], output, overwrite, p, prov, prog)?, Vec::new()));
+    }
+    let mut out = PartFile::create(output, overwrite)?;
+    let mut found = archive::collect(inputs)?;
+    // never pack the archive into itself
+    let own: Vec<PathBuf> = [output, out.part_path.as_path()].iter().filter_map(|p| std::path::absolute(p).ok()).collect();
+    found.items.retain(|it| match std::path::absolute(&it.source) {
+        Ok(a) if own.contains(&a) => {
+            found.total_bytes = found.total_bytes.saturating_sub(it.entry.size);
+            false
+        }
+        _ => true,
+    });
+    prog.set_total(found.total_bytes);
+    let mut src = ArchiveSource::new(found.items);
+    // sizes are measured while reading, so no exact length is announced
+    let st = pipeline::compress_content(&mut src, None, out.writer(), p, prov, prog)?;
+    out.commit()?;
+    Ok((st, found.skipped))
+}
+
+/// Header and end record (with the file table of an archive) without walking the blocks:
+/// lists a complete archive at once. A truncated file is reported more precisely by
+/// `inspect_file`.
+pub fn read_ends(input: &Path) -> Result<(Header, Trailer)> {
+    let f = File::open(input).with_context(|| format!("cannot open {}", input.display()))?;
+    let mut r = BufReader::new(f);
+    let h = Header::read(&mut r)?;
+    let t = Trailer::read_from_end(&mut r)?;
+    if t.entries.is_some() != (h.content_kind == container::CONTENT_ARCHIVE) {
+        return Err(container::FormatError::Corrupt("the header's content kind and the end record's file table disagree".into()).into());
+    }
+    Ok((h, t))
+}
+
+/// Extract an archive below `dest` (created if needed) with the safety rules of FORMAT.md
+/// section 5. On an error or a cancellation everything this call created is removed.
+pub fn extract_archive(input: &Path, dest: &Path, xopts: ExtractOptions, opts: &DecodeOptions, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<(DecompressStats, ExtractReport)> {
+    // the full scan names the damaged or missing part of a broken file before anything is created
+    let idx = inspect_file(input, true)?;
+    let Some(entries) = idx.trailer.entries else { bail!("{} holds a single file, not an archive", input.display()) };
+    let f = File::open(input).with_context(|| format!("cannot open {}", input.display()))?;
+    let mut reader = BufReader::with_capacity(1 << 20, f);
+    let mut sink = ArchiveSink::new(dest, entries, xopts)?;
+    let st = pipeline::decompress(&mut reader, &mut sink, prov, opts, prog)?;
+    let report = sink.finish()?;
+    Ok((st, report))
+}
+
+/// The header of a `.tnc` file (is it a single file or an archive, which model, ...).
+pub fn read_header(input: &Path) -> Result<Header> {
+    let f = File::open(input).with_context(|| format!("cannot open {}", input.display()))?;
+    Ok(Header::read(&mut BufReader::new(f))?)
 }

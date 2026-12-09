@@ -49,6 +49,10 @@ crates/
 Library API for front ends (see the crate docs of `tn-runtime` for a complete example):
 - `tn_codec::files::{compress_file, decompress_file, inspect_file}`: path to path. The output appears under its name only
   when the run succeeded (`.part` + rename); an error or a cancellation leaves nothing behind.
+- `tn_codec::files::{compress_paths, extract_archive, read_header, read_ends}`: `compress_paths` takes one file or any
+  number of files and folders (then it writes an archive); `read_header` tells a single file from an archive;
+  `read_ends` returns the file table without the model; `extract_archive` extracts below a folder and removes what it
+  created if it fails or is cancelled.
 - `tn_codec::Progress`: shared state of a run. `snapshot()` (or a callback via `set_callback`) gives the phase
   (scanning, downloading model, loading model, compressing, decoding, verifying, done), bytes and tokens done / total,
   blocks, model steps, and where the time went (model, coder, host I/O, load) in nanoseconds. `cancel()` stops the run

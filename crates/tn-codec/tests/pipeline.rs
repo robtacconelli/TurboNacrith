@@ -456,3 +456,171 @@ fn progress_phases_timing_and_cancellation() {
     assert_eq!(idx.trailer.original_size, 30_000);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Archives: folders and several files in one container, extraction rules.
+#[test]
+fn archive_roundtrip_and_extraction_safety() {
+    use tn_codec::archive::{link_target_is_safe, windows_name_problem, ArchiveSink, ExtractOptions};
+    use tn_codec::container::{path_problem, validate_entries, Entry, EntryKind, CONTENT_ARCHIVE};
+    use tn_codec::files;
+    let mut prov = provider!();
+    let base = std::env::temp_dir().join(format!("tn-codec-archive-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let src = base.join("proj");
+    std::fs::create_dir_all(src.join("docs/empty-dir")).unwrap();
+    std::fs::create_dir_all(src.join("src")).unwrap();
+    let t = text(6000);
+    let files_in: Vec<(&str, Vec<u8>)> = vec![
+        ("README.md", t[..1500].as_bytes().to_vec()),
+        ("docs/guide.md", t[1500..4000].as_bytes().to_vec()),
+        ("docs/notes.txt", t[4000..4300].as_bytes().to_vec()),
+        ("src/a.txt", t[4300..5200].as_bytes().to_vec()),
+        ("src/b.txt", t[5200..].as_bytes().to_vec()),
+        ("src/data.bin", noise(3000, 9)),
+        ("src/empty.txt", Vec::new()),
+        ("tiny", b"x".to_vec()),
+    ];
+    for (name, data) in &files_in {
+        std::fs::write(src.join(name), data).unwrap();
+    }
+    let old = std::time::UNIX_EPOCH + std::time::Duration::new(1_000_000_000, 123_000_000);
+    std::fs::File::options().write(true).open(src.join("README.md")).unwrap().set_modified(old).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(src.join("src/a.txt"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink("docs/guide.md", src.join("guide-link")).unwrap();
+        std::os::unix::fs::symlink("../../../outside", src.join("src/escape")).unwrap();
+    }
+    let single = base.join("single.txt");
+    std::fs::write(&single, &t[..800]).unwrap();
+
+    let p = Params { block_size: 2500, max_streams: 2, min_stream_tokens: 16, ..Default::default() };
+    let tnc = base.join("proj.tnc");
+    let (st, skipped) = files::compress_paths(&[src.clone(), single.clone()], &tnc, false, &p, &mut prov, &Progress::new()).unwrap();
+    assert!(skipped.is_empty(), "{skipped:?}");
+    assert_eq!(st.original, 6000 + 3000 + 1 + 800);
+    assert!(st.blocks >= 4, "small files must share blocks: {st:?}");
+    assert!(st.text_bytes >= 6500 && st.binary_bytes >= 2900, "{st:?}");
+
+    // the table: readable without the model, complete, ordered
+    let (h, tr) = files::read_ends(&tnc).unwrap();
+    assert_eq!(h.content_kind, CONTENT_ARCHIVE);
+    let entries = tr.entries.unwrap();
+    let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    for want in ["proj", "proj/docs", "proj/docs/empty-dir", "proj/src", "proj/README.md", "proj/src/empty.txt", "proj/tiny", "single.txt"] {
+        assert!(paths.contains(&want), "{want} missing in {paths:?}");
+    }
+    let pos = |p: &str| paths.iter().position(|x| *x == p).unwrap();
+    assert!(pos("proj/docs") < pos("proj/docs/guide.md"));
+    assert!(pos("proj/src/a.txt") + 1 == pos("proj/src/b.txt"), "files of one extension are neighbours: {paths:?}");
+    assert_eq!(entries[pos("proj/README.md")].mtime, Some((1_000_000_000, 123_000_000)));
+
+    // a single-file call on an archive is refused; extraction recreates everything
+    let e = files::decompress_file(&tnc, &base.join("x"), false, &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap_err();
+    assert!(format!("{e:#}").contains("is an archive"));
+    let dest = base.join("out");
+    let (ds, rep) = files::extract_archive(&tnc, &dest, ExtractOptions::default(), &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap();
+    assert_eq!(ds.original, st.original);
+    assert_eq!(rep.files, 9);
+    assert_eq!(rep.dirs, 4);
+    for (name, data) in &files_in {
+        assert_eq!(&std::fs::read(dest.join("proj").join(name)).unwrap(), data, "{name}");
+    }
+    assert_eq!(std::fs::read(dest.join("single.txt")).unwrap(), t[..800].as_bytes());
+    assert!(dest.join("proj/docs/empty-dir").is_dir());
+    assert_eq!(std::fs::metadata(dest.join("proj/README.md")).unwrap().modified().unwrap(), old);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(dest.join("proj/src/a.txt")).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(std::fs::read_link(dest.join("proj/guide-link")).unwrap(), PathBuf::from("docs/guide.md"));
+        assert_eq!(rep.links, 1);
+        assert!(std::fs::symlink_metadata(dest.join("proj/src/escape")).is_err(), "a link that leaves the archive is not created");
+        assert!(rep.skipped.iter().any(|s| s.contains("proj/src/escape")), "{:?}", rep.skipped);
+    }
+    // nothing is overwritten without `overwrite`, and a refused run changes nothing
+    let e = files::extract_archive(&tnc, &dest, ExtractOptions::default(), &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap_err();
+    assert!(format!("{e:#}").contains("exists"), "{e:#}");
+    std::fs::write(dest.join("proj/tiny"), b"changed").unwrap();
+    files::extract_archive(&tnc, &dest, ExtractOptions { overwrite: true, ..Default::default() }, &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap();
+    assert_eq!(std::fs::read(dest.join("proj/tiny")).unwrap(), b"x");
+
+    // cancellation removes what the run created
+    let dest2 = base.join("out2");
+    let prog = std::sync::Arc::new(Progress::new());
+    let p2 = prog.clone();
+    prog.set_callback(move |s| {
+        if s.blocks >= 2 {
+            p2.cancel();
+        }
+    });
+    let e = files::extract_archive(&tnc, &dest2, ExtractOptions::default(), &DecodeOptions::default(), &mut prov, &prog).unwrap_err();
+    assert!(tn_codec::is_cancelled(&e), "{e:#}");
+    assert!(!dest2.join("proj").exists(), "a cancelled extraction leaves no files behind");
+
+    // a single file still makes a single-file container of the same size as before
+    let one = base.join("one.tnc");
+    let (s1, _) = files::compress_paths(&[single.clone()], &one, false, &p, &mut prov, &Progress::new()).unwrap();
+    let plain = compress(&std::fs::read(&single).unwrap(), &p, &mut prov).0;
+    assert_eq!(std::fs::read(&one).unwrap(), plain);
+    assert_eq!(s1.entries, 0);
+
+    // ---- rules on paths, tables and targets
+    for bad in ["", "/abs", "a//b", "a/../b", "..", "./a", "a/", "a\0b"] {
+        assert!(path_problem(bad).is_some(), "{bad:?} must be refused");
+    }
+    assert!(path_problem("a/b c/d.txt").is_none() && path_problem("\u{e9}t\u{e9}/\u{65e5}\u{672c}").is_none());
+    let f = |p: &str, size| Entry { kind: EntryKind::File, path: p.into(), size, ..Default::default() };
+    let d = |p: &str| Entry { kind: EntryKind::Dir, path: p.into(), ..Default::default() };
+    assert!(validate_entries(&[d("a"), f("a/x", 3), f("b", 2)], 5).is_ok());
+    assert!(validate_entries(&[f("a/x", 3), f("a/x", 2)], 5).is_err(), "duplicate");
+    assert!(validate_entries(&[f("a/x", 3), d("a")], 3).is_err(), "directory after its contents");
+    assert!(validate_entries(&[f("a", 3), f("a/x", 2)], 5).is_err(), "file used as a directory");
+    assert!(validate_entries(&[f("a", 3)], 4).is_err(), "sizes must add up");
+    assert!(validate_entries(&[f("../evil", 1)], 1).is_err());
+    assert!(link_target_is_safe("a/b/link", "../c") && link_target_is_safe("link", "x/y"));
+    assert!(!link_target_is_safe("a/link", "../../etc/passwd") && !link_target_is_safe("link", "/etc/passwd") && !link_target_is_safe("link", ".."));
+    for bad in ["CON", "nul.txt", "COM1", "a:b", "what?", "dot.", "space "] {
+        assert!(windows_name_problem(bad).is_some(), "{bad}");
+    }
+    assert!(windows_name_problem("normal-name.txt").is_none() && windows_name_problem("COM0").is_none() && windows_name_problem("console").is_none());
+
+    // ---- a hostile table: the sink never leaves the destination
+    let jail = base.join("jail");
+    assert!(ArchiveSink::new(&jail, vec![f("../escape.txt", 1)], ExtractOptions::default()).is_err());
+    assert!(ArchiveSink::new(&jail, vec![f("/tmp/abs.txt", 1)], ExtractOptions::default()).is_err());
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        // a directory of the destination replaced by a link to the outside
+        let outside = base.join("outside-dir");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&jail).unwrap();
+        std::os::unix::fs::symlink(&outside, jail.join("sub")).unwrap();
+        let mut sink = ArchiveSink::new(&jail, vec![f("sub/owned.txt", 4)], ExtractOptions { overwrite: true, ..Default::default() }).unwrap();
+        let err = sink.write_all(b"data").unwrap_err();
+        assert!(err.to_string().contains("refusing to extract through"), "{err}");
+        drop(sink);
+        assert!(!outside.join("owned.txt").exists());
+        // a file target that is itself a link is replaced, not followed
+        std::fs::write(outside.join("victim"), b"safe").unwrap();
+        std::os::unix::fs::symlink(outside.join("victim"), jail.join("f.txt")).unwrap();
+        let mut e = f("f.txt", 3);
+        e.xxh3 = container::xxh3(b"new");
+        let mut sink = ArchiveSink::new(&jail, vec![e], ExtractOptions { overwrite: true, ..Default::default() }).unwrap();
+        sink.write_all(b"new").unwrap();
+        sink.finish().unwrap();
+        assert_eq!(std::fs::read(outside.join("victim")).unwrap(), b"safe");
+        assert_eq!(std::fs::read(jail.join("f.txt")).unwrap(), b"new");
+        assert!(!std::fs::symlink_metadata(jail.join("f.txt")).unwrap().file_type().is_symlink());
+    }
+    // a wrong per-file checksum is reported with the file's name and nothing stays
+    let jail2 = base.join("jail2");
+    let mut sink = ArchiveSink::new(&jail2, vec![f("good.txt", 2)], ExtractOptions::default()).unwrap();
+    let err = std::io::Write::write_all(&mut sink, b"zz").unwrap_err();
+    assert!(err.to_string().contains("good.txt") && err.to_string().contains("checksum"), "{err}");
+    drop(sink);
+    assert!(!jail2.join("good.txt").exists());
+    std::fs::remove_dir_all(&base).unwrap();
+}

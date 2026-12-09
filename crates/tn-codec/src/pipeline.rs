@@ -176,11 +176,36 @@ pub struct CompressStats {
     pub setup_secs: f64,
     pub code_secs: f64,
     pub blake3: Vec<u8>,
+    /// entries of the file table (archives; 0 for a single file)
+    pub entries: u64,
+}
+
+/// What `compress_content` codes: a byte stream and, for an archive, the file table that
+/// describes it (asked for once the stream has been read to its end).
+pub trait ContentSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
+    /// `None`: a single file. `Some`: an archive with these entries (their sizes add up to the
+    /// bytes that were read).
+    fn entries(&mut self) -> Result<Option<Vec<container::Entry>>> {
+        Ok(None)
+    }
+    fn is_archive(&self) -> bool {
+        false
+    }
+}
+
+/// A plain reader as single-file content.
+pub struct PlainSource<'a>(pub &'a mut dyn Read);
+
+impl ContentSource for PlainSource<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
 }
 
 /// Reads the input in blocks that end at a newline or character boundary when possible.
 struct BlockReader<'a> {
-    r: &'a mut dyn Read,
+    r: &'a mut dyn ContentSource,
     carry: Vec<u8>,
     block_size: usize,
     eof: bool,
@@ -322,6 +347,7 @@ fn build_header(p: &Params, info: &ModelInfo, input_len: Option<u64>) -> Result<
         cdf_bits: 24,
         min_count: 1,
         creator: p.creator.clone(),
+        content_kind: container::CONTENT_FILE,
         unknown: Vec::new(),
     };
     h.validate().map_err(|e| anyhow::anyhow!("invalid settings: {e}"))?;
@@ -331,6 +357,13 @@ fn build_header(p: &Params, info: &ModelInfo, input_len: Option<u64>) -> Result<
 /// Compress `input` to `out`. `input_len` (if known) only tightens header bounds and feeds
 /// the progress display.
 pub fn compress(input: &mut dyn Read, input_len: Option<u64>, out: &mut dyn Write, p: &Params, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<CompressStats> {
+    compress_content(&mut PlainSource(input), input_len, out, p, prov, prog)
+}
+
+/// Compress a content stream: a single file (`PlainSource`) or an archive
+/// (`archive::ArchiveSource`). `input_len` must be exact if given (it tightens the header
+/// bounds); pass `None` when the length is not certain.
+pub fn compress_content(input: &mut dyn ContentSource, input_len: Option<u64>, out: &mut dyn Write, p: &Params, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<CompressStats> {
     let mut engine: Option<Engine> = None;
     let res = compress_inner(input, input_len, out, p, prov, prog, &mut engine);
     if let Some(e) = engine {
@@ -345,13 +378,18 @@ pub fn compress(input: &mut dyn Read, input_len: Option<u64>, out: &mut dyn Writ
     res
 }
 
-fn compress_inner(input: &mut dyn Read, input_len: Option<u64>, out: &mut dyn Write, p: &Params, prov: &mut dyn ModelProvider, prog: &Progress, engine: &mut Option<Engine>) -> Result<CompressStats> {
+fn compress_inner(input: &mut dyn ContentSource, input_len: Option<u64>, out: &mut dyn Write, p: &Params, prov: &mut dyn ModelProvider, prog: &Progress, engine: &mut Option<Engine>) -> Result<CompressStats> {
     let t_start = Instant::now();
-    prog.set_total(input_len.unwrap_or(0));
+    if let Some(n) = input_len {
+        prog.set_total(n);
+    }
     prog.set_phase(Phase::LoadingModel);
     prog.check()?;
     let info = prov.select(None)?;
-    let header = build_header(p, &info, input_len)?;
+    let mut header = build_header(p, &info, input_len)?;
+    if input.is_archive() {
+        header.content_kind = container::CONTENT_ARCHIVE;
+    }
     let tk = prov.tokenizer()?;
     let mut st = CompressStats::default();
     st.setup_secs += t_start.elapsed().as_secs_f64();
@@ -363,7 +401,7 @@ fn compress_inner(input: &mut dyn Read, input_len: Option<u64>, out: &mut dyn Wr
     st.compressed += hb.len() as u64;
 
     let mut hasher = blake3::Hasher::new();
-    let mut reader = BlockReader { r: input, carry: Vec::new(), block_size: p.block_size, eof: false };
+    let mut reader = BlockReader { r: &mut *input, carry: Vec::new(), block_size: p.block_size, eof: false };
     let mut logits: Vec<i32> = Vec::new();
     let mut offset = 0u64;
     loop {
@@ -373,6 +411,9 @@ fn compress_inner(input: &mut dyn Read, input_len: Option<u64>, out: &mut dyn Wr
         let plan = plan_block(&data, &tk)?;
         prog.add_total_tokens(plan.tokens.len() as u64);
         let n = stream_count(plan.tokens.len(), p.max_streams, p.min_stream_tokens, header.max_stream_tokens as usize);
+        if n as u64 > header.max_streams || data.len() as u64 > header.block_size {
+            bail!("the input is longer than announced (it changed while it was being read)");
+        }
         t = prog.lap(Bucket::Host, t);
         let streams = if n > 0 {
             if engine.is_none() {
@@ -431,7 +472,16 @@ fn compress_inner(input: &mut dyn Read, input_len: Option<u64>, out: &mut dyn Wr
     prog.set_phase(Phase::Verifying);
     st.original = offset;
     st.blake3 = hasher.finalize().as_bytes().to_vec();
-    let tr = Trailer { original_size: offset, checksum_alg: container::CHECKSUM_BLAKE3_256, checksum: st.blake3.clone(), block_count: st.blocks, token_count: st.tokens, unknown: Vec::new() };
+    drop(reader);
+    let entries = input.entries()?;
+    if entries.is_some() != (header.content_kind == container::CONTENT_ARCHIVE) {
+        bail!("internal error: content kind and file table disagree");
+    }
+    if let Some(e) = &entries {
+        container::validate_entries(e, offset).map_err(|e| anyhow::anyhow!("cannot write the archive: {e}"))?;
+        st.entries = e.len() as u64;
+    }
+    let tr = Trailer { original_size: offset, checksum_alg: container::CHECKSUM_BLAKE3_256, checksum: st.blake3.clone(), block_count: st.blocks, token_count: st.tokens, entries, unknown: Vec::new() };
     let tb = tr.encode();
     out.write_all(&tb)?;
     out.flush()?;
@@ -519,6 +569,9 @@ pub fn scan<R: Read + Seek>(r: &mut R, verify_payloads: bool) -> Result<FileInde
             blocks.len()
         ))
         .into());
+    }
+    if trailer.entries.is_some() != (header.content_kind == container::CONTENT_ARCHIVE) {
+        return Err(FormatError::Corrupt("the header's content kind and the end record's file table disagree".into()).into());
     }
     let pos = r.stream_position()?;
     if pos != file_len {

@@ -8,6 +8,7 @@
 //! - `pipeline`: compress / scan / decompress with streaming I/O
 //! - `mock`: a fake model for tests of everything around the model
 
+pub mod archive;
 pub mod blob;
 pub mod container;
 pub mod files;
@@ -21,5 +22,5 @@ pub mod tokens;
 
 pub use container::{FormatError, Header, Trailer};
 pub use pipeline::{compress, decompress, scan, CompressStats, DecodeOptions, DecompressStats, Engine, EngineReq, FileIndex, ModelInfo, ModelProvider, Params};
-pub use files::{compress_file, decompress_file, inspect_file};
+pub use files::{compress_file, compress_paths, decompress_file, extract_archive, inspect_file};
 pub use progress::{is_cancelled, Bucket, Cancelled, Phase, Progress, Snapshot};
