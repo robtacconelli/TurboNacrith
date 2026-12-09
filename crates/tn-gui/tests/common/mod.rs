@@ -16,6 +16,13 @@ use tn_gui::ui::Gui;
 
 pub const SIZE: [f32; 2] = [1180.0, 760.0];
 
+/// Makes a dot-file hidden on Windows too (there hiding is a file attribute, not the name).
+pub fn hide(path: &Path) {
+    #[cfg(windows)]
+    assert!(std::process::Command::new("attrib").arg("+h").arg(path).status().unwrap().success());
+    let _ = path;
+}
+
 pub struct Rig {
     pub harness: Harness<'static, Gui>,
     pub mock: MockHandle,

@@ -81,26 +81,31 @@ jobs:
         run: cargo test --workspace --release --locked --no-fail-fast
 
       - name: Model cache
+        if: ${{ !cancelled() }}  # the cross-OS checks run even when a unit test failed
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/model
           key: model-smollm2-135m-${{ env.MODEL_REV }}
 
       - name: Model download (pinned revision, SHA-256 verified)
+        if: ${{ !cancelled() }}
         run: |
           echo "TURBONACRITH_MODEL_DIR=$W/model" >> "$GITHUB_ENV"
           "$TN" model download --model-dir "$W/model"
           "$TN" model verify --model-dir "$W/model"
 
       - name: Golden files on the CPU (cross-OS bit identity)
+        if: ${{ !cancelled() }}
         run: |
           "$TN" golden check tests/golden --devices cpu 2>&1 | tee "$PROBE/golden-cpu.log"
           grep -q "all golden files decode and re-encode identically" "$PROBE/golden-cpu.log"
 
       - name: Sample compresses to the Linux reference bytes
+        if: ${{ !cancelled() }}
         run: scripts/smoke-test.sh "$TN" "$W/smoke" 2>&1 | tee "$PROBE/smoke.log"
 
       - name: Tests with the model
+        if: ${{ !cancelled() }}
         env:
           TN_GOLDEN_DEVICES: cpu
         run: cargo test --workspace --release --locked --no-fail-fast
@@ -125,7 +130,7 @@ jobs:
       - name: "Probe: golden files on the first GPU adapter"
         if: always()
         continue-on-error: true
-        timeout-minutes: 25
+        timeout-minutes: 12
         run: |
           [ "$RUNNER_OS" = Windows ] && export TN_BACKENDS=dx12
           "$TN" golden check tests/golden --devices 'gpu#0' 2>&1 | tee "$PROBE/golden-gpu0.log"

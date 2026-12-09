@@ -36,6 +36,7 @@ fn documents(d: &Path) {
     text("server.log", 96_000);
     text("todo.txt", 640);
     text(".bash_history", 3_000);
+    common::hide(&d.join(".bash_history"));
     let bin = |p: &str, n: usize| {
         let mut x = 0x2545F4914F6CDD1Du64;
         let data: Vec<u8> = (0..n)

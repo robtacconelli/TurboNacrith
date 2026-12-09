@@ -245,6 +245,7 @@ fn keyboard_type_to_find_hidden_files_and_sorting() {
     let mut rig = Rig::with("flow-keys", false, MockOptions::instant(), |d| {
         tree(d);
         std::fs::write(d.join(".secret"), b"s").unwrap();
+        common::hide(&d.join(".secret"));
         std::fs::write(d.join("nuts.txt"), b"n").unwrap();
     });
     assert!(!rig.names().contains(&".secret".to_string()), "hidden files are off by default");

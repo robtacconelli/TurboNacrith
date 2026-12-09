@@ -154,6 +154,8 @@ impl Plan {
     pub fn dest_dir(&self) -> PathBuf {
         let mut t = location::normalize(&self.dest, cfg!(windows)).unwrap_or_default();
         for (prefix, shown) in &self.alias {
+            // compared in the same normalized form (on Windows "/home/anna" becomes "\\home\\anna")
+            let shown = location::normalize(shown, cfg!(windows)).unwrap_or_default();
             if let Some(rest) = t.strip_prefix(shown.as_str()) {
                 if rest.is_empty() || rest.starts_with(std::path::MAIN_SEPARATOR) {
                     t = format!("{}{rest}", prefix.to_string_lossy());
@@ -508,7 +510,12 @@ impl App {
     pub fn show_path(&self, path: &Path) -> String {
         for (prefix, shown) in &self.path_alias {
             if let Ok(rest) = path.strip_prefix(prefix) {
-                return if rest.as_os_str().is_empty() { shown.clone() } else { Path::new(shown).join(rest).to_string_lossy().to_string() };
+                if rest.as_os_str().is_empty() {
+                    return shown.clone();
+                }
+                // a Unix-style name ("/home/anna") keeps '/' on every system
+                let rest = rest.to_string_lossy();
+                return if shown.starts_with('/') { format!("{}/{}", shown.trim_end_matches('/'), rest.replace('\\', "/")) } else { Path::new(shown).join(&*rest).to_string_lossy().to_string() };
             }
         }
         path.to_string_lossy().to_string()
