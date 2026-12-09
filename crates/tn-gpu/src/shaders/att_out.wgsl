@@ -5,9 +5,9 @@
 @group(0) @binding(18) var<storage, read_write> xl: array<u32>;
 
 const NG: u32 = QD / 4u;
-const GPT: u32 = (NG + 63u) / 64u;
+const GPT: u32 = (NG + 255u) / 256u;
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let r = wid.x;
     if (r >= call.n) { return; }
@@ -16,7 +16,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     var v: array<i32, 4 * GPT>;
     var amax = 0u;
     for (var i = 0u; i < GPT; i++) {
-        let gq = lid + 64u * i;
+        let gq = lid + 256u * i;
         for (var b = 0u; b < 4u; b++) {
             var x = 0;
             if (gq < NG) {
@@ -32,11 +32,11 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             amax = max(amax, uabs(x));
         }
     }
-    amax = wg_max_u(lid, amax);
+    amax = wg256_max_u(lid, amax);
     let k = sat_sub_u32(bitlen32(amax), 16u);
     let am = rsr32(amax, k);
     for (var i = 0u; i < GPT; i++) {
-        let gq = lid + 64u * i;
+        let gq = lid + 256u * i;
         if (gq < NG) {
             let q0 = quant16(v[4u * i], k, am);
             let q1 = quant16(v[4u * i + 1u], k, am);

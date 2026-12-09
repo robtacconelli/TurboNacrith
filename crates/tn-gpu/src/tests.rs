@@ -122,7 +122,7 @@ impl MatmulTester {
         let b = [(0, B::U), (1, B::U), (2, B::Ro), (3, B::Ro), (4, B::Ro), (5, B::Ro), (6, B::Rw), (7, B::Ro), (8, B::Ro)];
         MatmulTester {
             small: build(gpu, &h, include_str!("shaders/gemm_small.wgsl"), "gemm_small", &b),
-            tiled: build(gpu, &h, include_str!("shaders/gemm_tiled.wgsl"), "gemm_tiled", &b),
+            tiled: build(gpu, &h, &kernels::gemm_t_src(), "gemm_tiled", &b),
             gemv: [1usize, 2, 4, 8].iter().map(|&r| (r, build(gpu, &h, &kernels::gemm_v_src(r), "gemm_v", &b))).collect(),
         }
     }

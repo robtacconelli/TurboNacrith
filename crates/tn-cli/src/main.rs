@@ -114,6 +114,8 @@ pub fn tokenize(model: &Path, file: &Path) -> Result<Vec<u32>> {
 
 pub fn load_model(dir: &Path, rope_max_pos: usize) -> Result<Arc<QModel>> {
     let t = Instant::now();
+    // TN_ROPE_TABLE overrides the precomputed RoPE positions (rows beyond are computed on demand)
+    let rope_max_pos = std::env::var("TN_ROPE_TABLE").ok().and_then(|v| v.parse().ok()).unwrap_or(rope_max_pos);
     let m = QModel::load(dir, rope_max_pos)?;
     eprintln!("model loaded + quantized in {:.2} s", t.elapsed().as_secs_f64());
     Ok(Arc::new(m))

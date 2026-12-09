@@ -43,7 +43,98 @@ fn dy_const(name: &str, d: Dy) -> String {
 }
 
 /// Constants and dot4 prepended to every shader.
-const ATT: &str = include_str!("shaders/att_common.wgsl");
+const ATT_SRC: &str = include_str!("shaders/att_common.wgsl");
+
+/// Keys per attention chunk (one workgroup per row x KV group x chunk); 64 or 128.
+pub fn att_ch() -> usize {
+    std::env::var("TN_ATT_CH").ok().and_then(|v| v.parse().ok()).filter(|&c| c == 64 || c == 128).unwrap_or(128)
+}
+
+/// Register-tiled W8A16 GEMM for large batches: 64x64 output tile, 256 threads, 4x4 outputs per
+/// thread (rows ty*4.., columns tx*4..), K staged through k-major workgroup memory 16 words at a
+/// time with 16-byte global loads; unrolled scalar accumulators (two int8 planes). Exact.
+pub fn gemm_t_src() -> String {
+    let mut decl = String::new();
+    let mut inner = String::new();
+    let mut epi = String::new();
+    for i in 0..4 {
+        inner += &format!("            let a{i} = Ah[kw * 64u + ty * 4u + {i}u];\n            let l{i} = Al[kw * 64u + ty * 4u + {i}u];\n");
+    }
+    for j in 0..4 {
+        inner += &format!("            let b{j} = Bs[kw * 64u + tx * 4u + {j}u];\n");
+    }
+    for i in 0..4 {
+        for j in 0..4 {
+            decl += &format!("    var h{i}{j} = 0;\n    var l{i}{j} = 0;\n");
+            inner += &format!("            h{i}{j} += dot4(a{i}, b{j});\n            l{i}{j} += dot4(l{i}, b{j});\n");
+        }
+    }
+    for i in 0..4 {
+        epi += &format!("    {{\n        let rr = r0 + ty * 4u + {i}u;\n        if (rr < call.n) {{\n            let xd = dy_load(xs[rr]);\n");
+        for j in 0..4 {
+            epi += &format!("            store(rr, c0 + tx * 4u + {j}u, xd, h{i}{j}, l{i}{j}, a8);\n");
+        }
+        epi += "        }\n    }\n";
+    }
+    format!(
+        r#"
+@group(0) @binding(2) var<storage, read> xh4: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read> xs: array<vec2<u32>>;
+@group(0) @binding(4) var<storage, read> w4: array<vec4<u32>>;
+@group(0) @binding(5) var<storage, read> ws: array<vec2<u32>>;
+@group(0) @binding(6) var<storage, read_write> out: array<i32>;
+@group(0) @binding(7) var<storage, read> xl4: array<vec4<u32>>;
+@group(0) @binding(8) var<storage, read> wsum: array<i32>;
+
+var<workgroup> Ah: array<u32, 1024>;   // [16 k-words][64 rows]
+var<workgroup> Al: array<u32, 1024>;
+var<workgroup> Bs: array<u32, 1024>;   // [16 k-words][64 columns]
+
+fn store(rr: u32, cc: u32, xd: Dy, sh: i32, sl: i32, a8: bool) {{
+    let tot = gemm_total(sh, sl, wsum[cc], a8);
+    let d = dy_mul(xd, dy_load(ws[cc]));
+    let o = rr * p.ncols + cc;
+    if (p.mode == 0u) {{
+        out[o] = apply64(tot, d, p.f);
+    }} else {{
+        out[o] = res_add(out[o], apply64(tot, d, FR));
+    }}
+}}
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) t: u32) {{
+    let c0 = wid.x * 64u;
+    let r0 = wid.y * 64u;
+    let tx = t % 16u;
+    let ty = t / 16u;
+    let a8 = p.a8 != 0u;
+    let k16 = p.k4 / 4u;
+    // loader: thread t moves vec4 (4 k-words) kq of row/column lr
+    let lr = t / 4u;
+    let kq = t % 4u;
+    let ar = min(r0 + lr, call.n - 1u) * k16;
+    let br = (c0 + lr) * k16;
+{decl}
+    for (var kb = 0u; kb < k16; kb += 4u) {{
+        let va = xh4[ar + kb + kq];
+        var vl = vec4<u32>(0u, 0u, 0u, 0u);
+        if (!a8) {{ vl = xl4[ar + kb + kq]; }}
+        let vb = w4[br + kb + kq];
+        let k0 = kq * 4u * 64u + lr;
+        Ah[k0] = va.x; Ah[k0 + 64u] = va.y; Ah[k0 + 128u] = va.z; Ah[k0 + 192u] = va.w;
+        Al[k0] = vl.x; Al[k0 + 64u] = vl.y; Al[k0 + 128u] = vl.z; Al[k0 + 192u] = vl.w;
+        Bs[k0] = vb.x; Bs[k0 + 64u] = vb.y; Bs[k0 + 128u] = vb.z; Bs[k0 + 192u] = vb.w;
+        workgroupBarrier();
+        for (var kw = 0u; kw < 16u; kw++) {{
+{inner}
+        }}
+        workgroupBarrier();
+    }}
+{epi}
+}}
+"#
+    )
+}
 
 /// GEMV-style W8A16 GEMM for few rows: 256 threads = 16 output columns x 16 lanes splitting K,
 /// 16-byte loads, R rows per workgroup with unrolled scalar accumulators. Exact: i32 partials
@@ -222,20 +313,20 @@ impl Kernels {
             rmsnorm: build(gpu, &h, include_str!("shaders/rmsnorm.wgsl"), "rmsnorm", &seq(&[U, U, Ro, Ro, Rw, Rw, Rw])),
             swiglu: build(gpu, &h, include_str!("shaders/swiglu.wgsl"), "swiglu", &seq(&[U, U, Ro, Ro, Rw, Rw, Rw])),
             qkv_post: build(gpu, &h, include_str!("shaders/qkv_post.wgsl"), "qkv_post", &seq(&[U, U, Ro, Ro, Ro, Rw, Rw, Rw, Rw, Rw, Rw, Ro])),
-            att_score: build(gpu, &h, &format!("{ATT}\n{}", include_str!("shaders/att_score.wgsl")), "att_score", &att_b),
-            att_exp: build(gpu, &h, &format!("{ATT}\n{}", include_str!("shaders/att_exp.wgsl")), "att_exp", &att_b),
-            att_pv: build(gpu, &h, &format!("{ATT}\n{}", include_str!("shaders/att_pv.wgsl")), "att_pv", &att_b),
+            att_score: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_score.wgsl")), "att_score", &att_b),
+            att_exp: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_exp.wgsl")), "att_exp", &att_b),
+            att_pv: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_pv.wgsl")), "att_pv", &att_b),
             att_out: build(
                 gpu,
                 &h,
-                &format!("{ATT}\n{}", include_str!("shaders/att_out.wgsl")),
+                &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_out.wgsl")),
                 "att_out",
                 &[(0, U), (1, U), (2, Ro), (12, Ro), (15, Rw), (16, Rw), (17, Rw), (18, Rw)],
             ),
             gemm_small: build(gpu, &h, include_str!("shaders/gemm_small.wgsl"), "gemm_small", &gemm_b),
             cdf: build(gpu, &h, include_str!("shaders/cdf.wgsl"), "cdf", &seq(&[U, U, Rw, Ro, Ro, Rw])),
             gemm_v: [1usize, 2, 4, 8].iter().map(|&r| (r, build(gpu, &h, &gemm_v_src(r), "gemm_v", &gemm_b))).collect(),
-            gemm_tiled: build(gpu, &h, include_str!("shaders/gemm_tiled.wgsl"), "gemm_tiled", &gemm_b),
+            gemm_tiled: build(gpu, &h, &gemm_t_src(), "gemm_tiled", &gemm_b),
             device: gpu.device.clone(),
         };
         if let Some(e) = pollster::block_on(scope.pop()) {
