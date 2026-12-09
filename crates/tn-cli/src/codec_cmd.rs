@@ -63,7 +63,6 @@ impl CodecOpts {
             att16: self.att16,
             adaptive_head: self.adaptive_head,
             blob_quality: self.binary_quality,
-            creator: Some(concat!("tn ", env!("CARGO_PKG_VERSION")).to_string()),
             ..Default::default()
         }
     }
@@ -88,6 +87,10 @@ pub struct CompressArgs {
     /// decode the result again and compare before keeping it (costs a full decompression)
     #[arg(long)]
     pub verify: bool,
+    /// archives: store no modification times, permission bits or attributes, so the same
+    /// folder gives the same bytes on every system
+    #[arg(long)]
+    pub no_meta: bool,
     /// also write the result (sizes, times, engine) as one JSON object to this file
     #[arg(long, value_name = "FILE")]
     pub stats_json: Option<PathBuf>,
@@ -202,11 +205,7 @@ fn golden_encode(orig: &GoldenOrig, p: &Params, prov: &mut CliProvider) -> Resul
         GoldenOrig::File(data) => pipeline::compress(&mut &data[..], Some(data.len() as u64), &mut tnc, p, prov, &Progress::new())?,
         GoldenOrig::Dir(d) => {
             let mut found = tn_codec::archive::collect(std::slice::from_ref(d))?;
-            for it in found.items.iter_mut() {
-                it.entry.mtime = None;
-                it.entry.unix_mode = None;
-                it.entry.win_attr = None;
-            }
+            found.strip_metadata();
             let mut src = tn_codec::archive::ArchiveSource::new(found.items);
             pipeline::compress_content(&mut src, None, &mut tnc, p, prov, &Progress::new())?
         }
@@ -370,7 +369,7 @@ pub fn compress(model_dir: Option<PathBuf>, a: CompressArgs) -> Result<()> {
     let mut prov = CliProvider::new(model_dir, &a.device, a.quiet);
     let prog = Arc::new(Progress::new());
     let ui = ProgressUi::start("Compressing", prog.clone(), !a.quiet);
-    let w = files::WriteOptions { overwrite: a.force, verify: a.verify };
+    let w = files::WriteOptions { overwrite: a.force, verify: a.verify, no_metadata: a.no_meta };
     let res = files::compress_paths_with(&a.inputs, &output, w, &a.codec.params(), &mut prov, &prog);
     ui.finish(res.is_ok());
     let (st, skipped) = res?;

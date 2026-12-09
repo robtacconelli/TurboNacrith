@@ -26,5 +26,5 @@ pub mod tokens;
 pub use container::{FormatError, Header, Trailer};
 pub use error::CodecError;
 pub use files::{compress_file, compress_file_with, compress_paths, compress_paths_with, decompress_file, extract_archive, inspect_file, probe, Probe, WriteOptions};
-pub use pipeline::{compress, decompress, scan, CompressStats, DecodeOptions, DecompressStats, Engine, EngineReq, FileIndex, ModelInfo, ModelProvider, Params, RECOMMENDED_STREAMS};
+pub use pipeline::{compress, decompress, scan, CompressStats, DecodeOptions, DecompressStats, Engine, EngineReq, FileIndex, ModelInfo, ModelProvider, Params, CREATOR, RECOMMENDED_STREAMS};
 pub use progress::{is_cancelled, Bucket, Cancelled, Phase, Progress, Snapshot};

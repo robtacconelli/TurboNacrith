@@ -69,7 +69,7 @@ string  := varint length + UTF-8
 | 0x0012 | PREDICTOR | yes | varint count, then count x (string key, signed varint value) |
 | 0x0013 | CODER | yes | varint coder id (1 = `rc56`), varint CDF total bits (24), varint minimum count (1) |
 | 0x0014 | CONTENT | yes | varint kind: 0 = single file, 1 = archive (section 5). Absent = single file. |
-| 0x0030 | CREATOR | no | string: tool name and version (informational) |
+| 0x0030 | CREATOR | no | string: name and version of the encoder (informational). The reference library writes its own name (`tn 0.1.0`) whichever program calls it, so that the same input gives the same file from the command line and from the graphical front end |
 
 - **LAYOUT** values are upper bounds that every block must respect. A decoder may size its buffers and the model's
   position table from them before it has seen any block, and it rejects a block that exceeds them.
@@ -235,6 +235,13 @@ entry   := u8 kind_flags              bits 0-1: type (0 = file, 1 = directory, 2
   The sum of all sizes equals the ORIGINAL size. Directories, symbolic links and empty files occupy nothing.
 - A directory entry is needed only for an empty directory or to carry a directory's time and mode: parent
   directories of any entry are implied.
+- Times, modes and attributes are optional, entry by entry. A writer stores what its system has: Unix modes on
+  Unix, attributes on Windows, the modification time on both; a reader applies what its system understands and
+  ignores the rest (a mode means nothing on Windows, an attribute nothing on Unix: the read-only and executable
+  bits therefore do not cross from one system to the other; a mapping between them is an open point). Because of
+  these fields the same folder gives archives that differ by a few bytes on two systems or after a copy that
+  changes the times. A writer can leave all three out (`tn compress --no-meta`, `WriteOptions::no_metadata`):
+  the archive then depends only on names, link targets and contents and is byte-identical everywhere.
 - The per-file checksum lets a reader verify a single extracted file and name the damaged file. (Blocks have their
   own checksums; the whole content has the BLAKE3.)
 - Owner and group ids are not stored (not portable). Hard links, devices, sockets and extended attributes are not

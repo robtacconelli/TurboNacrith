@@ -664,7 +664,7 @@ fn front_end_api_typed_errors_entries_verify_probe() {
             v.push(item);
         }
     });
-    let w = WriteOptions { overwrite: false, verify: true };
+    let w = WriteOptions { overwrite: false, verify: true, ..Default::default() };
     let (st, _) = files::compress_paths_with(std::slice::from_ref(&src), &tnc, w, &p, &mut prov, &prog).unwrap();
     assert_eq!(st.original, 11_000);
     assert!(tnc.exists() && !part(&tnc).exists());
@@ -685,6 +685,29 @@ fn front_end_api_typed_errors_entries_verify_probe() {
     prog.reset();
     let z = prog.snapshot();
     assert!(!z.cancel_requested && z.done_bytes == 0 && z.entry_count == 0 && z.pass == 0 && z.model_ns == 0);
+
+    // no_metadata: the archive depends only on names and contents, not on times or
+    // permission bits, and it is not the archive that stores them
+    let plain = WriteOptions { overwrite: true, no_metadata: true, ..Default::default() };
+    let (m1, m2) = (base.join("m1.tnc"), base.join("m2.tnc"));
+    files::compress_paths_with(std::slice::from_ref(&src), &m1, plain, &p, &mut prov, &Progress::new()).unwrap();
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_234_567_890);
+    std::fs::File::options().write(true).open(src.join("b.txt")).unwrap().set_modified(old).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(src.join("c.txt"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    files::compress_paths_with(std::slice::from_ref(&src), &m2, plain, &p, &mut prov, &Progress::new()).unwrap();
+    let (b1, b2) = (std::fs::read(&m1).unwrap(), std::fs::read(&m2).unwrap());
+    assert!(b1 == b2, "an archive without metadata must not change with times or modes");
+    let kept = std::fs::read(&tnc).unwrap();
+    assert!(b1.len() < kept.len() && b1 != kept, "the default archive stores times and modes");
+    let idx = files::inspect_file(&m1, false).unwrap();
+    assert!(idx.trailer.entries.as_ref().unwrap().iter().all(|e| e.mtime.is_none() && e.unix_mode.is_none() && e.win_attr.is_none()));
+    // the CREATOR default is the library's own name, whoever calls it
+    assert_eq!(idx.header.creator.as_deref(), Some(tn_codec::CREATOR));
+    assert_eq!(Params::default().creator.as_deref(), Some(tn_codec::CREATOR));
 
     // a single file: verified too, no entries
     let one = base.join("a.tnc");

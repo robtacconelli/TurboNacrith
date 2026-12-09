@@ -38,12 +38,17 @@ tn info book.txt.tnc --blocks                 # header, sizes, per-block layout,
 tn devices                                    # values for --device; --speed measures each one for a few seconds
 tn bench codec alice29.txt --device gpu --decode-device cpu --stream-counts 1,8,32   # sizes, times, cross-backend round trip
 tn golden check tests/golden                  # golden files: decode + re-encode on cpu and every wgpu adapter
+scripts/check_fresh_clone.sh                  # the same from a fresh git clone (finds files that were never committed)
 scripts/bench_suite.sh --dry-run              # the timing session: files x devices x stream counts x repetitions -> JSON lines + summary
 ```
 
 - `--device auto|cpu|gpu|gpu:<adapter name>|gpu#<n>`: `auto` takes the GPU unless the only adapter is a software
   rasterizer. If the GPU has too little free memory for all streams of a block, fewer are decoded together (slower).
 - `--verify`: decode the result again and compare before keeping it (costs a full decompression).
+- `--no-meta` (archives): store no modification times, permission bits or attributes. The archive then depends only
+  on names and contents and is byte-identical on every system. Without it, an archive stores the times and what the
+  writing system has (Unix modes or Windows attributes); modes and attributes are not translated into each other,
+  so read-only and executable bits do not cross between Windows and Unix.
 - `--stats-json FILE` (compress and decompress): sizes, bpb, tokens, engine, wall, model-load and coding times and the
   model / range coder / host split as one JSON object; `scripts/bench_suite.sh` builds its records from it.
 - `--streams N` (default 32) and `--min-stream-tokens T` (default 4096): a block is split into one stream per T tokens,
@@ -129,7 +134,7 @@ window 2048 + 4 sinks. bpb = file bytes x 8 / original bytes, for the whole `.tn
 
 Reference, 1 stream, raw stream: the CUDA float engine gives 17,572 B on alice29 with the LLM alone, the integer
 engine 17,599 B (+0.15 %, the price of bit-exact portability). The container adds 344 B (header 226 B). Each extra
-stream costs about 30 B. The optional adaptive head gains 0.10 % (k=10) to 0.58 % (k=5) on alice29 and needs the
+stream costs about 30 B. The optional adaptive head gains at most 0.63 % (k=4; 0.10 % at k=10) on alice29 and on 1 MB of enwik8 and needs the
 logits on the host (compression about 3 times slower on the GPU), so it is off by default.
 
 Timings, **indicative only**: they were taken on a machine shared with other jobs, CPU figures vary by a factor
@@ -176,3 +181,9 @@ the GEMV prologue (TN_FUSE_MAX) saved the dispatches but cost the same time in r
 CPU numbers are unchanged from the first version (315 tok/s prefill, 12.9 ms/token at N=1).
 
 KV cache per stream (window 2048): att8 25.1 MB, att16 48.7 MB.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). The method comes from
+[Nacrith-GPU](https://github.com/robtacconelli/Nacrith-GPU) through TurboNacrith. The SmolLM2-135M model
+(HuggingFaceTB/SmolLM2-135M, Apache License 2.0) is not distributed with this software: it is downloaded on first use.

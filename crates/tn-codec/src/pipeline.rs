@@ -43,9 +43,15 @@ pub struct Params {
     pub adaptive_head: Option<u32>,
     /// Brotli quality for binary segments (0..=11)
     pub blob_quality: u32,
-    /// CREATOR section (informational)
+    /// CREATOR section (informational): which encoder wrote the file. The default is
+    /// [`CREATOR`], the name and version of this library; front ends should leave it so that
+    /// the same input gives the same bytes whichever program called the library. `None`
+    /// omits the section.
     pub creator: Option<String>,
 }
+
+/// The default CREATOR string: this library's name and version, not the front end's.
+pub const CREATOR: &str = concat!("tn ", env!("CARGO_PKG_VERSION"));
 
 pub const DEFAULT_BLOCK_SIZE: usize = 4 << 20;
 pub const DEFAULT_MAX_STREAMS: usize = 32;
@@ -90,7 +96,7 @@ impl Default for Params {
             att16: false,
             adaptive_head: None,
             blob_quality: blob::DEFAULT_QUALITY,
-            creator: None,
+            creator: Some(CREATOR.to_string()),
         }
     }
 }

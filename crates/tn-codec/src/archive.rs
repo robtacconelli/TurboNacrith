@@ -35,6 +35,19 @@ pub struct Collected {
     pub skipped: Vec<String>,
 }
 
+impl Collected {
+    /// Forget modification times, Unix permission bits and Windows attributes: what is left
+    /// (kinds, names, link targets, contents) is the same on every system, so the archive
+    /// is too. Used by `WriteOptions::no_metadata` and by the golden archive.
+    pub fn strip_metadata(&mut self) {
+        for it in self.items.iter_mut() {
+            it.entry.mtime = None;
+            it.entry.unix_mode = None;
+            it.entry.win_attr = None;
+        }
+    }
+}
+
 fn mtime_of(md: &std::fs::Metadata) -> Option<(i64, u32)> {
     let t = md.modified().ok()?;
     Some(match t.duration_since(UNIX_EPOCH) {

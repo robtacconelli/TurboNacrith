@@ -95,6 +95,11 @@ pub struct WriteOptions {
     /// compression time). A failure removes the output and is returned as the error.
     /// `Snapshot::pass` is 1 during this second pass.
     pub verify: bool,
+    /// Archives only: store no modification times, permission bits or file attributes
+    /// (`Collected::strip_metadata`). The archive then depends only on the names and the
+    /// contents, so the same folder gives the same bytes on every operating system and after
+    /// every copy or checkout; extraction leaves times and permissions to the system.
+    pub no_metadata: bool,
 }
 
 /// Decode the unfinished output again without writing anything (see `WriteOptions::verify`).
@@ -118,7 +123,7 @@ fn verify_part(out: &mut PartFile, prov: &mut dyn ModelProvider, prog: &Progress
 /// Compress the file `input` into `output`. `output` exists afterwards only if the run
 /// succeeded; a cancelled run (`Progress::cancel`) returns the error `Cancelled`.
 pub fn compress_file(input: &Path, output: &Path, overwrite: bool, p: &Params, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<CompressStats> {
-    compress_file_with(input, output, WriteOptions { overwrite, verify: false }, p, prov, prog)
+    compress_file_with(input, output, WriteOptions { overwrite, ..Default::default() }, p, prov, prog)
 }
 
 /// `compress_file` with all output options.
@@ -167,7 +172,7 @@ pub fn needs_archive(inputs: &[PathBuf]) -> bool {
 /// Returns the statistics and, for an archive, what was left out and why (unreadable
 /// names, special files).
 pub fn compress_paths(inputs: &[PathBuf], output: &Path, overwrite: bool, p: &Params, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<(CompressStats, Vec<String>)> {
-    compress_paths_with(inputs, output, WriteOptions { overwrite, verify: false }, p, prov, prog)
+    compress_paths_with(inputs, output, WriteOptions { overwrite, ..Default::default() }, p, prov, prog)
 }
 
 /// `compress_paths` with all output options.
@@ -180,6 +185,9 @@ pub fn compress_paths_with(inputs: &[PathBuf], output: &Path, w: WriteOptions, p
     }
     let mut out = PartFile::create(output, w.overwrite)?;
     let mut found = archive::collect(inputs)?;
+    if w.no_metadata {
+        found.strip_metadata();
+    }
     // never pack the archive into itself
     let own: Vec<PathBuf> = [output, out.part_path.as_path()].iter().filter_map(|p| std::path::absolute(p).ok()).collect();
     found.items.retain(|it| match std::path::absolute(&it.source) {

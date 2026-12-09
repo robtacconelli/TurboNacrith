@@ -53,7 +53,10 @@ Library API for front ends (see the crate docs of `tn-runtime` for a complete ex
   number of files and folders (then it writes an archive); `read_header` tells a single file from an archive;
   `read_ends` returns the file table without the model; `extract_archive` extracts below a folder and removes what it
   created if it fails or is cancelled.
-- `compress_file_with` / `compress_paths_with` take `WriteOptions { overwrite, verify }`. With `verify` the unfinished
+- `compress_file_with` / `compress_paths_with` take `WriteOptions { overwrite, verify, no_metadata }` (build it with
+  `..Default::default()`; `no_metadata` leaves times, modes and attributes out of an archive so that it is the same on
+  every system). `Params::default().creator` is the library's own `CREATOR` string: front ends leave it, so the same
+  input gives the same bytes from every program. With `verify` the unfinished
   output is decoded again before it gets its name (block checksums, BLAKE3 of the whole content, and the checksum of
   every file of an archive); a mismatch removes it. `PartFile::part_path()` is public for callers that do their own check.
 - `tn_codec::files::probe(paths)`: estimated split into text (for the model) and other data (for Brotli), and how much
