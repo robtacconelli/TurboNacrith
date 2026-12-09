@@ -205,6 +205,8 @@ struct Act {
 struct GemmCall {
     bg: wgpu::BindGroup,
     ncols: usize,
+    /// bind group of the fused RMSNorm + GEMV variant (inputs: residual and gamma)
+    nbg: Option<wgpu::BindGroup>,
 }
 
 struct LayerBgs {
@@ -239,6 +241,9 @@ pub struct GpuBackend {
     pub small_max: usize,
     /// rows up to which the GEMV-style kernel is used
     pub gemv_max: usize,
+    /// rows up to which RMSNorm is fused into the GEMV (<= 4; default 0: measured no gain, the
+    /// redundant per-workgroup norm costs as much as the saved dispatch)
+    pub fuse_max: usize,
 }
 
 impl GpuBackend {
@@ -313,7 +318,15 @@ impl GpuBackend {
             let bg = k.bg(&k.gemm_small, &[&act.call, &pb, &act.xq, &act.xs, w, s, out, &act.xl, &wsb]);
             keep.push(pb);
             keep.push(wsb);
-            GemmCall { bg, ncols: n }
+            GemmCall { bg, ncols: n, nbg: None }
+        };
+        // GEMV with the preceding RMSNorm fused in (used for few rows)
+        let fuse_norm = |keep: &mut Vec<wgpu::Buffer>, gc: &mut GemmCall, w: &wgpu::Buffer, s: &wgpu::Buffer, wsum: &[i32], kk: usize, out: &wgpu::Buffer, f: i32, g: &tn_model::quant::QGamma| {
+            let pb = uni(Params { k4: (kk / 4) as u32, ncols: wsum.len() as u32, f, mode: 0, ..base });
+            let wsb = gpu.storage_ro("wsum", wsum);
+            let gb = gpu.storage_ro("gamma", &g.g);
+            gc.nbg = Some(k.bg(&k.gemm_vn[0].1, &[&act.call, &pb, &act.res, &gb, w, s, out, &wsb]));
+            keep.extend([pb, wsb, gb]);
         };
         let norm_bg = |keep: &mut Vec<wgpu::Buffer>, g: &tn_model::quant::QGamma| {
             let gb = gpu.storage_ro("gamma", &g.g);
@@ -331,7 +344,7 @@ impl GpuBackend {
             for q in [&lw.wqkv, &lw.wo, &lw.wgu, &lw.wd] {
                 mats.push((gpu.storage_ro("w", &q.packed()), gpu.storage_ro("ws", &dy_words(&q.s)), q.row_sums(), q.k));
             }
-            let lb = LayerBgs {
+            let mut lb = LayerBgs {
                 norm1: norm_bg(&mut keep, &lw.g1),
                 qkv: gemm_call(&mut keep, &mats[0].0, &mats[0].1, &mats[0].2, mats[0].3, &act.y, false, ints::FX),
                 post: k.bg(&k.qkv_post, &[&act.call, &pl, &act.rows, &act.y, &rope, &act.qq, &act.qs, &act.kc, &act.ksc, &act.vc, &act.ksink, &vscale]),
@@ -349,6 +362,8 @@ impl GpuBackend {
                 swiglu: k.bg(&k.swiglu, &[&act.call, &pl, &act.y, &silu, &act.xq, &act.xs, &act.xl]),
                 d: gemm_call(&mut keep, &mats[3].0, &mats[3].1, &mats[3].2, mats[3].3, &act.res, true, ints::FR),
             };
+            fuse_norm(&mut keep, &mut lb.qkv, &mats[0].0, &mats[0].1, &mats[0].2, mats[0].3, &act.y, ints::FX, &lw.g1);
+            fuse_norm(&mut keep, &mut lb.gu, &mats[2].0, &mats[2].1, &mats[2].2, mats[2].3, &act.y, ints::FX, &lw.g2);
             for (w, s, _, _) in mats {
                 keep.push(w);
                 keep.push(s);
@@ -357,7 +372,8 @@ impl GpuBackend {
             layers.push(lb);
         }
         let normf = norm_bg(&mut keep, &m.gf);
-        let head = gemm_call(&mut keep, &emb_w, &head_s, &m.emb.row_sums(), h, &act.lp, false, ints::FL);
+        let mut head = gemm_call(&mut keep, &emb_w, &head_s, &m.emb.row_sums(), h, &act.lp, false, ints::FL);
+        fuse_norm(&mut keep, &mut head, &emb_w, &head_s, &m.emb.row_sums(), h, &act.lp, ints::FL, &m.gf);
         let voc_lut = gpu.storage_ro("voc_exp2", &m.tables.voc_exp2);
         let pl0 = uni(base);
         let cdf_bg = k.bg(&k.cdf, &[&act.call, &pl0, &act.lp, &voc_lut, &act.qry, &act.ans]);
@@ -370,7 +386,7 @@ impl GpuBackend {
         } else {
             None
         };
-        Ok(GpuBackend { gpu, m, opts, k, act, embed_bg, layers, normf, head, cdf_bg, rope, prof, _keep: keep, gemv_max: std::env::var("TN_GEMV_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16), small_max: std::env::var("TN_SMALL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16) })
+        Ok(GpuBackend { gpu, m, opts, k, act, embed_bg, layers, normf, head, cdf_bg, rope, prof, _keep: keep, fuse_max: std::env::var("TN_FUSE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(4), gemv_max: std::env::var("TN_GEMV_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16), small_max: std::env::var("TN_SMALL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16) })
     }
 
     fn gemm<'a>(&'a self, d: &mut Vec<Disp<'a>>, name: &'static str, g: &'a GemmCall, n: usize) {
@@ -383,6 +399,18 @@ impl GpuBackend {
             d.push(Disp { name, pipe: &self.k.gemm_small.pipeline, bg: &g.bg, wg: [(g.ncols / 4) as u32, n.div_ceil(8) as u32, 1] });
         } else {
             d.push(Disp { name, pipe: &self.k.gemm_tiled.pipeline, bg: &g.bg, wg: [(g.ncols / 64) as u32, n.div_ceil(64) as u32, 1] });
+        }
+    }
+
+    /// RMSNorm (bind group `nb`) followed by the GEMM `g`; fused into one dispatch for few rows.
+    fn norm_gemm<'a>(&'a self, d: &mut Vec<Disp<'a>>, name: &'static str, nb: &'a wgpu::BindGroup, g: &'a GemmCall, n: usize) {
+        if let (Some(nbg), true) = (&g.nbg, n <= self.fuse_max) {
+            let r = self.k.gemm_vn.iter().map(|x| x.0).find(|&r| r >= n).unwrap();
+            let kk = &self.k.gemm_vn.iter().find(|x| x.0 == r).unwrap().1;
+            d.push(Disp { name, pipe: &kk.pipeline, bg: nbg, wg: [(g.ncols / 16) as u32, n.div_ceil(r) as u32, 1] });
+        } else {
+            d.push(Disp { name: "rmsnorm", pipe: &self.k.rmsnorm.pipeline, bg: nb, wg: [n as u32, 1, 1] });
+            self.gemm(d, name, g, n);
         }
     }
 
@@ -406,8 +434,7 @@ impl GpuBackend {
         let mut d: Vec<Disp> = Vec::with_capacity(16 * c.n_layers + 8);
         d.push(Disp { name: "embed", pipe: &k.embed.pipeline, bg: &self.embed_bg, wg: [nn, 1, 1] });
         for lb in &self.layers {
-            d.push(Disp { name: "rmsnorm", pipe: &k.rmsnorm.pipeline, bg: &lb.norm1, wg: [nn, 1, 1] });
-            self.gemm(&mut d, "gemm_qkv", &lb.qkv, n);
+            self.norm_gemm(&mut d, "gemm_qkv", &lb.norm1, &lb.qkv, n);
             d.push(Disp { name: "qkv_post", pipe: &k.qkv_post.pipeline, bg: &lb.post, wg: [nn, (c.n_heads + 2 * c.n_kv) as u32, 1] });
             let ag = [nn, c.n_kv as u32, maxch() as u32];
             d.push(Disp { name: "att_score", pipe: &k.att_score.pipeline, bg: &lb.att, wg: ag });
@@ -415,13 +442,11 @@ impl GpuBackend {
             d.push(Disp { name: "att_pv", pipe: &k.att_pv.pipeline, bg: &lb.att, wg: ag });
             d.push(Disp { name: "att_out", pipe: &k.att_out.pipeline, bg: &lb.att_out, wg: [nn, 1, 1] });
             self.gemm(&mut d, "gemm_o", &lb.o, n);
-            d.push(Disp { name: "rmsnorm", pipe: &k.rmsnorm.pipeline, bg: &lb.norm2, wg: [nn, 1, 1] });
-            self.gemm(&mut d, "gemm_gu", &lb.gu, n);
+            self.norm_gemm(&mut d, "gemm_gu", &lb.norm2, &lb.gu, n);
             d.push(Disp { name: "swiglu", pipe: &k.swiglu.pipeline, bg: &lb.swiglu, wg: [nn, 1, 1] });
             self.gemm(&mut d, "gemm_down", &lb.d, n);
         }
-        d.push(Disp { name: "rmsnorm", pipe: &k.rmsnorm.pipeline, bg: &self.normf, wg: [nn, 1, 1] });
-        self.gemm(&mut d, "gemm_head", &self.head, n);
+        self.norm_gemm(&mut d, "gemm_head", &self.normf, &self.head, n);
         d
     }
 

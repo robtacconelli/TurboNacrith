@@ -34,6 +34,8 @@ pub struct Kernels {
     pub cdf: Kernel,
     /// gemm_v with R = 1, 2, 4, 8 rows per workgroup
     pub gemm_v: Vec<(usize, Kernel)>,
+    /// gemm_v with fused RMSNorm prologue, R = 1, 2, 4
+    pub gemm_vn: Vec<(usize, Kernel)>,
     pub gemm_tiled: Kernel,
     device: wgpu::Device,
 }
@@ -134,6 +136,76 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 }}
 "#
     )
+}
+
+/// gemm_v with the RMSNorm (+ int16 quantization) of its R input rows fused in as a prologue:
+/// every workgroup recomputes the normalized rows (identical integers to rmsnorm.wgsl) into
+/// workgroup memory, saving one dispatch per norm for small n.
+pub fn gemm_vn_src(r: usize) -> String {
+    let base = gemm_v_src(r);
+    let mut s = base
+        .replace(
+            "@group(0) @binding(2) var<storage, read> xh4: array<vec4<u32>>;\n@group(0) @binding(3) var<storage, read> xs: array<vec2<u32>>;",
+            "@group(0) @binding(2) var<storage, read> res: array<i32>;\n@group(0) @binding(3) var<storage, read> gamma: array<i32>;",
+        )
+        .replace("@group(0) @binding(7) var<storage, read> xl4: array<vec4<u32>>;\n", "");
+    s = s.replace(
+        "var<workgroup> red:",
+        r#"const NG: u32 = HIDDEN / 4u;
+var<workgroup> nh: array<u32, R * NG>;
+var<workgroup> nl: array<u32, R * NG>;
+var<workgroup> nxs: array<vec2<u32>, R>;
+
+fn xh4_at(i: u32) -> vec4<u32> { return vec4<u32>(nh[4u * i], nh[4u * i + 1u], nh[4u * i + 2u], nh[4u * i + 3u]); }
+fn xl4_at(i: u32) -> vec4<u32> { return vec4<u32>(nl[4u * i], nl[4u * i + 1u], nl[4u * i + 2u], nl[4u * i + 3u]); }
+
+// = rmsnorm.wgsl for HIDDEN <= 1024 (one 4-element group per thread)
+fn norm_row(lid: u32, rr: u32, ri: u32) {
+    var ym: array<vec2<u32>, 4>;
+    var yn: array<bool, 4>;
+    var ss = vec2<u32>(0u, 0u);
+    var amax = vec2<u32>(0u, 0u);
+    for (var b = 0u; b < 4u; b++) {
+        var m = vec2<u32>(0u, 0u);
+        var ng = false;
+        if (lid < NG) {
+            let x = res[rr * HIDDEN + 4u * lid + b];
+            let gm = gamma[4u * lid + b];
+            ss = add64(ss, mul_wide(uabs(x), uabs(x)));
+            m = mul_wide(uabs(x), uabs(gm));
+            ng = (x < 0) != (gm < 0);
+        }
+        ym[b] = m;
+        yn[b] = ng;
+        amax = max64(amax, m);
+    }
+    ss = wg256_add_64(lid, ss);
+    amax = wg256_max_64(lid, amax);
+    let rms = isqrt64(add64(div64_32(ss, HIDDEN), vec2<u32>(EPS_INT, 0u)));
+    let k = sat_sub_u32(bitlen64(amax), 16u);
+    let am = rsr64(amax, k).x;
+    if (lid < NG) {
+        let q0 = quant16_64(ym[0], yn[0], k, am);
+        let q1 = quant16_64(ym[1], yn[1], k, am);
+        let q2 = quant16_64(ym[2], yn[2], k, am);
+        let q3 = quant16_64(ym[3], yn[3], k, am);
+        nh[ri * NG + lid] = pack_hi(q0, q1, q2, q3);
+        nl[ri * NG + lid] = pack_lo(q0, q1, q2, q3);
+    }
+    if (lid == 0u) { nxs[ri] = dy_pack(row_scale(dy_shl(dy_recip(dy_from_u32(rms)), -FG), am, k, INV32767)); }
+}
+
+var<workgroup> red:"#,
+    );
+    s = s.replace(
+        "    let a8 = p.a8 != 0u;\n",
+        "    let a8 = false;\n    for (var ri = 0u; ri < R; ri++) { norm_row(t, min(r0 + ri, call.n - 1u), ri); }\n    workgroupBarrier();\n",
+    );
+    for i in 0..r {
+        s = s.replace(&format!("let o{i} = min(r0 + {i}u, call.n - 1u) * k16;"), &format!("let o{i} = {i}u * k16;"));
+        s = s.replace(&format!("xh4[o{i} + kv]"), &format!("xh4_at(o{i} + kv)")).replace(&format!("xl4[o{i} + kv]"), &format!("xl4_at(o{i} + kv)"));
+    }
+    s.replace("dy_load(xs[rr])", "dy_load(nxs[ri])")
 }
 
 /// GEMV-style W8A16 GEMM for few rows: 256 threads = 16 output columns x 16 lanes splitting K,
@@ -326,6 +398,10 @@ impl Kernels {
             gemm_small: build(gpu, &h, include_str!("shaders/gemm_small.wgsl"), "gemm_small", &gemm_b),
             cdf: build(gpu, &h, include_str!("shaders/cdf.wgsl"), "cdf", &seq(&[U, U, Rw, Ro, Ro, Rw])),
             gemm_v: [1usize, 2, 4, 8].iter().map(|&r| (r, build(gpu, &h, &gemm_v_src(r), "gemm_v", &gemm_b))).collect(),
+            gemm_vn: [1usize, 2, 4]
+                .iter()
+                .map(|&r| (r, build(gpu, &h, &gemm_vn_src(r), "gemm_vn", &[(0, U), (1, U), (2, Ro), (3, Ro), (4, Ro), (5, Ro), (6, Rw), (8, Ro)])))
+                .collect(),
             gemm_tiled: build(gpu, &h, &gemm_t_src(), "gemm_tiled", &gemm_b),
             device: gpu.device.clone(),
         };
