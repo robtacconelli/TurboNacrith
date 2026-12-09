@@ -11,7 +11,6 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::sync::Arc;
 use tn_model::ints::{self, Dy};
 use tn_model::{Backend, BackendOpts, QModel, Row};
-use wgpu::util::DeviceExt;
 
 pub use kernels::Kernels;
 
@@ -167,7 +166,19 @@ impl Gpu {
         if bytes.is_empty() {
             return self.buf(label, 16, usage);
         }
-        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytes, usage })
+        // `create_buffer_init` of wgpu panics when the buffer could not be allocated; here an
+        // allocation failure is recorded by the uncaptured-error handler and reported by `check`.
+        let align = wgpu::COPY_BUFFER_ALIGNMENT - 1;
+        let size = ((bytes.len() as u64 + align) & !align).max(wgpu::COPY_BUFFER_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: true });
+        match buffer.get_mapped_range_mut(..) {
+            Ok(mut map) => map.slice(..bytes.len()).copy_from_slice(bytes),
+            Err(e) => {
+                self.fault.lock().unwrap().get_or_insert(GpuError::Device(format!("buffer '{label}' could not be mapped: {e:?}")));
+            }
+        }
+        buffer.unmap();
+        buffer
     }
 
     pub fn buf(&self, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {

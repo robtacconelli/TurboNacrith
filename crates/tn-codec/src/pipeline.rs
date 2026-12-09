@@ -71,7 +71,7 @@ pub const DEFAULT_MIN_STREAM_TOKENS: usize = 4096;
 /// The size cost is per stream, not per byte, so the defaults bound it relative to the
 /// text: one stream per `DEFAULT_MIN_STREAM_TOKENS` (4096) tokens, at most 32 per block.
 /// A stream of 4096 tokens of prose is about 1.7 KB compressed, so the loss stays below
-/// about 2 % (alice29 gets 10 streams: +1.5 %), and a full 4 MiB block with 32 streams
+/// about 2 % (alice29 gets 10 streams: 18,253 bytes, +1.7 %), and a full 4 MiB block with 32 streams
 /// loses 0.1 %. Above 32 the decoding speed still grows on a GPU, but the memory of the
 /// key/value cache grows with it (about 27 MB of device memory per stream at window 2048).
 pub const RECOMMENDED_STREAMS: usize = DEFAULT_MAX_STREAMS;
