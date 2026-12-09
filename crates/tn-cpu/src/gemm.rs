@@ -96,6 +96,27 @@ mod avx2 {
         }
     }
 
+    /// 6 activation rows (stride k) x 2 weight rows; 12 accumulators, k multiple of 16.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn tile_6x2(x: *const i16, w: *const i8, k: usize, out: &mut [[i64; 2]; 6]) {
+        let mut a = [_mm256_setzero_si256(); 12];
+        let mut i = 0;
+        while i < k {
+            let w0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(w.add(i) as *const __m128i));
+            let w1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(w.add(k + i) as *const __m128i));
+            for r in 0..6 {
+                let xv = _mm256_loadu_si256(x.add(r * k + i) as *const __m256i);
+                a[2 * r] = _mm256_add_epi32(a[2 * r], _mm256_madd_epi16(xv, w0));
+                a[2 * r + 1] = _mm256_add_epi32(a[2 * r + 1], _mm256_madd_epi16(xv, w1));
+            }
+            i += 16;
+        }
+        for r in 0..6 {
+            out[r][0] = hsum(a[2 * r]);
+            out[r][1] = hsum(a[2 * r + 1]);
+        }
+    }
+
     #[target_feature(enable = "avx2")]
     pub unsafe fn tile_1x4(x0: *const i16, w: *const i8, k: usize, out: &mut [i64; 4]) {
         let mut a = [_mm256_setzero_si256(); 4];
@@ -112,6 +133,11 @@ mod avx2 {
             out[c] = hsum(a[c]);
         }
     }
+}
+
+fn no6() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("TN_NO_TILE6").is_some())
 }
 
 pub fn have_avx2() -> bool {
@@ -153,7 +179,20 @@ pub fn gemm_simd_sink<S: Fn(usize, usize, i64) + Sync>(x16: &[i16], w16: &[i8], 
             let wj = &w16[j * k..(j + 4) * k];
             let mut r = r0;
             while r < r1 {
-                if avx2 && r + 1 < r1 {
+                if avx2 && r + 6 <= r1 && !no6() {
+                    for jj in [j, j + 2] {
+                        let mut o = [[0i64; 2]; 6];
+                        #[cfg(target_arch = "x86_64")]
+                        unsafe {
+                            avx2::tile_6x2(x16.as_ptr().add(r * k), w16.as_ptr().add(jj * k), k, &mut o)
+                        };
+                        for rr in 0..6 {
+                            sink(r + rr, jj, o[rr][0]);
+                            sink(r + rr, jj + 1, o[rr][1]);
+                        }
+                    }
+                    r += 6;
+                } else if avx2 && r + 1 < r1 {
                     let mut o = [[0i64; 4]; 2];
                     #[cfg(target_arch = "x86_64")]
                     unsafe {
