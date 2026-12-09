@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/tn-model", "crates/tn-cpu", "crates/tn-gpu", "crates/tn-cli"]
+members = ["crates/tn-model", "crates/tn-cpu", "crates/tn-gpu", "crates/tn-codec", "crates/tn-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,7 @@ license = "Apache-2.0"
 tn-model = { path = "crates/tn-model" }
 tn-cpu = { path = "crates/tn-cpu" }
 tn-gpu = { path = "crates/tn-gpu" }
+tn-codec = { path = "crates/tn-codec" }
 serde_json = "1"
 rayon = "1.12"
 bytemuck = { version = "1.25", features = ["derive"] }
@@ -19,6 +20,12 @@ wgpu = "31"
 clap = { version = "4.6", features = ["derive", "env"] }
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 anyhow = "1"
+blake3 = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+brotli = { version = "9", default-features = false, features = ["std"] }
+sha2 = "0.11"
+directories = "6"
+ureq = "3"
 
 [profile.release]
 debug = 1

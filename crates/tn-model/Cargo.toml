@@ -8,4 +8,3 @@ license.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-blake3 = "1"

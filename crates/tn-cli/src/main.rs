@@ -9,19 +9,33 @@ use tn_model::{Backend, BackendOpts, QModel, Row};
 
 mod bench;
 mod check;
+mod codec_cmd;
+mod engine;
+mod model_store;
+mod ui;
 
 #[derive(Parser)]
-#[command(name = "tn", about = "TurboNacrith-rs prototype: integer SmolLM2-135M on CPU and wgpu")]
+#[command(name = "tn", version, about = "TurboNacrith: lossless text compression with an integer SmolLM2-135M that is bit-identical on CPU and any GPU")]
 struct Cli {
-    /// model folder (config.json, model.safetensors, tokenizer.json)
-    #[arg(long, global = true, env = "TN_MODEL_DIR", default_value = "/work/basalt-models/smollm2-135m")]
-    model: PathBuf,
+    /// model folder (config.json, model.safetensors, tokenizer.json). Default: $TURBONACRITH_MODEL_DIR,
+    /// else the per-user cache, where the model is downloaded on first use
+    #[arg(long = "model-dir", alias = "model", global = true, env = "TURBONACRITH_MODEL_DIR")]
+    model_dir: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Compress a file to .tnc
+    Compress(codec_cmd::CompressArgs),
+    /// Decompress a .tnc file (verifies every block and the whole-file BLAKE3)
+    Decompress(codec_cmd::DecompressArgs),
+    /// Model registry, location and download
+    Model {
+        #[command(subcommand)]
+        what: codec_cmd::ModelCmd,
+    },
     /// Tokenize a file (bytes, CRLF kept) and print the token count / hash
     Tokens {
         file: PathBuf,
@@ -68,11 +82,21 @@ enum Cmd {
     },
     /// List wgpu adapters
     Adapters,
-    /// Print model / table hashes (numerics fingerprint)
+    /// With a FILE: print the header and summary of a .tnc file. Without: model / table
+    /// hashes (numerics fingerprint)
     Info {
+        /// a .tnc file
+        file: Option<PathBuf>,
+        /// list every block
+        #[arg(long)]
+        blocks: bool,
         #[arg(long, default_value_t = 65536)]
         rope_max_pos: usize,
     },
+}
+
+struct LegacyCli {
+    model: PathBuf,
 }
 
 pub fn tokenize(model: &Path, file: &Path) -> Result<Vec<u32>> {
@@ -121,9 +145,37 @@ pub fn hash_i32(h: u64, x: &[i32]) -> u64 {
     tn_model::hash_bytes(&b)
 }
 
-fn main() -> Result<()> {
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
     let cli = Cli::parse();
-    match cli.cmd {
+    // the codec commands resolve (and verify) the model themselves
+    let cmd = match cli.cmd {
+        Cmd::Compress(a) => return codec_cmd::compress(cli.model_dir, a),
+        Cmd::Decompress(a) => return codec_cmd::decompress(cli.model_dir, a),
+        Cmd::Model { what } => return codec_cmd::model(cli.model_dir, what),
+        Cmd::Info { file: Some(f), blocks, .. } => return codec_cmd::info(&f, blocks),
+        Cmd::Bench { what: bench::BenchCmd::Codec { file, streams, device, decode_device, codec, no_decode, save } } => {
+            return codec_cmd::bench(cli.model_dir, &file, &streams, &device, decode_device.as_deref(), &codec, no_decode, save.as_deref())
+        }
+        Cmd::Adapters => {
+            for a in tn_gpu::list_adapters() {
+                println!("{a}");
+            }
+            return Ok(());
+        }
+        c => c,
+    };
+    // research subcommands: any complete model folder
+    let model = engine::model_dir(cli.model_dir.as_deref(), model_store::by_name(model_store::DEFAULT_MODEL)?, false)?;
+    let cli = LegacyCli { model };
+    match cmd {
+        Cmd::Compress(_) | Cmd::Decompress(_) | Cmd::Model { .. } => unreachable!(),
         Cmd::Tokens { file, out } => {
             let ids = tokenize(&cli.model, &file)?;
             let bytes: Vec<u8> = ids.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -221,12 +273,8 @@ fn main() -> Result<()> {
         }
         Cmd::Check { what } => check::run(&cli.model, what)?,
         Cmd::Bench { what } => bench::run(&cli.model, what)?,
-        Cmd::Adapters => {
-            for a in tn_gpu::list_adapters() {
-                println!("{a}");
-            }
-        }
-        Cmd::Info { rope_max_pos } => {
+        Cmd::Adapters => unreachable!(),
+        Cmd::Info { rope_max_pos, .. } => {
             let m = load_model(&cli.model, rope_max_pos)?;
             println!(
                 "numerics {}  model+tables hash {:016x}  tables hash {:016x}",

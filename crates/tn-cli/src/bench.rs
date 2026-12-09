@@ -7,6 +7,27 @@ use tn_model::{BackendOpts, Row};
 
 #[derive(Subcommand)]
 pub enum BenchCmd {
+    /// compress + decompress a file in memory for several stream counts: sizes, bpb, times
+    Codec {
+        file: std::path::PathBuf,
+        /// comma-separated stream counts (per block, upper bound)
+        #[arg(long, default_value = "1,8,32")]
+        streams: String,
+        /// auto | cpu | gpu | gpu:<adapter name substring>
+        #[arg(long, default_value = "auto")]
+        device: String,
+        /// decompress on another device (cross-backend check)
+        #[arg(long)]
+        decode_device: Option<String>,
+        #[command(flatten)]
+        codec: crate::codec_cmd::CodecOpts,
+        /// only compress
+        #[arg(long)]
+        no_decode: bool,
+        /// keep the .tnc files in this folder
+        #[arg(long)]
+        save: Option<std::path::PathBuf>,
+    },
     /// batched prefill-style evaluation of a file: tokens/s
     Prefill {
         file: std::path::PathBuf,
@@ -61,6 +82,7 @@ pub enum BenchCmd {
 
 pub fn run(model: &Path, cmd: BenchCmd) -> Result<()> {
     match cmd {
+        BenchCmd::Codec { .. } => unreachable!("handled in main"),
         BenchCmd::Prefill { file, backend, batch, n, window, sinks, att16, readback } => {
             let ids = crate::tokenize(model, &file)?;
             let mut rows = crate::rows_for(&ids, 0);

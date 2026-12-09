@@ -1,0 +1,227 @@
+//! Where models live: the registry of models this build knows (pinned by repository,
+//! revision and SHA-256), the model directory, and the downloader.
+//!
+//! Directory: `--model-dir`, else `$TURBONACRITH_MODEL_DIR`, else `$TN_MODEL_DIR` (legacy),
+//! else the per-user cache (`~/.cache/turbonacrith` on Linux, `~/Library/Caches/turbonacrith`
+//! on macOS, `%LOCALAPPDATA%\turbonacrith\cache` on Windows) under `models/<name>-<rev>`.
+//! Only the cache location is filled automatically on first use; an explicit directory
+//! must already hold the files (or use `tn model download --model-dir DIR`).
+
+use anyhow::{anyhow, bail, Context, Result};
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use tn_codec::container::ModelId;
+
+pub struct ModelFile {
+    pub name: &'static str,
+    pub size: u64,
+    pub sha256: &'static str,
+}
+
+pub struct ModelSpec {
+    /// short name used on the command line and in the cache path
+    pub name: &'static str,
+    /// Hugging Face repository
+    pub repo: &'static str,
+    /// pinned commit of the repository
+    pub revision: &'static str,
+    pub files: &'static [ModelFile],
+    /// token fed at position 0 of every stream
+    pub bos: u32,
+}
+
+pub const WEIGHTS: &str = "model.safetensors";
+pub const TOKENIZER: &str = "tokenizer.json";
+pub const CONFIG: &str = "config.json";
+
+/// Models known to this build. A released format version never removes an entry.
+pub const REGISTRY: &[ModelSpec] = &[ModelSpec {
+    name: "smollm2-135m",
+    repo: "HuggingFaceTB/SmolLM2-135M",
+    revision: "93efa2f097d58c2a74874c7e644dbc9b0cee75a2",
+    files: &[
+        ModelFile { name: CONFIG, size: 704, sha256: "1d556eab73b69c7f11f64c557a2f9c6f440bd4c6b89bb2584a6b498c92603843" },
+        ModelFile { name: TOKENIZER, size: 2_104_556, sha256: "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c" },
+        ModelFile { name: WEIGHTS, size: 269_060_552, sha256: "80521b40281d6ce74e35c9282c22539e75aa0ac8578892b2a59955ef78d55da1" },
+    ],
+    bos: 0,
+}];
+
+pub const DEFAULT_MODEL: &str = "smollm2-135m";
+
+pub fn unhex32(s: &str) -> [u8; 32] {
+    let mut o = [0u8; 32];
+    for (i, b) in o.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).expect("hex digest");
+    }
+    o
+}
+
+impl ModelSpec {
+    pub fn file(&self, name: &str) -> &ModelFile {
+        self.files.iter().find(|f| f.name == name).expect("registry entry has this file")
+    }
+    pub fn id(&self) -> ModelId {
+        ModelId { repo: self.repo.into(), revision: self.revision.into(), weights_sha256: unhex32(self.file(WEIGHTS).sha256) }
+    }
+    pub fn tokenizer_sha256(&self) -> [u8; 32] {
+        unhex32(self.file(TOKENIZER).sha256)
+    }
+}
+
+pub fn by_name(name: &str) -> Result<&'static ModelSpec> {
+    REGISTRY.iter().find(|m| m.name == name).ok_or_else(|| anyhow!("unknown model '{name}' (known: {})", REGISTRY.iter().map(|m| m.name).collect::<Vec<_>>().join(", ")))
+}
+
+/// The registry entry a file header asks for.
+pub fn by_id(id: &ModelId, tokenizer_sha256: &[u8; 32]) -> Result<&'static ModelSpec> {
+    REGISTRY.iter().find(|m| m.id() == *id && m.tokenizer_sha256() == *tokenizer_sha256).ok_or_else(|| {
+        anyhow!(
+            "the file was written with model {} at revision {} (weights sha256 {}), which this build does not know; known models: {}",
+            id.repo,
+            id.revision,
+            tn_codec::container::hex(&id.weights_sha256),
+            REGISTRY.iter().map(|m| format!("{} @ {}", m.repo, &m.revision[..8])).collect::<Vec<_>>().join(", ")
+        )
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirSource {
+    Flag,
+    Env(&'static str),
+    Cache,
+}
+
+/// The per-user cache directory of the tool.
+pub fn cache_dir() -> Result<PathBuf> {
+    let d = directories::ProjectDirs::from("", "", "turbonacrith").context("cannot determine the per-user cache directory; pass --model-dir")?;
+    Ok(d.cache_dir().to_path_buf())
+}
+
+/// Model directory by precedence: flag (clap also reads TURBONACRITH_MODEL_DIR into it),
+/// legacy TN_MODEL_DIR, per-user cache.
+pub fn resolve_dir(flag: Option<&Path>, spec: &ModelSpec) -> Result<(PathBuf, DirSource)> {
+    if let Some(p) = flag {
+        let from_env = std::env::var_os("TURBONACRITH_MODEL_DIR").map(|v| Path::new(&v) == p).unwrap_or(false);
+        return Ok((p.to_path_buf(), if from_env { DirSource::Env("TURBONACRITH_MODEL_DIR") } else { DirSource::Flag }));
+    }
+    if let Some(v) = std::env::var_os("TN_MODEL_DIR").filter(|v| !v.is_empty()) {
+        return Ok((PathBuf::from(v), DirSource::Env("TN_MODEL_DIR")));
+    }
+    Ok((cache_dir()?.join("models").join(format!("{}-{}", spec.name, &spec.revision[..8])), DirSource::Cache))
+}
+
+pub fn missing_files(dir: &Path, spec: &ModelSpec) -> Vec<&'static str> {
+    spec.files.iter().filter(|f| !dir.join(f.name).is_file()).map(|f| f.name).collect()
+}
+
+pub fn sha256_file(path: &Path) -> Result<[u8; 32]> {
+    let mut f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf).with_context(|| format!("read {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    let mut o = [0u8; 32];
+    o.copy_from_slice(h.finalize().as_slice());
+    Ok(o)
+}
+
+/// Check one file of a model directory against the registry.
+pub fn verify_file(dir: &Path, spec: &ModelSpec, name: &str) -> Result<()> {
+    let f = spec.file(name);
+    let path = dir.join(name);
+    let got = sha256_file(&path)?;
+    if got != unhex32(f.sha256) {
+        bail!(
+            "{} does not match {} at revision {} (sha256 {} instead of {}). Compressed files are tied to exact model files: restore them with `tn model download`",
+            path.display(),
+            spec.repo,
+            &spec.revision[..8],
+            tn_codec::container::hex(&got),
+            f.sha256
+        );
+    }
+    Ok(())
+}
+
+fn endpoint() -> String {
+    std::env::var("HF_ENDPOINT").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "https://huggingface.co".into()).trim_end_matches('/').to_string()
+}
+
+pub fn file_url(spec: &ModelSpec, name: &str) -> String {
+    format!("{}/{}/resolve/{}/{}", endpoint(), spec.repo, spec.revision, name)
+}
+
+/// Download one file to `dir` (via `<name>.part`), checking size and SHA-256 before it
+/// gets its final name.
+pub fn download_file(spec: &ModelSpec, dir: &Path, name: &str, quiet: bool) -> Result<()> {
+    let f = spec.file(name);
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let url = file_url(spec, name);
+    let part = dir.join(format!("{name}.part"));
+    let resp = ureq::get(&url).header("User-Agent", concat!("turbonacrith/", env!("CARGO_PKG_VERSION"))).call();
+    let mut resp = resp.map_err(|e| anyhow!("download of {url} failed: {e}"))?;
+    let mut reader = resp.body_mut().as_reader();
+    let mut out = std::fs::File::create(&part).with_context(|| format!("create {}", part.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 18];
+    let mut done = 0u64;
+    let mut last = std::time::Instant::now();
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| anyhow!("download of {url} interrupted: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        out.write_all(&buf[..n]).with_context(|| format!("write {}", part.display()))?;
+        done += n as u64;
+        if done > f.size {
+            break;
+        }
+        if !quiet && last.elapsed().as_millis() >= 500 {
+            last = std::time::Instant::now();
+            eprint!("\r  {name}: {:5.1}% of {:.1} MB", 100.0 * done as f64 / f.size as f64, f.size as f64 / 1e6);
+        }
+    }
+    if !quiet && f.size > 1 << 20 {
+        eprintln!("\r  {name}: 100.0% of {:.1} MB", f.size as f64 / 1e6);
+    }
+    drop(out);
+    let digest = h.finalize();
+    if done != f.size || digest.as_slice() != unhex32(f.sha256) {
+        let _ = std::fs::remove_file(&part);
+        bail!("downloaded {name} does not match the pinned revision ({done} bytes, sha256 {}; expected {} bytes, sha256 {})", tn_codec::container::hex(digest.as_slice()), f.size, f.sha256);
+    }
+    std::fs::rename(&part, dir.join(name)).with_context(|| format!("rename {}", part.display()))?;
+    Ok(())
+}
+
+/// Make sure `dir` holds the model. Files are fetched only into the cache location.
+pub fn ensure(dir: &Path, source: DirSource, spec: &ModelSpec, quiet: bool) -> Result<()> {
+    let missing = missing_files(dir, spec);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    if source != DirSource::Cache {
+        let how = match source {
+            DirSource::Flag => "--model-dir".to_string(),
+            DirSource::Env(v) => format!("${v}"),
+            DirSource::Cache => unreachable!(),
+        };
+        bail!("model directory {} (from {how}) lacks {}. Run `tn model download --model-dir {}` or point to a complete folder", dir.display(), missing.join(", "), dir.display());
+    }
+    if !quiet {
+        eprintln!("Model {} (revision {}) is not installed: downloading to {}", spec.repo, &spec.revision[..8], dir.display());
+    }
+    for name in missing {
+        download_file(spec, dir, name, quiet)?;
+    }
+    Ok(())
+}

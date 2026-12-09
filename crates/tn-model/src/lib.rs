@@ -9,7 +9,6 @@
 pub mod api;
 pub mod config;
 pub mod detmath;
-pub mod format;
 pub mod ints;
 pub mod quant;
 pub mod safetensors;

@@ -1,0 +1,672 @@
+//! compress / scan / decompress.
+//!
+//! compress:   input -> blocks -> (segments, tokens, blob) -> streams -> model in large
+//!             batches, one stream at a time -> range coder -> container
+//! decompress: scan (structure + payload checksums) -> per block, all streams stepped
+//!             together, one model call per step -> bytes -> block checksum -> output,
+//!             whole-file BLAKE3 at the end
+//!
+//! Memory is bounded by the block size (plus the model): input and output are streamed.
+
+use crate::container::{self, BlockMeta, FormatError, Header, Item, ModelId, Segment, Trailer};
+use crate::head::AdaptiveHead;
+use crate::progress::Progress;
+use crate::rc::{Decoder, Encoder};
+use crate::tokens::{plan_block, rebuild_block, TextTokenizer, TokenTable};
+use crate::{blob, segment};
+use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Instant;
+use tn_model::ints::{self, CdfAnswer, CdfQuery};
+use tn_model::{Backend, Row};
+
+/// Encoder settings. `block_size`, the stream bounds, window, sinks, attention variant and
+/// the adaptive head go into the header; the rest is encoder policy.
+#[derive(Clone, Debug)]
+pub struct Params {
+    /// original bytes per block (upper bound)
+    pub block_size: usize,
+    /// streams per block (upper bound, unless `stream_token_cap` forces more)
+    pub max_streams: usize,
+    /// a block gets one stream per this many tokens, up to `max_streams`
+    pub min_stream_tokens: usize,
+    /// no stream is longer than this (bounds the position table of the model)
+    pub stream_token_cap: usize,
+    pub window: usize,
+    pub sinks: usize,
+    /// numerics-1 attention variant: false = int8 (default), true = int16
+    pub att16: bool,
+    /// adaptive head: Some(k) = on with learning rate 2^-k
+    pub adaptive_head: Option<u32>,
+    /// Brotli quality for binary segments (0..=11)
+    pub blob_quality: u32,
+    /// CREATOR section (informational)
+    pub creator: Option<String>,
+}
+
+pub const DEFAULT_BLOCK_SIZE: usize = 4 << 20;
+pub const DEFAULT_MAX_STREAMS: usize = 32;
+pub const DEFAULT_MIN_STREAM_TOKENS: usize = 4096;
+pub const DEFAULT_STREAM_TOKEN_CAP: usize = 1 << 18;
+pub const DEFAULT_HEAD_SHIFT: u32 = 10;
+
+impl Default for Params {
+    fn default() -> Self {
+        Params {
+            block_size: DEFAULT_BLOCK_SIZE,
+            max_streams: DEFAULT_MAX_STREAMS,
+            min_stream_tokens: DEFAULT_MIN_STREAM_TOKENS,
+            stream_token_cap: DEFAULT_STREAM_TOKEN_CAP,
+            window: 2048,
+            sinks: 4,
+            att16: false,
+            adaptive_head: None,
+            blob_quality: blob::DEFAULT_QUALITY,
+            creator: None,
+        }
+    }
+}
+
+/// Identity of the model a file is written with.
+#[derive(Clone, Debug)]
+pub struct ModelInfo {
+    pub id: ModelId,
+    pub tokenizer_sha256: [u8; 32],
+    /// token fed at position 0 of every stream
+    pub bos: u32,
+}
+
+/// What the pipeline needs from the model backend.
+#[derive(Clone, Debug)]
+pub struct EngineReq {
+    pub window: usize,
+    pub sinks: usize,
+    pub att16: bool,
+    /// sequences stepped together (decode); the engine may offer fewer
+    pub max_seqs: usize,
+    /// rows of one sequence per call (encode); the engine may offer fewer
+    pub max_batch: usize,
+    /// positions 0..max_pos are used
+    pub max_pos: usize,
+}
+
+pub struct Engine {
+    pub backend: Box<dyn Backend>,
+    pub name: String,
+    pub max_seqs: usize,
+    pub max_batch: usize,
+    pub vocab: usize,
+    /// `Tables::voc_exp2` of the numerics version
+    pub cdf_lut: Arc<Vec<u32>>,
+    /// use `Backend::forward_cdf` (CDF on the device) when no adaptive head is active
+    pub device_cdf: bool,
+}
+
+/// Where models come from (model directory, device selection). Implemented by the CLI and
+/// by tests.
+pub trait ModelProvider {
+    /// `None`: the model new files are written with. `Some(header)`: the model that
+    /// header names, or an error that says why it is not available.
+    fn select(&mut self, want: Option<&Header>) -> Result<ModelInfo>;
+    fn tokenizer(&mut self) -> Result<Arc<TextTokenizer>>;
+    fn engine(&mut self, req: &EngineReq) -> Result<Engine>;
+}
+
+// ---- stream layout ------------------------------------------------------------------------
+
+/// Number of streams for a block of `tokens` tokens.
+pub fn stream_count(tokens: usize, max_streams: usize, min_stream_tokens: usize, max_stream_tokens: usize) -> usize {
+    if tokens == 0 {
+        return 0;
+    }
+    let n = (tokens / min_stream_tokens.max(1)).clamp(1, max_streams.max(1));
+    n.max(tokens.div_ceil(max_stream_tokens.max(1)))
+}
+
+/// Token range of stream `i` of `n`: contiguous, sizes differ by at most one.
+pub fn stream_range(tokens: usize, n: usize, i: usize) -> Range<usize> {
+    let at = |k: usize| (tokens as u128 * k as u128 / n as u128) as usize;
+    at(i)..at(i + 1)
+}
+
+/// Header bounds (max streams per block, max tokens per stream) implied by the parameters.
+/// A token is at least one byte, so a block has at most `block_size` tokens.
+pub fn layout_bounds(p: &Params, input_len: Option<u64>) -> Result<(u64, u64)> {
+    if p.block_size < 16 || p.block_size as u64 > container::MAX_BLOCK_SIZE {
+        bail!("block size {} is outside 16..={}", p.block_size, container::MAX_BLOCK_SIZE);
+    }
+    if p.max_streams == 0 || p.min_stream_tokens == 0 || p.stream_token_cap == 0 {
+        bail!("stream settings must be positive");
+    }
+    let bytes = (p.block_size as u64).min(input_len.unwrap_or(u64::MAX)).max(1);
+    let by_rule = bytes.div_ceil(p.max_streams as u64).max(2 * p.min_stream_tokens as u64);
+    let mst = (p.stream_token_cap as u64).min(bytes).min(by_rule).min(container::MAX_STREAM_TOKENS);
+    let ms = (p.max_streams as u64).max(bytes.div_ceil(mst));
+    if ms > container::MAX_STREAMS {
+        bail!("these settings need up to {ms} streams per block; the format allows {}", container::MAX_STREAMS);
+    }
+    Ok((ms, mst))
+}
+
+// ---- compress -----------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub struct CompressStats {
+    pub original: u64,
+    pub compressed: u64,
+    pub blocks: u64,
+    pub tokens: u64,
+    pub text_bytes: u64,
+    pub binary_bytes: u64,
+    /// bytes of all token streams / of all stored blobs
+    pub stream_bytes: u64,
+    pub blob_bytes: u64,
+    /// largest stream count of a block
+    pub max_streams: usize,
+    pub engine: Option<String>,
+    /// seconds spent getting the model ready / coding (model + coder)
+    pub setup_secs: f64,
+    pub code_secs: f64,
+    pub blake3: Vec<u8>,
+}
+
+/// Reads the input in blocks that end at a newline or character boundary when possible.
+struct BlockReader<'a> {
+    r: &'a mut dyn Read,
+    carry: Vec<u8>,
+    block_size: usize,
+    eof: bool,
+}
+
+impl<'a> BlockReader<'a> {
+    fn fill(&mut self, buf: &mut Vec<u8>, upto: usize) -> Result<()> {
+        while buf.len() < upto && !self.eof {
+            let old = buf.len();
+            buf.resize(upto, 0);
+            let n = loop {
+                match self.r.read(&mut buf[old..]) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    x => break x.context("reading the input")?,
+                }
+            };
+            buf.truncate(old + n);
+            if n == 0 {
+                self.eof = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<Option<Vec<u8>>> {
+        let mut buf = std::mem::take(&mut self.carry);
+        buf.reserve(self.block_size.saturating_sub(buf.len()) + 1);
+        // one byte more than a block tells whether input follows
+        self.fill(&mut buf, self.block_size + 1)?;
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        if buf.len() > self.block_size {
+            let cut = segment::block_cut(&buf[..self.block_size]);
+            self.carry = buf[cut..].to_vec();
+            buf.truncate(cut);
+        }
+        Ok(Some(buf))
+    }
+}
+
+/// Code the token streams of one block. Returns one byte string per stream.
+#[allow(clippy::too_many_arguments)]
+fn encode_streams(eng: &mut Engine, tokens: &[u32], nstreams: usize, bos: u32, head_shift: Option<u32>, table: &TokenTable, prog: &Progress, buf: &mut Vec<i32>) -> Result<Vec<Vec<u8>>> {
+    let voc = eng.vocab;
+    let b = eng.max_batch.max(1);
+    let device_cdf = eng.device_cdf && head_shift.is_none();
+    let lut = eng.cdf_lut.clone();
+    let mut out = Vec::with_capacity(nstreams);
+    let mut rows: Vec<Row> = Vec::with_capacity(b);
+    let mut queries: Vec<CdfQuery> = Vec::with_capacity(b);
+    let mut answers: Vec<CdfAnswer> = vec![CdfAnswer::default(); b];
+    let mut counts = vec![0u32; if head_shift.is_some() { voc } else { 0 }];
+    for s in 0..nstreams {
+        let t = &tokens[stream_range(tokens.len(), nstreams, s)];
+        let mut enc = Encoder::new();
+        let mut head = head_shift.map(|k| AdaptiveHead::new(voc, k));
+        let mut c0 = 0;
+        while c0 < t.len() {
+            let c1 = (c0 + b).min(t.len());
+            let n = c1 - c0;
+            rows.clear();
+            rows.extend((c0..c1).map(|p| Row { seq: 0, pos: p as u32, token: if p == 0 { bos } else { t[p - 1] } }));
+            let targets = &t[c0..c1];
+            if let Some(&bad) = targets.iter().find(|&&x| x as usize >= voc) {
+                bail!("token id {bad} is outside the model vocabulary ({voc})");
+            }
+            if device_cdf {
+                queries.clear();
+                queries.extend(targets.iter().map(|&x| CdfQuery::Encode(x)));
+                eng.backend.forward_cdf(&rows, &queries, &mut answers[..n])?;
+                for a in &answers[..n] {
+                    enc.encode(a.lo, a.hi - a.lo);
+                }
+            } else {
+                buf.resize(b * voc, 0);
+                eng.backend.forward(&rows, Some(&mut buf[..n * voc]))?;
+                match head.as_mut() {
+                    None => {
+                        let cf: Vec<(u32, u32)> = buf[..n * voc]
+                            .par_chunks(voc)
+                            .zip(targets.par_iter())
+                            .map_init(
+                                || vec![0u32; voc],
+                                |cnt, (row, &tg)| {
+                                    ints::cdf_counts(row, &lut, cnt);
+                                    (cnt[..tg as usize].iter().sum::<u32>(), cnt[tg as usize])
+                                },
+                            )
+                            .collect();
+                        for (cum, f) in cf {
+                            enc.encode(cum, f);
+                        }
+                    }
+                    Some(h) => {
+                        // the bias changes after every token: rows are processed in order
+                        for (row, &tg) in buf[..n * voc].chunks(voc).zip(targets) {
+                            ints::cdf_counts(h.apply(row), &lut, &mut counts);
+                            enc.encode(counts[..tg as usize].iter().sum::<u32>(), counts[tg as usize]);
+                            h.update(&counts, tg as usize);
+                        }
+                    }
+                }
+            }
+            let bytes: usize = targets.iter().map(|&x| table.len_of(x)).sum();
+            prog.add(bytes as u64, n as u64);
+            c0 = c1;
+        }
+        out.push(enc.finish());
+    }
+    Ok(out)
+}
+
+fn build_header(p: &Params, info: &ModelInfo, input_len: Option<u64>) -> Result<Header> {
+    let (max_streams, max_stream_tokens) = layout_bounds(p, input_len)?;
+    let mut predictor = Vec::new();
+    if let Some(k) = p.adaptive_head {
+        predictor.push((container::KEY_ADAPTIVE_HEAD.to_string(), k as i64));
+    }
+    let h = Header {
+        format_version: container::FORMAT_VERSION,
+        numerics: tn_model::NUMERICS_VERSION.to_string(),
+        model: info.id.clone(),
+        tokenizer_sha256: info.tokenizer_sha256,
+        block_size: p.block_size as u64,
+        max_streams,
+        max_stream_tokens,
+        window: p.window as u64,
+        sinks: p.sinks as u64,
+        attention_bits: if p.att16 { 16 } else { 8 },
+        predictor,
+        coder_id: container::CODER_RC56,
+        cdf_bits: 24,
+        min_count: 1,
+        creator: p.creator.clone(),
+        unknown: Vec::new(),
+    };
+    h.validate().map_err(|e| anyhow::anyhow!("invalid settings: {e}"))?;
+    Ok(h)
+}
+
+/// Compress `input` to `out`. `input_len` (if known) only tightens header bounds and feeds
+/// the progress display.
+pub fn compress(input: &mut dyn Read, input_len: Option<u64>, out: &mut dyn Write, p: &Params, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<CompressStats> {
+    let t_start = Instant::now();
+    let info = prov.select(None)?;
+    let header = build_header(p, &info, input_len)?;
+    let tk = prov.tokenizer()?;
+    let mut st = CompressStats::default();
+    st.setup_secs += t_start.elapsed().as_secs_f64();
+    prog.set_total(input_len.unwrap_or(0));
+
+    let hb = header.encode();
+    out.write_all(&hb)?;
+    st.compressed += hb.len() as u64;
+
+    let mut hasher = blake3::Hasher::new();
+    let mut reader = BlockReader { r: input, carry: Vec::new(), block_size: p.block_size, eof: false };
+    let mut engine: Option<Engine> = None;
+    let mut logits: Vec<i32> = Vec::new();
+    let mut offset = 0u64;
+    while let Some(data) = reader.next()? {
+        hasher.update(&data);
+        let plan = plan_block(&data, &tk)?;
+        let n = stream_count(plan.tokens.len(), p.max_streams, p.min_stream_tokens, header.max_stream_tokens as usize);
+        let streams = if n > 0 {
+            if engine.is_none() {
+                let t = Instant::now();
+                let e = prov.engine(&EngineReq { window: p.window, sinks: p.sinks, att16: p.att16, max_seqs: 1, max_batch: 1024, max_pos: header.max_stream_tokens as usize })?;
+                if e.vocab != tk.vocab() {
+                    bail!("the model has {} tokens but the tokenizer has {}", e.vocab, tk.vocab());
+                }
+                prog.set_engine(&e.name);
+                st.engine = Some(e.name.clone());
+                st.setup_secs += t.elapsed().as_secs_f64();
+                engine = Some(e);
+            }
+            encode_streams(engine.as_mut().unwrap(), &plan.tokens, n, info.bos, p.adaptive_head, tk.table(), prog, &mut logits)?
+        } else {
+            Vec::new()
+        };
+        let (blob_method, blob_stored) = blob::pack(&plan.blob, p.blob_quality);
+        prog.add(plan.blob.len() as u64, 0);
+
+        let mut payload = blob_stored;
+        let blob_stored_len = payload.len() as u64;
+        for s in &streams {
+            payload.extend_from_slice(s);
+        }
+        let meta = BlockMeta {
+            index: st.blocks,
+            original_offset: offset,
+            original_len: data.len() as u64,
+            original_xxh3: container::xxh3(&data),
+            payload_xxh3: container::xxh3(&payload),
+            segments: plan.segments.iter().map(|&(binary, len)| Segment { binary, len: len as u64 }).collect(),
+            blob_method,
+            blob_raw_len: plan.blob.len() as u64,
+            blob_stored_len,
+            streams: (0..n).map(|i| (stream_range(plan.tokens.len(), n, i).len() as u64, streams[i].len() as u64)).collect(),
+            ext: Vec::new(),
+        };
+        let mb = meta.encode();
+        out.write_all(&mb)?;
+        out.write_all(&payload)?;
+        st.compressed += (mb.len() + payload.len()) as u64;
+        st.blocks += 1;
+        st.tokens += plan.tokens.len() as u64;
+        st.binary_bytes += plan.blob.len() as u64;
+        st.text_bytes += (data.len() - plan.blob.len()) as u64;
+        st.stream_bytes += payload.len() as u64 - blob_stored_len;
+        st.blob_bytes += blob_stored_len;
+        st.max_streams = st.max_streams.max(n);
+        offset += data.len() as u64;
+    }
+    st.original = offset;
+    st.blake3 = hasher.finalize().as_bytes().to_vec();
+    let tr = Trailer { original_size: offset, checksum_alg: container::CHECKSUM_BLAKE3_256, checksum: st.blake3.clone(), block_count: st.blocks, token_count: st.tokens, unknown: Vec::new() };
+    let tb = tr.encode();
+    out.write_all(&tb)?;
+    out.flush()?;
+    st.compressed += tb.len() as u64;
+    st.code_secs = (t_start.elapsed().as_secs_f64() - st.setup_secs).max(0.0);
+    Ok(st)
+}
+
+// ---- scan ---------------------------------------------------------------------------------
+
+pub struct BlockEntry {
+    pub meta: BlockMeta,
+    /// file offset of the block's payload
+    pub payload_pos: u64,
+}
+
+/// Structure of a `.tnc` file, as found by walking it once.
+pub struct FileIndex {
+    pub header: Header,
+    pub blocks: Vec<BlockEntry>,
+    pub trailer: Trailer,
+    pub file_len: u64,
+}
+
+impl FileIndex {
+    pub fn max_streams(&self) -> usize {
+        self.blocks.iter().map(|b| b.meta.streams.len()).max().unwrap_or(0)
+    }
+    pub fn max_stream_tokens(&self) -> u64 {
+        self.blocks.iter().flat_map(|b| b.meta.streams.iter().map(|s| s.0)).max().unwrap_or(0)
+    }
+    pub fn tokens(&self) -> u64 {
+        self.blocks.iter().map(|b| b.meta.token_count()).sum()
+    }
+}
+
+fn block_span(m: &BlockMeta) -> String {
+    format!("block {} (original bytes {}..{})", m.index, m.original_offset, m.original_offset + m.original_len)
+}
+
+/// Walk the whole file: header, every block's metadata, the end record. With
+/// `verify_payloads` every payload is read and checked against its checksum, so damage is
+/// reported (with the block it is in) before any model work.
+pub fn scan<R: Read + Seek>(r: &mut R, verify_payloads: bool) -> Result<FileIndex> {
+    let file_len = r.seek(SeekFrom::End(0))?;
+    r.seek(SeekFrom::Start(0))?;
+    let header = Header::read(r)?;
+    let mut blocks: Vec<BlockEntry> = Vec::new();
+    let mut offset = 0u64;
+    let mut buf = Vec::new();
+    let trailer = loop {
+        match container::read_item(r, &header, blocks.len() as u64)? {
+            Item::Block(meta) => {
+                let pos = r.stream_position()?;
+                let plen = meta.payload_len();
+                if meta.original_offset != offset {
+                    return Err(FormatError::Corrupt(format!("block {}: original offset {} but the previous blocks end at {offset}", meta.index, meta.original_offset)).into());
+                }
+                if pos + plen > file_len {
+                    return Err(FormatError::Truncated(format!("the file ends inside the payload of {} ({} of {plen} bytes present)", block_span(&meta), file_len - pos)).into());
+                }
+                if verify_payloads {
+                    buf.resize(plen as usize, 0);
+                    container::read_exact(r, &mut buf, &format!("the file ends inside the payload of {}", block_span(&meta)))?;
+                    if container::xxh3(&buf) != meta.payload_xxh3 {
+                        return Err(FormatError::Corrupt(format!("{}: payload checksum mismatch", block_span(&meta))).into());
+                    }
+                } else {
+                    r.seek(SeekFrom::Start(pos + plen))?;
+                }
+                offset += meta.original_len;
+                blocks.push(BlockEntry { meta, payload_pos: pos });
+            }
+            Item::End(t) => break t,
+        }
+    };
+    let tokens: u64 = blocks.iter().map(|b| b.meta.token_count()).sum();
+    if trailer.block_count != blocks.len() as u64 || trailer.original_size != offset || trailer.token_count != tokens {
+        return Err(FormatError::Corrupt(format!(
+            "the end record does not match the blocks ({} blocks / {} bytes / {} tokens recorded, {} / {offset} / {tokens} found)",
+            trailer.block_count,
+            trailer.original_size,
+            trailer.token_count,
+            blocks.len()
+        ))
+        .into());
+    }
+    let pos = r.stream_position()?;
+    if pos != file_len {
+        return Err(FormatError::Corrupt(format!("{} unexpected bytes after the end record", file_len - pos)).into());
+    }
+    Ok(FileIndex { header, blocks, trailer, file_len })
+}
+
+// ---- decompress ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub struct DecodeOptions {
+    /// decode at most this many streams together (0 = as many as the engine offers)
+    pub max_group: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DecompressStats {
+    pub original: u64,
+    pub compressed: u64,
+    pub blocks: u64,
+    pub tokens: u64,
+    pub max_streams: usize,
+    pub engine: Option<String>,
+    pub setup_secs: f64,
+    pub code_secs: f64,
+}
+
+struct StreamState<'a> {
+    dec: Decoder<'a>,
+    len: usize,
+    out: Vec<u32>,
+    head: Option<AdaptiveHead>,
+    counts: Vec<u32>,
+}
+
+/// Decode the token streams of one block, `group` streams at a time, all streams of a
+/// group in one model call per step. Returns the block's tokens in stream order.
+#[allow(clippy::too_many_arguments)]
+fn decode_streams(eng: &mut Engine, meta: &BlockMeta, payload: &[u8], bos: u32, head_shift: Option<u32>, table: &TokenTable, group: usize, prog: &Progress, buf: &mut Vec<i32>) -> Result<Vec<u32>> {
+    let voc = eng.vocab;
+    let device_cdf = eng.device_cdf && head_shift.is_none();
+    let lut = eng.cdf_lut.clone();
+    let mut off = meta.blob_stored_len as usize;
+    let mut states: Vec<StreamState> = Vec::with_capacity(meta.streams.len());
+    for &(t, l) in &meta.streams {
+        let data = &payload[off..off + l as usize];
+        off += l as usize;
+        states.push(StreamState {
+            dec: Decoder::new(data),
+            len: t as usize,
+            out: Vec::with_capacity(t as usize),
+            head: head_shift.map(|k| AdaptiveHead::new(voc, k)),
+            counts: vec![0u32; if device_cdf { 0 } else { voc }],
+        });
+    }
+    let g = group.max(1);
+    let mut rows: Vec<Row> = Vec::with_capacity(g);
+    let mut queries: Vec<CdfQuery> = Vec::with_capacity(g);
+    let mut answers: Vec<CdfAnswer> = vec![CdfAnswer::default(); g];
+    for chunk in states.chunks_mut(g) {
+        let steps = chunk.iter().map(|s| s.len).max().unwrap_or(0);
+        for t in 0..steps {
+            rows.clear();
+            for (i, s) in chunk.iter().enumerate() {
+                if t < s.len {
+                    rows.push(Row { seq: i as u32, pos: t as u32, token: if t == 0 { bos } else { s.out[t - 1] } });
+                }
+            }
+            let n = rows.len();
+            let mut bytes = 0usize;
+            if device_cdf {
+                queries.clear();
+                queries.extend(chunk.iter().filter(|s| t < s.len).map(|s| CdfQuery::Decode(s.dec.target())));
+                eng.backend.forward_cdf(&rows, &queries, &mut answers[..n])?;
+                for (s, a) in chunk.iter_mut().filter(|s| t < s.len).zip(&answers[..n]) {
+                    if a.hi <= a.lo || a.token as usize >= voc {
+                        bail!("the model backend returned an invalid CDF interval");
+                    }
+                    s.dec.consume(a.lo, a.hi - a.lo);
+                    s.out.push(a.token);
+                    bytes += table.len_of(a.token);
+                }
+            } else {
+                buf.resize(g * voc, 0);
+                eng.backend.forward(&rows, Some(&mut buf[..n * voc]))?;
+                let mut active: Vec<&mut StreamState> = chunk.iter_mut().filter(|s| t < s.len).collect();
+                active.par_iter_mut().zip(buf[..n * voc].par_chunks(voc)).for_each(|(s, row)| {
+                    let sym = match s.head.as_mut() {
+                        None => {
+                            ints::cdf_counts(row, &lut, &mut s.counts);
+                            s.dec.decode_symbol(&s.counts)
+                        }
+                        Some(h) => {
+                            ints::cdf_counts(h.apply(row), &lut, &mut s.counts);
+                            let sym = s.dec.decode_symbol(&s.counts);
+                            h.update(&s.counts, sym);
+                            sym
+                        }
+                    };
+                    s.out.push(sym as u32);
+                });
+                bytes += active.iter().map(|s| table.len_of(*s.out.last().unwrap())).sum::<usize>();
+            }
+            prog.add(bytes as u64, n as u64);
+        }
+    }
+    let mut tokens = Vec::with_capacity(meta.token_count() as usize);
+    for s in &states {
+        tokens.extend_from_slice(&s.out);
+    }
+    Ok(tokens)
+}
+
+/// Decompress a `.tnc` file to `out`. Every block is checked against its checksum and the
+/// whole output against the BLAKE3 of the original. Errors say which block is affected.
+pub fn decompress<R: Read + Seek>(r: &mut R, out: &mut dyn Write, prov: &mut dyn ModelProvider, opts: &DecodeOptions, prog: &Progress) -> Result<DecompressStats> {
+    let t_start = Instant::now();
+    let idx = scan(r, true)?;
+    let h = &idx.header;
+    prog.set_total(idx.trailer.original_size);
+    let mut st = DecompressStats { original: idx.trailer.original_size, compressed: idx.file_len, blocks: idx.blocks.len() as u64, tokens: idx.tokens(), max_streams: idx.max_streams(), ..Default::default() };
+    let head_shift = h.predictor_value(container::KEY_ADAPTIVE_HEAD).map(|k| k as u32);
+
+    let mut model: Option<(ModelInfo, Arc<TextTokenizer>, Engine)> = None;
+    let mut group = 1;
+    if st.tokens > 0 {
+        let info = prov.select(Some(h))?;
+        let tk = prov.tokenizer()?;
+        let want = if opts.max_group > 0 { st.max_streams.min(opts.max_group) } else { st.max_streams };
+        let e = prov.engine(&EngineReq {
+            window: h.window as usize,
+            sinks: h.sinks as usize,
+            att16: h.attention_bits == 16,
+            max_seqs: want,
+            max_batch: 1,
+            max_pos: idx.max_stream_tokens() as usize,
+        })?;
+        if e.vocab != tk.vocab() {
+            bail!("the model has {} tokens but the tokenizer has {}", e.vocab, tk.vocab());
+        }
+        group = e.max_seqs.min(want).max(1);
+        prog.set_engine(&e.name);
+        st.engine = Some(e.name.clone());
+        model = Some((info, tk, e));
+    }
+    st.setup_secs = t_start.elapsed().as_secs_f64();
+
+    let t_code = Instant::now();
+    let mut hasher = blake3::Hasher::new();
+    let mut payload = Vec::new();
+    let mut logits: Vec<i32> = Vec::new();
+    for b in &idx.blocks {
+        let m = &b.meta;
+        let span = block_span(m);
+        r.seek(SeekFrom::Start(b.payload_pos))?;
+        payload.resize(m.payload_len() as usize, 0);
+        container::read_exact(r, &mut payload, &format!("the file ends inside the payload of {span}"))?;
+        if container::xxh3(&payload) != m.payload_xxh3 {
+            return Err(FormatError::Corrupt(format!("{span}: payload checksum mismatch")).into());
+        }
+        let blob_raw = blob::unpack(m.blob_method, &payload[..m.blob_stored_len as usize], m.blob_raw_len as usize).map_err(|e| FormatError::Corrupt(format!("{span}: {e}")))?;
+        prog.add(blob_raw.len() as u64, 0);
+        let segs: Vec<(bool, usize)> = m.segments.iter().map(|s| (s.binary, s.len as usize)).collect();
+        let data = if m.streams.is_empty() {
+            rebuild_block(&segs, &[], &blob_raw, &TokenTable::from_strings(std::iter::empty()))
+        } else {
+            let (info, tk, eng) = model.as_mut().expect("model is loaded when there are tokens");
+            let tokens = decode_streams(eng, m, &payload, info.bos, head_shift, tk.table(), group, prog, &mut logits)?;
+            rebuild_block(&segs, &tokens, &blob_raw, tk.table())
+        };
+        let mismatch = |why: String| {
+            FormatError::Corrupt(format!(
+                "{span}: {why}. The payload checksum is intact, so the file was either damaged before it was written or this decoder's model / numerics differ from the encoder's"
+            ))
+        };
+        let data = data.map_err(|e| mismatch(format!("decoded tokens do not rebuild the block ({e})")))?;
+        if data.len() as u64 != m.original_len || container::xxh3(&data) != m.original_xxh3 {
+            return Err(mismatch("decoded bytes fail the block checksum".into()).into());
+        }
+        hasher.update(&data);
+        out.write_all(&data).context("writing the output")?;
+    }
+    out.flush().context("writing the output")?;
+    if hasher.finalize().as_bytes()[..] != idx.trailer.checksum[..] {
+        return Err(FormatError::Corrupt("whole-file BLAKE3 mismatch although every block passed its checksum".into()).into());
+    }
+    st.code_secs = t_code.elapsed().as_secs_f64();
+    Ok(st)
+}
