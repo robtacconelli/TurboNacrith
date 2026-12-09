@@ -75,7 +75,7 @@ impl Gpu {
         let limits = adapter.limits();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("tn"),
-            required_features: wgpu::Features::empty(),
+            required_features: if std::env::var_os("TN_GPU_PROF").is_some() { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() },
             required_limits: limits.clone(),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
@@ -210,6 +210,7 @@ pub struct GpuBackend {
     normf: wgpu::BindGroup,
     head: GemmCall,
     _keep: Vec<wgpu::Buffer>,
+    prof: Option<Prof>,
     /// rows up to which the small-batch GEMM is used (tiled above)
     pub small_max: usize,
 }
@@ -324,19 +325,47 @@ impl GpuBackend {
         let normf = norm_bg(&mut keep, &m.gf);
         let head = gemm_call(&mut keep, &emb_w, &head_s, &m.emb.row_sums(), h, &act.lp, false, ints::FL);
         keep.extend([emb_w, emb_s, head_s, rope, silu, att_lut, vscale]);
-        Ok(GpuBackend { gpu, m, opts, k, act, embed_bg, layers, normf, head, _keep: keep, small_max: std::env::var("TN_SMALL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX) })
+        let prof = if std::env::var_os("TN_GPU_PROF").is_some() {
+            let cnt = 2 * (16 * c.n_layers as u32 + 8);
+            let qs = gpu.device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("ts"), ty: wgpu::QueryType::Timestamp, count: cnt });
+            let resolve = gpu.buf("resolve", cnt as u64 * 8, wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
+            Some(Prof { qs, resolve, acc: Default::default(), calls: Default::default() })
+        } else {
+            None
+        };
+        Ok(GpuBackend { gpu, m, opts, k, act, embed_bg, layers, normf, head, prof, _keep: keep, small_max: std::env::var("TN_SMALL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX) })
     }
 
-    fn gemm(&self, pass: &mut wgpu::ComputePass, g: &GemmCall, n: usize) {
+    fn gemm<'a>(&'a self, d: &mut Vec<Disp<'a>>, name: &'static str, g: &'a GemmCall, n: usize) {
         if n <= self.small_max {
-            pass.set_pipeline(&self.k.gemm_small.pipeline);
-            pass.set_bind_group(0, &g.bg, &[]);
-            pass.dispatch_workgroups((g.ncols / 4) as u32, n.div_ceil(8) as u32, 1);
+            d.push(Disp { name, pipe: &self.k.gemm_small.pipeline, bg: &g.bg, wg: [(g.ncols / 4) as u32, n.div_ceil(8) as u32, 1] });
         } else {
-            pass.set_pipeline(&self.k.gemm_tiled.pipeline);
-            pass.set_bind_group(0, &g.bg, &[]);
-            pass.dispatch_workgroups((g.ncols / 64) as u32, n.div_ceil(64) as u32, 1);
+            d.push(Disp { name, pipe: &self.k.gemm_tiled.pipeline, bg: &g.bg, wg: [(g.ncols / 64) as u32, n.div_ceil(64) as u32, 1] });
         }
+    }
+
+    /// The dispatch list of one forward pass over n rows.
+    fn dispatches(&self, n: usize) -> Vec<Disp<'_>> {
+        let c = &self.m.cfg;
+        let k = &self.k;
+        let nn = n as u32;
+        let mut d: Vec<Disp> = Vec::with_capacity(16 * c.n_layers + 8);
+        d.push(Disp { name: "embed", pipe: &k.embed.pipeline, bg: &self.embed_bg, wg: [nn, 1, 1] });
+        for lb in &self.layers {
+            d.push(Disp { name: "rmsnorm", pipe: &k.rmsnorm.pipeline, bg: &lb.norm1, wg: [nn, 1, 1] });
+            self.gemm(&mut d, "gemm_qkv", &lb.qkv, n);
+            d.push(Disp { name: "qkv_post", pipe: &k.qkv_post.pipeline, bg: &lb.post, wg: [nn, (c.n_heads + 2 * c.n_kv) as u32, 1] });
+            d.push(Disp { name: "attention", pipe: &k.attention.pipeline, bg: &lb.att, wg: [nn, c.n_heads as u32, 1] });
+            d.push(Disp { name: "rowquant", pipe: &k.rowquant.pipeline, bg: &lb.rq, wg: [nn, 1, 1] });
+            self.gemm(&mut d, "gemm_o", &lb.o, n);
+            d.push(Disp { name: "rmsnorm", pipe: &k.rmsnorm.pipeline, bg: &lb.norm2, wg: [nn, 1, 1] });
+            self.gemm(&mut d, "gemm_gu", &lb.gu, n);
+            d.push(Disp { name: "swiglu", pipe: &k.swiglu.pipeline, bg: &lb.swiglu, wg: [nn, 1, 1] });
+            self.gemm(&mut d, "gemm_down", &lb.d, n);
+        }
+        d.push(Disp { name: "rmsnorm", pipe: &k.rmsnorm.pipeline, bg: &self.normf, wg: [nn, 1, 1] });
+        self.gemm(&mut d, "gemm_head", &self.head, n);
+        d
     }
 
     /// Record, submit and wait for one forward pass; optionally read back the logits (Q.16).
@@ -347,38 +376,90 @@ impl GpuBackend {
         self.gpu.queue.write_buffer(&self.act.rows, 0, bytemuck::cast_slice(&words));
         self.gpu.queue.write_buffer(&self.act.call, 0, bytemuck::cast_slice(&[n as u32, 0, 0, 0]));
         let mut enc = self.gpu.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
-            let k = &self.k;
-            let nn = n as u32;
-            let row_kernel = |pass: &mut wgpu::ComputePass, kk: &kernels::Kernel, bg: &wgpu::BindGroup, y: u32| {
-                pass.set_pipeline(&kk.pipeline);
-                pass.set_bind_group(0, bg, &[]);
-                pass.dispatch_workgroups(nn, y, 1);
-            };
-            row_kernel(&mut pass, &k.embed, &self.embed_bg, 1);
-            for lb in &self.layers {
-                row_kernel(&mut pass, &k.rmsnorm, &lb.norm1, 1);
-                self.gemm(&mut pass, &lb.qkv, n);
-                row_kernel(&mut pass, &k.qkv_post, &lb.post, (c.n_heads + 2 * c.n_kv) as u32);
-                row_kernel(&mut pass, &k.attention, &lb.att, c.n_heads as u32);
-                row_kernel(&mut pass, &k.rowquant, &lb.rq, 1);
-                self.gemm(&mut pass, &lb.o, n);
-                row_kernel(&mut pass, &k.rmsnorm, &lb.norm2, 1);
-                self.gemm(&mut pass, &lb.gu, n);
-                row_kernel(&mut pass, &k.swiglu, &lb.swiglu, 1);
-                self.gemm(&mut pass, &lb.d, n);
+        let disp = self.dispatches(n);
+        match &self.prof {
+            None => {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+                for d in &disp {
+                    pass.set_pipeline(d.pipe);
+                    pass.set_bind_group(0, d.bg, &[]);
+                    pass.dispatch_workgroups(d.wg[0], d.wg[1], d.wg[2]);
+                }
             }
-            row_kernel(&mut pass, &k.rmsnorm, &self.normf, 1);
-            self.gemm(&mut pass, &self.head, n);
+            Some(p) => {
+                // one pass per dispatch, timestamped (TN_GPU_PROF=1)
+                for (i, d) in disp.iter().enumerate() {
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: None,
+                        timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                            query_set: &p.qs,
+                            beginning_of_pass_write_index: Some(2 * i as u32),
+                            end_of_pass_write_index: Some(2 * i as u32 + 1),
+                        }),
+                    });
+                    pass.set_pipeline(d.pipe);
+                    pass.set_bind_group(0, d.bg, &[]);
+                    pass.dispatch_workgroups(d.wg[0], d.wg[1], d.wg[2]);
+                }
+                enc.resolve_query_set(&p.qs, 0..2 * disp.len() as u32, &p.resolve, 0);
+            }
         }
-        if read {
-            let bytes = self.gpu.read(&self.act.lp, (n * c.vocab * 4) as u64, Some(enc))?;
-            Ok(Some(bytes))
+        let names: Vec<&'static str> = disp.iter().map(|d| d.name).collect();
+        drop(disp);
+        let out = if read {
+            Some(self.gpu.read(&self.act.lp, (n * c.vocab * 4) as u64, Some(enc))?)
         } else {
             self.gpu.queue.submit([enc.finish()]);
             self.gpu.wait()?;
-            Ok(None)
+            None
+        };
+        if self.prof.is_some() {
+            let p = self.prof.as_ref().unwrap();
+            let bytes = self.gpu.read(&p.resolve, (names.len() * 16) as u64, None)?;
+            let ts: &[u64] = bytemuck::cast_slice(&bytes);
+            let period = self.gpu.queue.get_timestamp_period() as f64;
+            let p = self.prof.as_mut().unwrap();
+            p.calls.entry(n).and_modify(|c| *c += 1).or_insert(1);
+            for (i, nm) in names.iter().enumerate() {
+                let e = p.acc.entry((n, nm)).or_insert((0.0, 0));
+                e.0 += (ts[2 * i + 1].saturating_sub(ts[2 * i])) as f64 * period * 1e-6;
+                e.1 += 1;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// One recorded dispatch.
+struct Disp<'a> {
+    name: &'static str,
+    pipe: &'a wgpu::ComputePipeline,
+    bg: &'a wgpu::BindGroup,
+    wg: [u32; 3],
+}
+
+/// GPU timestamp profiling (TN_GPU_PROF=1): per kernel-name totals, printed on drop.
+struct Prof {
+    qs: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    acc: std::collections::BTreeMap<(usize, &'static str), (f64, usize)>,
+    calls: std::collections::BTreeMap<usize, usize>,
+}
+
+impl Drop for GpuBackend {
+    fn drop(&mut self) {
+        if let Some(p) = &self.prof {
+            for (&n, &calls) in &p.calls {
+                eprintln!("GPU kernel time, {n} rows, {calls} calls (ms per call):");
+                let mut tot = 0.0;
+                for ((nn, k), v) in &p.acc {
+                    if *nn == n {
+                        eprintln!("  {:<12} {:8.3} ms  ({} dispatches/call)", k, v.0 / calls as f64, v.1 / calls);
+                        tot += v.0;
+                    }
+                }
+                eprintln!("  {:<12} {:8.3} ms", "total", tot / calls as f64);
+            }
         }
     }
 }
