@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex};
 pub enum Op {
     Compress,
     Extract,
+    /// decode a `.tnc` file completely, write nothing, report what is wrong
+    Test,
 }
 
 /// Everything a backend needs to run one job.
@@ -48,6 +50,14 @@ pub struct JobSpec {
     pub verify: bool,
     /// folder with the model files; `None` = the per-user cache (downloaded on first use)
     pub model_dir: Option<PathBuf>,
+    /// extract of an archive: only these entries (paths in the archive; a folder brings
+    /// everything below it), re-rooted below the archive folder `base`. Empty = everything.
+    pub select: Vec<String>,
+    pub base: String,
+    /// extract of an archive: a file whose name is taken is written under a free name
+    pub rename_existing: bool,
+    /// compress of an archive: store no times, permissions or attributes
+    pub no_metadata: bool,
 }
 
 impl JobSpec {
@@ -437,6 +447,8 @@ pub struct TncInfo {
     pub creator: Option<String>,
     /// several files and folders (true) or one file (false)
     pub archive: bool,
+    /// size of the original (from the end record; also known when the blocks could not be walked)
+    pub original_bytes: Option<u64>,
     /// the file table of an archive
     pub entries: Vec<EntryInfo>,
     // ---- body (present when the whole file could be walked) ----
@@ -506,8 +518,12 @@ pub trait CodecBackend {
 /// runs on the worker.
 #[derive(Clone)]
 pub struct Tools {
-    /// Read the header and structure of a `.tnc` file.
+    /// Read the header and structure of a `.tnc` file, checking every payload checksum
+    /// (reads the whole file; no model).
     pub inspect: Arc<dyn Fn(&Path) -> Result<TncInfo, UserError> + Send + Sync>,
+    /// The same without reading the payloads: header, block list and file table only
+    /// (quick, for browsing inside a file and planning).
+    pub list: Arc<dyn Fn(&Path) -> Result<TncInfo, UserError> + Send + Sync>,
     /// Is the language model on this computer, and if not, how much must be downloaded?
     pub model_status: Arc<dyn Fn(Option<&Path>) -> ModelStatus + Send + Sync>,
 }

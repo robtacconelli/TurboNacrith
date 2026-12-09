@@ -94,9 +94,10 @@ pub fn cpu_threads() -> usize {
 pub fn resolve<'a>(choice: &DeviceChoice, devices: &'a [DeviceInfo]) -> Option<&'a DeviceInfo> {
     // Vulkan first: it is the backend the engine is verified on (DirectX 12 is not yet)
     let best = |want: &dyn Fn(&DeviceInfo) -> bool| devices.iter().filter(|d| want(d)).min_by_key(|d| d.backend != "Vulkan");
+    // an experimental API (DirectX 12) only when chosen by hand: it once hung a real machine
     let auto = || {
-        best(&|d| d.kind == DeviceKind::DiscreteGpu)
-            .or_else(|| best(&|d| d.kind.is_real_gpu()))
+        best(&|d| d.kind == DeviceKind::DiscreteGpu && !is_experimental(d))
+            .or_else(|| best(&|d| d.kind.is_real_gpu() && !is_experimental(d)))
             .or_else(|| devices.iter().find(|d| d.kind == DeviceKind::Cpu))
             .or_else(|| devices.first())
     };
@@ -154,6 +155,32 @@ pub fn order_devices(gpus: Vec<DeviceInfo>, cpu: DeviceInfo) -> Vec<DeviceInfo> 
     out
 }
 
+/// A graphics API the engine is not verified on yet (DirectX 12: on a real Windows machine
+/// with an Intel card the device measurement never came back through it).
+pub fn is_experimental(d: &DeviceInfo) -> bool {
+    d.kind.is_gpu() && d.backend == "DirectX 12"
+}
+
+/// Hidden from the device list unless the user asks for experimental entries: a DirectX 12
+/// entry of a card that is also offered through Vulkan.
+pub fn hidden_by_default(d: &DeviceInfo, all: &[DeviceInfo]) -> bool {
+    is_experimental(d) && all.iter().any(|o| o.name == d.name && o.backend == "Vulkan")
+}
+
+/// The entries of the device selector.
+pub fn shown_devices(all: &[DeviceInfo], show_experimental: bool) -> Vec<&DeviceInfo> {
+    all.iter().filter(|d| show_experimental || !hidden_by_default(d, all)).collect()
+}
+
+/// The label of an entry in the selector: experimental APIs say so.
+pub fn menu_label(d: &DeviceInfo) -> String {
+    if is_experimental(d) {
+        format!("{} (experimental)", d.label())
+    } else {
+        d.label()
+    }
+}
+
 // ---- system-wide GPU statistics ---------------------------------------------------------------
 
 /// A reading of the whole graphics card (every program, not just this one).
@@ -200,6 +227,28 @@ impl SystemGpuStats for NoSystemGpuStats {}
 mod tests {
     use super::*;
 
+    #[test]
+    fn directx12_is_hidden_behind_vulkan_and_marked_experimental() {
+        let all = order_devices(
+            vec![
+                DeviceInfo::gpu("Intel(R) Iris(R) Plus Graphics", "Dx12", DeviceKind::IntegratedGpu, ""),
+                DeviceInfo::gpu("Intel(R) Iris(R) Plus Graphics", "Vulkan", DeviceKind::IntegratedGpu, ""),
+                DeviceInfo::gpu("Old Card", "Dx12", DeviceKind::DiscreteGpu, ""),
+            ],
+            DeviceInfo::cpu(8),
+        );
+        let shown: Vec<String> = shown_devices(&all, false).iter().map(|d| menu_label(d)).collect();
+        assert_eq!(shown, ["Old Card — DirectX 12 (experimental)", "Intel(R) Iris(R) Plus Graphics — Vulkan", "CPU — 8 threads"]);
+        assert_eq!(shown_devices(&all, true).len(), 4);
+        // Automatic never picks an experimental entry: Vulkan, else the CPU
+        assert_eq!(resolve(&DeviceChoice::Auto, &all).unwrap().label(), "Intel(R) Iris(R) Plus Graphics — Vulkan");
+        let only_dx: Vec<DeviceInfo> = all.iter().filter(|d| d.backend != "Vulkan").cloned().collect();
+        assert_eq!(resolve(&DeviceChoice::Auto, &only_dx).unwrap().label(), "CPU — 8 threads");
+        // chosen by hand, it is used
+        let dx = DeviceChoice::Gpu("Old Card — DirectX 12".into());
+        assert_eq!(resolve(&dx, &all).unwrap().backend, "DirectX 12");
+    }
+
     fn gpus() -> Vec<DeviceInfo> {
         vec![
             DeviceInfo::gpu("llvmpipe (LLVM 20.1.2, 256 bits)", "Vulkan", DeviceKind::SoftwareGpu, "llvmpipe Mesa 25"),
@@ -236,8 +285,9 @@ mod tests {
         let d12_first = order_devices(win.clone(), DeviceInfo::cpu(8));
         assert_eq!(resolve(&DeviceChoice::Auto, &d12_first).unwrap().backend, "Vulkan");
         assert_eq!(resolve(&d12_first[1].choice.clone(), &d12_first).unwrap().backend, "DirectX 12");
+        // DirectX 12 alone: experimental, so automatic means the CPU (it can still be chosen)
         let only_d12 = order_devices(vec![win[1].clone()], DeviceInfo::cpu(8));
-        assert_eq!(resolve(&DeviceChoice::Auto, &only_d12).unwrap().backend, "DirectX 12");
+        assert_eq!(resolve(&DeviceChoice::Auto, &only_d12).unwrap().kind, DeviceKind::Cpu);
         // a choice saved by the card's name alone still finds the card
         assert_eq!(resolve(&DeviceChoice::Gpu("NVIDIA GeForce RTX 5060".into()), &d).unwrap().backend, "Vulkan");
         // only a software rasterizer: auto means the CPU

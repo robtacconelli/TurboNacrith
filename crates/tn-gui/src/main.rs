@@ -1,8 +1,9 @@
 //! `turbonacrith-gui`: the desktop app.
 //!
-//! `turbonacrith-gui [--demo] [FILES...]`
+//! `turbonacrith-gui [--demo] [PATH]`
 //! - `--demo`: simulated compression (no model, no GPU work), to look at the interface;
-//! - `FILES`: put these files and folders in the list at start.
+//! - `PATH`: start in this folder, inside this `.tnc` file, or in the folder of this file
+//!   (with it selected).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -16,15 +17,15 @@ use tn_gui::ui::Gui;
 
 fn main() -> eframe::Result<()> {
     let mut demo = false;
-    let mut paths = Vec::new();
+    let mut path: Option<std::path::PathBuf> = None;
     for a in std::env::args_os().skip(1) {
         if a == "--demo" {
             demo = true;
         } else if a == "--help" || a == "-h" {
-            println!("TurboNacrith {}\n\nUsage: turbonacrith-gui [--demo] [FILES...]\n\n  --demo   simulated compression, to try the interface without the language model\n  FILES    files and folders to put in the list", tn_gui::APP_VERSION);
+            println!("TurboNacrith {}\n\nUsage: turbonacrith-gui [--demo] [PATH]\n\n  --demo   simulated compression, to try the interface without the language model\n  PATH     start in this folder, inside this .tnc file, or next to this file", tn_gui::APP_VERSION);
             return Ok(());
         } else {
-            paths.push(std::path::PathBuf::from(a));
+            path = Some(std::path::PathBuf::from(a));
         }
     }
     let mut app = App::new(
@@ -38,11 +39,12 @@ fn main() -> eframe::Result<()> {
         ConfigStore::standard(),
     );
     app.picker = Some(Box::new(NativePicker));
-    if !paths.is_empty() {
-        app.add_paths(&paths);
+    match &path {
+        Some(p) => app.start_at(p),
+        None => app.open_start_folder(),
     }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title(tn_gui::APP_NAME).with_app_id("turbonacrith").with_inner_size([1100.0, 720.0]).with_min_inner_size([860.0, 540.0]).with_drag_and_drop(true),
+        viewport: egui::ViewportBuilder::default().with_title(tn_gui::APP_NAME).with_app_id("turbonacrith").with_inner_size([1180.0, 760.0]).with_min_inner_size([760.0, 480.0]).with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native(tn_gui::APP_NAME, options, Box::new(move |_cc| Ok(Box::new(Gui::new(app)))))

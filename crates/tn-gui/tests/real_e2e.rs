@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tn_gui::app::{App, Dialog, PlanEstimate};
 use tn_gui::backend::real::RealBackend;
-use tn_gui::backend::{CodecBackend, Op};
-use tn_gui::config::{ConfigStore, OutputChoice};
+use tn_gui::backend::CodecBackend;
+use tn_gui::config::ConfigStore;
+use tn_gui::explorer::NavKind;
+use tn_gui::location::Location;
 use tn_gui::device::DeviceChoice;
 use tn_gui::jobs::JobState;
 
@@ -35,23 +37,30 @@ impl Run {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
-    /// Press the button, wait for the estimate, start, wait for the end; returns the outputs.
-    fn run(&mut self, op: Op, paths: &[&Path]) -> Vec<PathBuf> {
-        self.app.clear_selection();
+    /// Show a place in the list and wait for it.
+    fn go(&mut self, loc: Location) {
+        self.app.navigate(loc, NavKind::New, Vec::new());
+        self.until("the listing", 30, |app| app.explorer.loading.is_none());
+    }
+    fn select(&mut self, names: &[&str]) {
+        let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+        self.app.explorer.select_names(&names);
+        assert_eq!(self.app.explorer.selected_count(), names.len(), "{names:?} in {:?}", self.app.explorer.items.iter().map(|i| &i.name).collect::<Vec<_>>());
+    }
+    /// The dialog is open: wait for the estimate, set the destination, start, wait for the
+    /// end; returns the outputs.
+    fn run(&mut self, dest: Option<&Path>) -> Vec<PathBuf> {
         self.app.clear_finished_jobs();
-        for (i, p) in paths.iter().enumerate() {
-            let id = self.app.files.iter().find(|f| f.path == *p).unwrap_or_else(|| panic!("{} is in the list", p.display())).id;
-            self.app.click_row(id, i > 0, false);
-        }
-        self.app.request(op);
         // folders and .tnc files are looked at in the background first
-        self.until("the confirmation", 30, |app| !matches!(app.dialog, Dialog::None));
-        assert!(matches!(self.app.dialog, Dialog::Confirm(_)), "{:?}", self.app.dialog);
+        self.until("the dialog", 30, |app| matches!(&app.dialog, Dialog::Confirm(p) if !p.scanning()));
         // the first time, the device's speed is measured (model load + about a second)
         self.until("the time estimate", 180, |app| matches!(&app.dialog, Dialog::Confirm(p) if !matches!(p.estimate, PlanEstimate::Measuring)));
-        if let Dialog::Confirm(p) = &self.app.dialog {
-            println!("estimate for {op:?}: {:?}", p.estimate);
+        if let Dialog::Confirm(p) = &mut self.app.dialog {
+            println!("estimate for {:?}: {:?}", p.op, p.estimate);
             assert!(matches!(p.estimate, PlanEstimate::Known { .. }), "{:?}", p.estimate);
+            if let Some(d) = dest {
+                p.dest = d.to_string_lossy().to_string();
+            }
         }
         self.app.confirm_start();
         assert_eq!(self.app.dialog, Dialog::None, "no name clash expected");
@@ -79,13 +88,14 @@ impl Run {
         for j in &self.app.queue.jobs {
             match &j.state {
                 JobState::Done(s) => {
-                    println!("{}: {} -> {} bytes, {} tokens, {:.1} s work ({:.0}% model), engine {}, device {:?}", j.name, s.original_bytes, s.compressed_bytes, s.tokens, s.work_secs, 100.0 * s.model_secs / s.work_secs.max(1e-9), s.engine, s.device.as_ref().map(|d| d.label()));
+                    println!("{}: {} -> {} bytes, {} tokens, {:.1} s work ({:.0}% model), engine {}, device {:?} [INDICATIVE]", j.name, s.original_bytes, s.compressed_bytes, s.tokens, s.work_secs, 100.0 * s.model_secs / s.work_secs.max(1e-9), s.engine, s.device.as_ref().map(|d| d.label()));
                     assert!(s.device.as_ref().is_some_and(|d| !d.kind.is_gpu()), "this test runs on the CPU");
                     outs.push(s.output.clone());
                 }
                 other => panic!("job {} ended as {other:?}", j.name),
             }
         }
+        self.until("the listing", 30, |app| app.explorer.loading.is_none());
         outs
     }
 }
@@ -112,8 +122,10 @@ fn real_compress_and_extract_on_cpu() {
     let original = std::fs::read(SAMPLE).unwrap();
     let book = dir.join("sample.txt");
     std::fs::write(&book, &original).unwrap();
-    run.app.add_paths(&[book.clone()]);
-    let outs = run.run(Op::Compress, &[&book]);
+    run.go(Location::Dir(dir.clone()));
+    run.select(&["sample.txt"]);
+    run.app.compress_selection();
+    let outs = run.run(None);
     let tnc = dir.join("sample.txt.tnc");
     assert_eq!(outs, vec![tnc.clone()]);
     let packed = std::fs::metadata(&tnc).unwrap().len();
@@ -144,8 +156,9 @@ fn real_compress_and_extract_on_cpu() {
     // extract into another folder and compare
     let out = dir.join("out");
     std::fs::create_dir_all(&out).unwrap();
-    run.app.set_output(OutputChoice::Folder(out.clone()));
-    let outs = run.run(Op::Extract, &[&tnc]);
+    run.select(&["sample.txt.tnc"]);
+    run.app.extract_selection();
+    let outs = run.run(Some(&out));
     assert_eq!(outs, vec![out.join("sample.txt")]);
     assert_eq!(std::fs::read(out.join("sample.txt")).unwrap(), original, "byte-identical round trip");
 
@@ -156,10 +169,12 @@ fn real_compress_and_extract_on_cpu() {
     std::fs::write(folder.join("old/note.txt"), &original[1200..2000]).unwrap();
     let blob: Vec<u8> = (0..5000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
     std::fs::write(folder.join("old/data.bin"), &blob).unwrap();
-    run.app.set_output(OutputChoice::SameFolder);
     run.app.config.verify_after_compress = true;
-    run.app.add_paths(&[folder.clone()]);
-    let outs = run.run(Op::Compress, &[&folder]);
+    run.app.refresh();
+    run.until("the listing", 30, |app| app.explorer.loading.is_none());
+    run.select(&["Papers"]);
+    run.app.compress_selection();
+    let outs = run.run(None);
     let archive = dir.join("Papers.tnc");
     assert_eq!(outs, vec![archive.clone()]);
     // the job card names the file being worked on
@@ -171,12 +186,30 @@ fn real_compress_and_extract_on_cpu() {
     names.sort();
     assert_eq!(names, ["Papers", "Papers/letter.txt", "Papers/old", "Papers/old/data.bin", "Papers/old/note.txt"]);
 
-    run.app.set_output(OutputChoice::Folder(out.clone()));
-    let outs = run.run(Op::Extract, &[&archive]);
-    assert_eq!(outs, vec![out.join("Papers")], "one thing at the top: extracted straight into the folder");
+    run.select(&["Papers.tnc"]);
+    run.app.extract_selection();
+    let outs = run.run(Some(&out));
+    assert_eq!(outs, vec![out.clone()], "one thing at the top: extracted straight into the destination, no extra folder");
     assert_eq!(std::fs::read(out.join("Papers/letter.txt")).unwrap(), &original[..1200]);
     assert_eq!(std::fs::read(out.join("Papers/old/note.txt")).unwrap(), &original[1200..2000]);
     assert_eq!(std::fs::read(out.join("Papers/old/data.bin")).unwrap(), blob);
+
+    // ---- browse inside the archive and extract one file of it (only its blocks are decoded) ----
+    run.go(Location::archive(&archive, "Papers/old"));
+    let mut names: Vec<String> = run.app.explorer.items.iter().map(|i| i.name.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["data.bin", "note.txt"]);
+    run.select(&["note.txt"]);
+    run.app.extract_selection();
+    let one = dir.join("one");
+    let outs = run.run(Some(&one));
+    println!("selected extraction: {outs:?}");
+    assert_eq!(std::fs::read(one.join("note.txt")).unwrap(), &original[1200..2000]);
+    assert!(!one.join("data.bin").exists() && !one.join("letter.txt").exists() && !one.join("Papers").exists());
+    // Test: decodes everything, writes nothing
+    run.app.request_test(vec![archive.clone()]);
+    run.run(None);
+    run.go(Location::Dir(dir.clone()));
 
     // ---- a damaged file is refused with a plain explanation, and nothing is written ----
     let mut bytes = std::fs::read(&tnc).unwrap();
@@ -184,19 +217,21 @@ fn real_compress_and_extract_on_cpu() {
     bytes[mid] ^= 0x55;
     let bad = dir.join("damaged.txt.tnc");
     std::fs::write(&bad, &bytes).unwrap();
-    run.app.add_paths(&[bad.clone()]);
-    run.app.clear_selection();
-    let id = run.app.files.iter().find(|f| f.path == bad).unwrap().id;
-    run.app.click_row(id, false, false);
-    run.app.request(Op::Extract);
-    run.until("the damaged file has been read", 30, |app| !matches!(app.dialog, Dialog::None));
-    match &run.app.dialog {
-        Dialog::Error(e) => {
-            println!("damaged file: {} / {}", e.title, e.message);
-            assert!(matches!(e.kind, tn_gui::errors::ErrorKind::Damaged | tn_gui::errors::ErrorKind::Incomplete), "{e:?}");
-        }
-        other => panic!("expected an explanation, got {other:?}"),
+    run.app.refresh();
+    run.until("the listing", 30, |app| app.explorer.loading.is_none());
+    run.select(&["damaged.txt.tnc"]);
+    run.app.extract_selection();
+    run.until("the dialog", 30, |app| matches!(&app.dialog, Dialog::Confirm(p) if !p.scanning()) || matches!(app.dialog, Dialog::Error(_)));
+    if let Dialog::Confirm(p) = &mut run.app.dialog {
+        p.dest = out.to_string_lossy().to_string();
     }
+    run.app.clear_finished_jobs();
+    run.app.confirm_start();
+    run.until("the damaged file was tried", 300, |app| !app.queue.has_active());
+    let failed = run.app.queue.jobs.iter().find_map(|j| if let JobState::Failed(e) = &j.state { Some(e.clone()) } else { None });
+    let e = failed.expect("the damage is found");
+    println!("damaged file: {} / {}", e.title, e.message);
+    assert!(matches!(e.kind, tn_gui::errors::ErrorKind::Damaged | tn_gui::errors::ErrorKind::Incomplete), "{e:?}");
     assert!(!out.join("damaged.txt").exists());
     run.app.shutdown();
 }

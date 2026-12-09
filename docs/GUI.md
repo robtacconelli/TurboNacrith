@@ -1,180 +1,352 @@
-# TurboNacrith desktop app (v0)
+# TurboNacrith desktop app
 
-A 7-Zip-style window for people who do not use a terminal: put files in a list, press
-Compress or Extract, see how long it will take before it starts, watch it, cancel it.
-Crate `crates/tn-gui`, binary `turbonacrith-gui`, one executable, no web runtime.
+A file manager that compresses, in the manner of 7-Zip File Manager or WinRAR. You browse
+your folders, select files, and press Add (compress), Extract, Test, Info or Delete. A
+`.tnc` file opens like a folder. Before anything starts you see how long it will take;
+while it runs you can watch it and cancel it.
+Crate `crates/tn-gui`, binary `turbonacrith-gui`: one executable, no web runtime.
 
-Screenshots: `docs/screenshots/*.png` (drawn without a display from the test suite, light
-and dark) and `docs/screenshots/real-window/` (the real binary on a virtual X display).
+Screenshots: `docs/screenshots/*.png` are drawn without a display from the test suite, in
+light and dark. `docs/screenshots/real-window/` shows the real binary on a virtual X
+display (`x*`), and the Windows build under Wine (`w*`).
+
+## The window
+
+- **Menu bar**: File, Commands, Edit, View, Go, Tools, Help. Every command is also in the
+  toolbar or the context menu.
+- **Toolbar**: Add, Extract, Test, Info, Delete; Settings and About at the right.
+- **Navigation bar**:
+  - Back, Forward and Up buttons.
+  - An editable address bar: Enter goes there, Escape puts back the current place, Ctrl+L
+    puts the keyboard in it.
+  - Refresh.
+  - A **Places** menu: Home, Desktop, Documents, Downloads and "Computer (/)". On Windows
+    it has "This PC" (the drive list) and each drive instead of "Computer (/)".
+  - On Windows, Up from a drive root leads to the drive list.
+- **The list**: one virtualised details table (`egui_extras::TableBuilder::rows`).
+  - Columns: Name, Size, Type, Modified (local time). Click a column title to sort by it;
+    click again to reverse the order. Folders always come first. Names sort naturally
+    (`file2` before `file10`).
+  - Selection: Ctrl-click, Shift-click, Ctrl+A, Escape to clear.
+  - Keys:
+    - arrows, PageUp/PageDown and Home/End move;
+    - Shift extends the selection; Ctrl moves the cursor without selecting, and
+      Ctrl+Space toggles the item under it;
+    - Enter opens; Backspace or Alt+Up goes up; Alt+Left/Right go back and forward;
+    - Delete deletes; F2 renames; F5 refreshes; Ctrl+Shift+N makes a new folder;
+      Ctrl+Shift+C copies the path; Alt+Enter shows Properties;
+    - typing the first letters of a name jumps to it.
+  - 50,000 rows stay smooth: only the visible rows are laid out (checked by
+    `flow::fifty_thousand_rows_draw_quickly` in the test harness with software rendering;
+    any frame time from it is [INDICATIVE]).
+  - Folders are read on a background thread, so a slow disk never freezes the window.
+- **Context menu**, on a row:
+  - Open: enters a folder, browses inside a `.tnc`, or hands any other file to its default
+    program.
+  - Open with default program (for a `.tnc` too).
+  - Extract here, Extract to…, Test (for `.tnc` files).
+  - Compress…, Info/Properties, Show in file manager, Copy path, Rename…, Delete….
+  - On the empty space below the rows: New folder…, Refresh, Select all, Show in file
+    manager, Copy path.
+- **Status bar**: "3 of 21 selected, 1.2 MB", or "21 items, 4.5 MB" when nothing is
+  selected; the last message; demo-mode and job indicators.
+- **Device panel** (right; View › Device panel hides it), as before:
+  - the device and the API it runs through;
+  - while a job runs: the current speed, streams, graphics memory, where the time goes,
+    and a sparkline;
+  - the device's measured speed.
+- **Progress panel** (bottom; only shown while there are jobs):
+  - one card per job, with Cancel, the progress bar, bytes, speed, time so far, time left
+    and the file being processed;
+  - finished cards say "Compressed to 12% of its size (from 121.5 KB to 14.1 KB) in 0:26".
+- **Hidden files**: names starting with a dot on Unix; the hidden or system attribute on
+  Windows. Off by default; switch them on with View › Show hidden files or in Settings.
+- **Links** are shown as links (with their target in a tooltip). Opening one goes to its
+  target. A listing never follows links into subfolders, so there are no loops.
+- **Odd names**: names that are not valid UTF-8 are shown with replacement characters, but
+  every operation uses the real path. A folder that cannot be read gets a plain-words
+  message, and the list stays where it was.
+- **Drag and drop**: dropping one `.tnc` file browses it. Dropping anything else opens
+  "Add to archive" for what was dropped.
+- **Command line**: `turbonacrith-gui <path>` starts in that folder, inside that `.tnc`,
+  or in the folder of that file with the file selected. Without a path it starts in the
+  last folder shown, else in the home folder. `--demo` uses the simulated backend.
+
+## Inside a `.tnc` file
+
+- **Listing.** Opening a `.tnc` reads only its header, block list and file table
+  (`inspect_file(path, false)`). Nothing is decoded and no model is loaded.
+- **Address and Up.** The address shows `…/notes.tnc/Letters/2019`, and Up leaves the
+  archive one level at a time.
+- **Folders.** Folders inside show the summed size of what they hold. Folders that are
+  only implied by paths are shown too.
+- **Single-file `.tnc`.** It shows its one file, named after the `.tnc` without the
+  extension (the header stores no name).
+- **Archive facts.** A strip above the list gives the number of files, original size →
+  compressed size (ratio), the stream count, the model, and "damaged" if the structure
+  says so. It also has buttons for Extract all / Extract selected…, Test and Info.
+  - No per-entry packed size is shown: the content is one stream cut into 4 MiB blocks, so
+    one file has no size of its own in the `.tnc`.
+- **Opening a file inside** ("Open (extract and view)") extracts that one entry to a
+  temporary folder, as a job with progress, then hands it to its default program. The
+  temporary folder is removed when the app ends.
+- **Extract.** Extract with entries selected extracts only those entries, and only the
+  blocks that hold them are decoded (`tn_codec::extract_archive_selected`). With nothing
+  selected it extracts everything.
+
+## Dialogs
+
+- **Add to archive.**
+  - The items, with their size and whether they are text.
+  - "One `.tnc` file for everything" or "One `.tnc` file per item".
+  - Archive name (`.tnc` is added if missing), Save in (editable, with Browse…; a relative
+    path counts from the first item's folder).
+  - Device: Automatic or each device with its API.
+  - Streams, with the trade-off explained in words with the numbers; the default is
+    `tn_codec::RECOMMENDED_STREAMS`.
+  - Double-check (verify), and Store modification dates and permissions (`no_metadata`
+    when off).
+  - "If the archive exists": Ask me first / Keep both / Replace / Skip.
+  - The "will not get smaller" warning for already-compressed data, and the time estimate.
+    The estimate stays visible below the scrolling options.
+- **Extraction path and options.**
+  - Destination: editable, with Browse… and a Recent menu (the last 10 destinations are
+    remembered). The default is the archive's folder.
+  - "Into a new folder named after the archive": on by default when the archive holds
+    more than one thing at its top level.
+  - "If a file exists": Ask me first / Keep both / Replace / Skip.
+  - "Open the destination when finished".
+  - Scope: "Only …" with "Extract everything instead" when entries were chosen.
+  - Device and time estimate.
+- **Test.** Decodes everything and checks it against the checksums. Nothing is written
+  (`tn_codec::test_file`). The result is "Tested: complete and undamaged", or an error
+  that names the damaged block.
+- **Never overwrite silently.**
+  - With "Ask me first", Start first works out everything that is in the way: the output
+    files, and for archives every chosen entry against the disk. If anything is, it lists
+    them and offers Keep both, Skip, Replace, Back and Cancel.
+  - Keep both writes `book (2).txt` (the codec's `ExtractOptions::rename_existing`, or
+    `files::unique_path` for single files and new archives).
+  - Skip extracts only the entries that are not in the way.
+  - Replace overwrites, but only once the new file is complete (`.part` then rename).
+- **Delete.**
+  - "Move 3 items to the Trash?". The trash is the `trash` crate, called on a background
+    thread.
+  - If the trash cannot be used, the app says why and asks a second time before deleting
+    permanently. Nothing is deleted without that second answer.
+- **Rename (F2) and New folder.** Names that are taken, empty or invalid are refused in
+  the dialog. A change of case only is allowed.
+- **Info and Properties.**
+  - Info for a `.tnc` shows contents, condition, how it was made, and its checksums; every
+    payload checksum is read.
+  - Properties for anything else shows its type, folder, size, date and link target.
+- **Settings** add, compared with the previous version:
+  - Show hidden files;
+  - Show the device panel;
+  - **Show experimental graphics backends** (see below).
+
+## Devices, and a measurement that never returns
+
+- **DirectX 12 entries.** These come from a real Windows PC with an Intel Iris Plus,
+  where the DirectX 12 entry stayed at "measuring" for ever.
+  - A DirectX 12 entry is hidden when the same card (matched by adapter name) is also
+    listed through Vulkan.
+  - DirectX 12 is shown only for cards without Vulkan, labelled "DirectX 12
+    (experimental)". The Settings toggle "Show experimental graphics backends" (off by
+    default) lists everything.
+  - Automatic never picks an experimental entry: it takes a real card through Vulkan,
+    else the CPU.
+  - A saved choice that is now hidden falls back to Automatic, and the app says so.
+  - Code: `device::is_experimental`, `hidden_by_default`, `shown_devices`, `menu_label`.
+- **The measuring box** (in the dialog and in the device panel):
+  - It shows the elapsed time, a Cancel button and a "Use another device" menu.
+  - After 60 s without any visible progress (phase, bytes, download) it says in plain
+    words that the driver may be stuck. It suggests the Vulkan entry or the CPU.
+  - The device panel shows no buttons while a dialog is open over it.
+- **Cancel when the engine does not stop.** An engine creation blocked inside a driver
+  cannot be interrupted:
+  - Cancel first asks the measurement to stop. If the worker has not answered within 2 s,
+    the app gives up on that worker thread (and the backend and provider inside it). It
+    starts a fresh one from the same factory (`Worker::restart`) and asks for the device
+    list again.
+  - Whatever the old thread reports later is dropped.
+  - No job starts while a stopped measurement is still letting go.
+- **Exit while hung.** Closing the window does not wait for a measurement. It cancels jobs
+  (waiting at most 15 s for a running one to remove its partial output), removes the view
+  folder and saves the settings.
+- **Test.** The mock backend has `hang_on` (a device whose measurement never returns and
+  ignores Cancel). The test `flow::a_measurement_that_never_returns_does_not_trap_the_user`
+  checks:
+  - the stuck note appears after 60 s;
+  - "Use another device" restarts the worker and measures the CPU;
+  - a job then runs;
+  - shutdown takes under 2 s while a second measurement hangs.
 
 ## Design
 
-- **Toolkit**: egui / eframe 0.38 drawing through wgpu 31, the same wgpu as the engine
-  (`tn-gpu`). egui 0.38 is published against wgpu 30, so `egui-wgpu` and `egui_kittest` are
-  vendored with a five-line patch (`vendor/README.md`).
+- **Toolkit**: egui / eframe 0.38, drawing through wgpu 31 (the same wgpu as `tn-gpu`).
+  `egui-wgpu` and `egui_kittest` are vendored with a small patch (`vendor/README.md`).
 - **Layers** (`crates/tn-gui/src`):
-  - `backend/mod.rs`: the adapter trait `CodecBackend` (`devices`, `calibrate`, `run`,
-    `tools`) and the shared `Live` state a job writes and the window reads (phase, bytes,
-    time split, device memory, cancel flag).
-  - `backend/real.rs`: the real thing over `tn-codec` + `tn-runtime`, with no settings of
-    its own beyond the stream count: a file made by the window has the same bytes as one
-    made by the command-line tool (checked in `tests/real_e2e.rs`).
-    `backend/mock.rs`: a simulation with the same behaviour (phases, progress, cancel,
-    errors, stand-in output files) for `--demo`, tests and screenshots.
-  - `worker.rs`: one worker thread owns the backend; commands in, events out. Folders
-    added to the list and `.tnc` files are read on short-lived threads, so a big folder
-    or a slow disk never freezes the window (the row says "Looking…"; Compress or Extract
-    chosen meanwhile goes on by itself when the look is over).
-  - `jobs.rs`: queue and state machine (waiting, running, done, failed, cancelled), one job
-    at a time. `estimate.rs`: speed, time left, time estimate before the start, learning
-    from finished jobs. `files.rs`: what a list entry is (text / other data / mixed /
-    folder / `.tnc`, measured by `tn_codec::files::probe`, no extension lists), output
-    names, never-overwrite names. `errors.rs`: every failure as title + what happened +
-    what to do, chosen by the error's type (`tn_runtime::error_kind`), never by its text. `config.rs`: settings file.
-  - `app.rs`: everything a button does, without drawing. `ui/`: drawing only.
-- **Words**: the main view says KB per second, time left, "smart text compression" and
-  "standard compression". Tokens per second, engine and stream details appear only with
-  "Show technical details". Tooltips carry the technical names (neural, Brotli).
-- **Honesty about time**: the first Compress on a device loads the model and measures the
-  device (`tn_runtime::benchmark`: one compression batch and a few decoding steps at 1, 8
-  and 32 streams); the confirmation then says "This will take about 4 minutes" with the
-  device's speed in plain words and the comparison with zip. Small inputs show a range,
-  and so does extraction until one real extraction has been timed on the device ("20 to
-  40 seconds"). The first extraction estimate comes from the measured compression rate
-  and the engine's decode table on the CPU, and from the measured decoding step times on
-  a graphics card (`estimate::steps_usable` says why: on the CPU the step times gave 0.35,
-  4.0, 1.5 and 5.8 times the real time in the four comparisons made, on a busy machine,
-  while the table gave 0.81, 0.97, 0.62 and 1.5 times). Real speeds of finished jobs replace the measurement
-  (per device and graphics API, kept in the settings file).
-- **Devices**: one entry per card and graphics API ("NVIDIA GeForce RTX 5060 — Vulkan",
-  "… — DirectX 12"). "Automatic" takes the best card through Vulkan when it is offered
-  that way (DirectX 12 is not verified yet and is used only when chosen or when it is all
-  there is). When a card's memory is short the runtime steps fewer streams together; the
-  job card then says "Running with fewer streams at a time (8 instead of 32) … A little
-  slower, same result."
-- **Keyboard**: Enter presses a dialog's highlighted button (Start, Keep both, Close,
-  Done, OK); Escape or a click outside closes the dialog without doing anything.
-- **Never overwrite silently**: an existing result opens "This file already exists" with
-  Keep both (a new name such as `book (2).txt.tnc`, or a new folder for an archive),
-  Replace, Cancel. Outputs are written as `<name>.part` and renamed when complete;
-  Cancel and errors remove them.
-
-## Screens
-
-| File | What it shows |
-|---|---|
-| `01-empty` | empty list with the drop zone and the plain-words explanation |
-| `02-files` | text files, a photo, a folder (one row) and a `.tnc` in the list |
-| `03-confirm` | "Compress 2 files?" with the estimate and one file / one each |
-| `04-compressing` | progress card, and the device panel: device in use, speed now, streams, graphics memory (estimate), where the time goes, speed sparkline |
-| `05-finished` | finished cards; the results join the list |
-| `06-error`, `07-error-details` | a failed job (graphics card out of memory) and its explanation |
-| `08-settings` | streams, device, double-check, model folder, theme |
-| `09-info` | double-click on a `.tnc`: sizes, model, numerics version, streams, checksums |
-| `10-confirm-archive` | several items into one `.tnc`, with the "will not get smaller" warning for already-compressed data |
-| `11-info-archive` | the file table of an archive |
-| `12-already-exists` | the Keep both / Replace question |
-| `13-confirm-extract` | extracting an archive: where it goes, time as a range |
-| `14-archive-progress` | an archive job: "File 1 of 5: Moby Dick.txt", and the note shown when the card steps fewer streams than asked |
-| `15-devices-two-backends` | the device list of a machine that offers each card through Vulkan and DirectX 12 |
-| `real-window/y*.png` | the real binary under Xvfb on the CPU engine: start, device list, confirmation, archive made, extract confirmation, after Escape, extracting ("File 2 of 4: Letters/a.txt"), done |
+  - `location.rs`: places (`Drives`, `Dir`, `Archive{file, inner}`), Up, the address text,
+    and address parsing. Parsing handles quotes, `file://` with percent decoding, `c:` →
+    `C:\`, UNC paths, separators, `~`, relative paths, and archive-inner paths
+    (`…/notes.tnc/sub`).
+  - `browse.rs`: list rows. It covers folder listing (links not followed, hidden files,
+    lossy names), archive listing from the file table, the drive list (GetLogicalDrives,
+    GetDriveTypeW, GetDiskFreeSpaceExW), natural sort, and "folders first" sorting.
+  - `explorer.rs`: the list state without drawing: the view order, selection, cursor and
+    anchor, history, type-to-find and `scroll_to`.
+  - `shell.rs`: the `Shell` trait (open, reveal, trash). `SystemShell` uses the `open`
+    crate, `explorer /select,` on Windows, `open -R` on macOS, and the `trash` crate.
+    `FakeShell` is for tests: it logs calls and moves files into the test tree's own
+    "trash". Also here: `delete_permanently` and name checks.
+  - `worker.rs`: a worker thread owns the backend, built by a reusable factory, and
+    `restart` replaces it. Listings, `.tnc` reads, scans and trash calls run on
+    short-lived threads, and their events survive a restart.
+  - `app.rs`: everything a button does, without drawing. It holds:
+    - `Plan` (the dialog's choices, with `dest_dir`, `named_output`, `extract_target`,
+      `outputs`, `blocked`), `Exists` (the overwrite policies), and conflict detection;
+    - the job specs, with `select`/`base`, `rename_existing` and `no_metadata`;
+    - after a job: refresh the list and select the result, or open the destination.
+  - `ui/`: drawing only. `mod.rs` holds the layout, the keyboard and the `Cmd` dispatch;
+    `panels.rs` the bars, list, context menu, progress and device panels; `dialogs.rs` the
+    dialogs.
+  - Unchanged in role: `backend/` (real and mock), `jobs.rs`, `estimate.rs` (including
+    main's time-estimate fix, `warm_device`), `errors.rs`, `config.rs`, `files.rs`.
+- **The mock backend** stores the real bytes (packed with `tn_codec::blob`, with an xxh3
+  checksum). Extraction in the click-through tests can therefore be compared byte for
+  byte, and a damaged stand-in fails Test.
 
 ## Real and simulated
 
-Real (`RealBackend`): device list (`tn_runtime::devices`), model status and download with
-progress (`LocalProvider::set_progress`), compress and extract of single files and of
-archives (`files::compress_paths_with`, `decompress_file`, `extract_archive`), the
-double-check pass before a new file is kept (`WriteOptions::verify`), progress, phase,
-current file, time split and cancel from `tn_codec::Progress`, `.tnc` information without
-the model (`inspect_file`, `read_ends`), the device measurement (`tn_runtime::benchmark`),
-graphics memory held by the engine (`EngineInfo::device_bytes`), what a list entry holds
-(`files::probe`), errors by type (`tn_runtime::error_kind`).
+Real (`RealBackend`):
+- compress, with `WriteOptions { overwrite, verify, no_metadata }`;
+- extract: whole archives, selected entries (`extract_archive_selected`) and keep-both
+  (`rename_existing`); single files, with the parent folder created;
+- Test (`test_file`);
+- listing (`inspect_file(path, false)`, falling back to `read_ends`), and Info
+  (`inspect_file(path, true)`);
+- the device measurement and model status, as before.
 
-Still a wrapper of the GUI's own: `Tap` in `backend/real.rs` stands between the pipeline
-and the provider to see each engine as it is handed out (its device memory, and whether it
-steps fewer streams than asked); `RealBackend::guarded` keeps a panic in the libraries
-from taking the window down (out-of-memory and lost devices no longer panic: they arrive
-as `GpuError` and get their own explanation).
-
-Simulated only: the `--demo` mode and the test suite's backend. Not built: system-wide GPU
-utilisation (`device::SystemGpuStats` is a trait with a no-op default; NVML and sysfs are
-marked TODO, the row is hidden while nothing provides it).
-
-What is still missing in the libraries is listed in `docs/GUI_API_REQUESTS.md`.
+Library changes made for this (additive; the format and the numerics are unchanged):
+- `tn_codec::extract_archive_selected` and `tn_codec::test_file`;
+- `pipeline::decompress_blocks` (decodes a subset of blocks);
+- `archive::select_entries`, `blocks_for`, `RangeFilter`, `free_name`;
+- `ExtractOptions::rename_existing` and `ExtractReport::renamed`.
 
 ## Running it
 
 ```
 cargo build -p tn-gui --release
-turbonacrith-gui                  # the app
-turbonacrith-gui --demo           # simulated compression, no model needed
-turbonacrith-gui FILES...         # start with these files and folders in the list
+turbonacrith-gui [PATH]           # the app, starting in PATH (folder, .tnc or file)
+turbonacrith-gui --demo [PATH]    # simulated compression, no model needed
 ```
 
-- **Linux**: X11 or Wayland, Vulkan (or GL through wgpu). File dialogs use the desktop
-  portal (`rfd`); drag and drop works where the compositor delivers it.
-- **Windows**: `cargo build -p tn-gui --release` gives `turbonacrith-gui.exe`
-  (DirectX 12 or Vulkan through wgpu, no console window in release builds).
-- **macOS**: the same build gives a Metal app binary; bundling as `.app` is a later step.
-- Only the Linux build has been made and run so far (see "Not verified").
-- Settings: the platform's config folder (`directories` crate), file `gui.json`;
-  `TURBONACRITH_CONFIG_DIR` overrides the folder. The model folder is the one from
-  Settings, else `TURBONACRITH_MODEL_DIR`, else the runtime's cache with automatic
-  download.
+- **Linux**: X11 or Wayland, Vulkan. File dialogs use the desktop portal (`rfd`).
+- **Windows**: build with `CARGO_TARGET_DIR=/work/rust/target-win
+  scripts/build-windows.sh -p tn-gui`. It builds, and it starts and browses under Wine,
+  including the drive list. It has not run on a real Windows machine in this round.
+- Settings live in `gui.json` in the platform's config folder (`TURBONACRITH_CONFIG_DIR`
+  overrides it). New fields: `show_hidden`, `show_experimental_backends`, `last_folder`,
+  `recent_destinations`, `sort`, `sort_ascending`, `show_device_panel`, `store_metadata`.
+
+## Shell integration (not built)
+
+What it would need:
+- **Windows**:
+  - a ProgID `TurboNacrith.tnc` under `HKCU\Software\Classes` with
+    `shell\open\command = "…\turbonacrith-gui.exe" "%1"`, an icon, and `.tnc` →
+    ProgID;
+  - context-menu verbs under `*\shell` and `Directory\shell`, such as "Compress with
+    TurboNacrith" running `turbonacrith-gui.exe --add "%1"` (an `--add` flag that opens
+    the dialog does not exist yet). Several selected files would need a single-instance
+    handoff (named pipe) or `MultiSelectModel=Player`;
+  - Windows 11's top-level menu needs an `IExplorerCommand` COM server in a sparse MSIX
+    package;
+  - installer: MSIX or Inno Setup.
+- **Linux**:
+  - a `.desktop` file with `MimeType=application/x-turbonacrith;`, and a shared-mime-info
+    XML matching the magic bytes and the `*.tnc` glob;
+  - service menus: Nautilus scripts or Python extensions, Dolphin `ServiceMenus/*.desktop`,
+    Thunar custom actions.
+- **macOS**: an `.app` bundle with `CFBundleDocumentTypes`/`UTExportedTypeDeclarations`
+  for `.tnc`, and a Finder Quick Action or Share extension; signing and notarisation.
 
 ## Tests
 
-`scripts/gui-test.sh` (no display needed; the window is drawn by the software Vulkan
-driver through `egui_kittest`):
+`scripts/gui-test.sh` needs no display: `egui_kittest` draws through the software Vulkan
+driver.
 
-- `--lib`: 44 unit tests (job state machine, estimate and time-left maths, config, file
-  kinds and names through `probe`, error explanations by type, devices and backends).
-- `--test flow`: 5 click-through tests in the drawn window on the simulated backend
-  (including the background folder look, Enter and Escape in dialogs).
-- `--test real_e2e`: the app's logic on the real CPU engine with the real model: text
-  file and folder archive compressed, compared byte for byte with what `tn-codec` writes
-  on its own for the same input, listed, extracted, compared byte for byte; the current
-  file reported during the archive job; a damaged file refused.
-- `--test screens`: renders the 30 screenshots.
+- `--lib`: 65 unit tests. They cover address parsing (Unix and Windows forms, archive
+  insides), places and Up, listing (links, hidden, non-UTF-8), archive listing, natural
+  order and sorting, selection, cursor, history, type-to-find (including 50,000 rows),
+  destination names and plan outputs, device filtering, config, jobs, estimates, errors
+  and the shell.
+- `--test flow`: 9 click-through tests in the drawn window, on temporary trees with the
+  simulated backend:
+  - browse → select → Add → job → the new `.tnc` appears selected → Enter opens it → into
+    a folder → select two entries → Extract → Browse… → the files exist with the right
+    bytes, nothing else is written, and the destination is remembered;
+  - the conflict flows: Keep both, Skip, Replace;
+  - delete to the fake trash, then trash unavailable → second question → permanent delete;
+  - rename and new folder;
+  - keys, type-to-find, hidden files, header sort, address bar, back and forward;
+  - viewing a file inside an archive, Test of a good and a damaged file, temporary files
+    removed at exit;
+  - drag and drop (as `App::drop_paths`);
+  - cancel;
+  - the hung measurement;
+  - 50,000 rows.
+- `--test real_e2e`: the app's logic on the real CPU engine with the real model:
+  - a text file and a folder archive are compressed, and compared byte for byte with what
+    `tn-codec` writes alone;
+  - they are extracted and compared;
+  - inside the archive, one entry is browsed to and extracted, and it is the only file
+    written;
+  - Test passes;
+  - a damaged file fails with a plain-words "damaged" error.
+- `--test screens`: renders the screenshots below.
 
-`scripts/xvfb-session.sh` runs the real binary on a local virtual X display (Xvfb and
-xdotool unpacked without root under `/work/rust/xtools`) for clicks and
-screenshots; `stop` ends it. (`do` gives the window the keyboard focus first: without a
-window manager key presses go nowhere otherwise.)
+`scripts/xvfb-session.sh` runs the real binary on Xvfb :99, driven with xdotool.
+`scripts/wine-session.sh` runs the Windows build under Wine on :98.
+
+## Screens
+
+| File | What it shows |
+|---|---|
+| `01-explorer` | the main window: menu bar, toolbar, navigation bar, the list with a mixed selection, the device panel, the status bar |
+| `02-menu` | the File menu |
+| `03-context-menu` | right-click on a file |
+| `04-add-to-archive` | "Add to archive" for two folders and a file |
+| `05-inside-archive` | browsing `Old letters.tnc/Letters`, with the facts strip |
+| `06-extract-dialog` | "Extraction path and options" for two chosen folders |
+| `07-info` | Info of an archive |
+| `08-already-exists` | the conflict list with Keep both / Skip / Replace / Back / Cancel |
+| `09-delete` | "Move 2 items to the Trash?" |
+| `10-settings` | Settings, with the hidden-files and experimental-backend toggles |
+| `11-properties` | Properties of a photo |
+| `12-error` | a damaged file explained |
+| `13-hidden-files` | with hidden files shown |
+| `14-compressing` | a running job: progress card, file 2 of 3, live speed, time split, sparkline |
+| `15-finished` | a finished job: "Compressed to 12% of its size …"; the new file selected |
+| `16-measuring-stuck` | a DirectX 12 measurement stuck for over a minute: elapsed time, plain words, Cancel / Use another device |
+| `flow-*` | from the click-through tests (inside an archive, the extract dialog, conflict, delete, compressing, the stuck measurement, 50,000 rows) |
+| `real-window/x*.png` | the real binary under Xvfb (demo backend): start, Add dialog, compressed, inside the archive, delete question |
+| `real-window/w*.png` | the Windows build under Wine: start, and the drive list ("This PC") after Up from `Z:\` |
 
 ## Not verified
 
-- Windows and macOS builds; a release build; the native file dialogs; drag and drop in a
-  real window (the code path is exercised only through `App::add_paths`).
-- The DirectX 12 entries: the list, the labels and the Vulkan preference are tested with
-  a made-up device list; no machine with two graphics APIs has run it.
-- The "fewer streams" note with a real card (tested with the simulated backend; the real
-  path reads `Engine::max_seqs` against the request).
-- Which graphics adapter draws the window under Xvfb (the window appears and the engine
-  lists the NVIDIA card; this round's real-window run used the CPU engine because the
-  card was in use by a benchmark).
-- A real model download and a real out-of-memory on the graphics card.
+- A real Windows machine (only Wine): the native dialogs, `explorer /select,`, the
+  Recycle Bin through `trash`, hidden and system attributes on NTFS, long paths.
+- The trash on any desktop: the tests use `FakeShell` only, so that no real file is ever
+  moved. The real `trash` crate was not called on this machine.
+- Drag and drop in a real window (only through `App::drop_paths`).
+- macOS.
+- Whether the measurement-hang fix helps on the user's Iris Plus. It is tested with the
+  mock. The fix cannot make DirectX 12 work there; it lets the user leave it.
 
 ## Fonts
 
-No font is bundled beyond egui's own (Ubuntu Light, 1,194 code points: Latin, Greek and
-Cyrillic, checked with fontTools; no Arabic, Hebrew, CJK, Thai or Devanagari; plus its
-symbol and emoji subsets). File names in other scripts show as boxes. A fallback with wide
-coverage means CJK, and a CJK font is of the order of 10 to 20 MB (figure from memory, no
-such font is on the build machine), which is not small; the small
-candidates (DejaVu Sans, 0.76 MB on this machine) add Arabic, Hebrew, Armenian and Georgian
-but not CJK. So nothing was bundled. The next step is to load one of the system's own
-fonts as a fallback at start (no size cost); it needs a Windows and a macOS machine to
-test, because a font file egui cannot parse stops the program.
-
-## Later phases
-
-- Picking single entries of an archive to extract.
-- File association for `.tnc` and "Open with"; right-click "Compress with TurboNacrith"
-  in Explorer / Finder / file managers.
-- Installers, `.app` / MSIX / AppImage packaging, code signing and notarisation.
-- Localisation (all strings are in `ui/` and `errors.rs`, `jobs.rs`, `files.rs`), system
-  font fallback for non-Latin file names, screen-reader pass (AccessKit is enabled).
-- System GPU utilisation and memory (NVML by `dlopen`, sysfs on Linux, no shelling out).
-- Pause / resume, a queue that survives restarts, "shut down when done".
-- Keyboard: full tab order, shortcuts for the toolbar.
+No font is bundled beyond egui's own (Ubuntu Light: Latin, Greek and Cyrillic). File names
+in other scripts show as boxes in the app (the tests make a missing glyph a failure, which
+is why the UI uses no arrow or triangle characters: the sort marks are painted).

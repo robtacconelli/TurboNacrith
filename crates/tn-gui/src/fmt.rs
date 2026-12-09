@@ -157,6 +157,50 @@ pub fn date(unix: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// Seconds to add to UTC for the local time at `unix` (0 when unknown).
+pub fn local_offset(unix: i64) -> i64 {
+    #[cfg(unix)]
+    {
+        let t = unix as libc::time_t;
+        // SAFETY: `tm` is plain data written by localtime_r; both pointers are valid.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+            return 0;
+        }
+        tm.tm_gmtoff
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime};
+        let ticks = (unix + 11_644_473_600).max(0) as u64 * 10_000_000;
+        let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        // SAFETY: plain data structures, valid pointers, a null time zone means the current one.
+        unsafe {
+            let mut utc: SYSTEMTIME = std::mem::zeroed();
+            let mut local: SYSTEMTIME = std::mem::zeroed();
+            let mut back: FILETIME = std::mem::zeroed();
+            if FileTimeToSystemTime(&ft, &mut utc) == 0 || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0 || SystemTimeToFileTime(&local, &mut back) == 0 {
+                return 0;
+            }
+            let local_ticks = ((back.dwHighDateTime as u64) << 32) | back.dwLowDateTime as u64;
+            (local_ticks as i64 - ticks as i64) / 10_000_000
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = unix;
+        0
+    }
+}
+
+/// Local date and time, to the minute: "2026-12-09 14:03".
+pub fn date_time(unix: i64) -> String {
+    let t = unix + local_offset(unix);
+    let m = t.rem_euclid(86_400) / 60;
+    format!("{} {:02}:{:02}", date(t), m / 60, m % 60)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

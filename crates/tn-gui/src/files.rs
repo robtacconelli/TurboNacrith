@@ -155,7 +155,7 @@ pub fn output_path(op: Op, input: &Path, folder: Option<&Path>) -> PathBuf {
             PathBuf::from(n)
         }
         Op::Compress => tn_codec::files::default_compressed_name(input),
-        Op::Extract => match input.extension() {
+        Op::Extract | Op::Test => match input.extension() {
             Some(e) if e.eq_ignore_ascii_case(EXT) && input.file_stem().is_some_and(|s| !s.is_empty()) => input.with_extension(""),
             _ => {
                 let mut n = input.as_os_str().to_os_string();

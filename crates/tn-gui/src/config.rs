@@ -52,11 +52,47 @@ pub struct Config {
     pub pack_together: bool,
     /// measured speed per device
     pub speeds: Vec<Calibration>,
+    /// the file list shows hidden files (dot-files; Windows: hidden and system files)
+    pub show_hidden: bool,
+    /// the device list shows graphics APIs that are not verified yet (DirectX 12 next to Vulkan)
+    pub show_experimental_backends: bool,
+    /// the folder the window showed last (where it opens next time)
+    pub last_folder: Option<PathBuf>,
+    /// recent extraction destinations, newest first
+    pub recent_destinations: Vec<PathBuf>,
+    /// order of the file list
+    pub sort: crate::browse::SortKey,
+    pub sort_ascending: bool,
+    /// the device panel at the right is shown
+    pub show_device_panel: bool,
+    /// archives keep modification times and permissions
+    pub store_metadata: bool,
 }
+
+/// Most destinations remembered.
+pub const MAX_RECENT: usize = 10;
 
 impl Default for Config {
     fn default() -> Self {
-        Config { streams: DEFAULT_STREAMS, device: DeviceChoice::Auto, model_dir: None, theme: ThemeChoice::System, output: OutputChoice::SameFolder, verify_after_compress: false, show_details: false, pack_together: true, speeds: Vec::new() }
+        Config {
+            streams: DEFAULT_STREAMS,
+            device: DeviceChoice::Auto,
+            model_dir: None,
+            theme: ThemeChoice::System,
+            output: OutputChoice::SameFolder,
+            verify_after_compress: false,
+            show_details: false,
+            pack_together: true,
+            speeds: Vec::new(),
+            show_hidden: false,
+            show_experimental_backends: false,
+            last_folder: None,
+            recent_destinations: Vec::new(),
+            sort: crate::browse::SortKey::Name,
+            sort_ascending: true,
+            show_device_panel: true,
+            store_metadata: true,
+        }
     }
 }
 
@@ -94,6 +130,13 @@ impl Config {
 
     pub fn speed_for_mut(&mut self, device_key: &str) -> Option<&mut Calibration> {
         self.speeds.iter_mut().find(|c| c.device_key == device_key)
+    }
+
+    /// Put a destination at the top of the recent list.
+    pub fn remember_destination(&mut self, dir: &Path) {
+        self.recent_destinations.retain(|d| d != dir);
+        self.recent_destinations.insert(0, dir.to_path_buf());
+        self.recent_destinations.truncate(MAX_RECENT);
     }
 
     /// Store a measurement, replacing an older one of the same device.
@@ -183,7 +226,14 @@ mod tests {
         assert_eq!(c, Config::default());
         assert!(warn.is_none());
         assert_eq!(c.streams, 32);
-        let mut c = Config { streams: 8, device: DeviceChoice::Gpu("NVIDIA GeForce RTX 5060".into()), model_dir: Some("/models/x".into()), theme: ThemeChoice::Dark, output: OutputChoice::Folder("/out".into()), verify_after_compress: true, show_details: true, pack_together: false, speeds: vec![] };
+        let mut c = Config { streams: 8, device: DeviceChoice::Gpu("NVIDIA GeForce RTX 5060".into()), model_dir: Some("/models/x".into()), theme: ThemeChoice::Dark, output: OutputChoice::Folder("/out".into()), verify_after_compress: true, show_details: true, pack_together: false, show_hidden: true, last_folder: Some("/home/anna".into()), ..Config::default() };
+        for i in 0..12 {
+            c.remember_destination(Path::new(&format!("/out/{i}")));
+        }
+        c.remember_destination(Path::new("/out/3"));
+        assert_eq!(c.recent_destinations.len(), MAX_RECENT);
+        assert_eq!(c.recent_destinations[0], PathBuf::from("/out/3"));
+        assert_eq!(c.recent_destinations[1], PathBuf::from("/out/11"));
         c.set_speed(cal("gpu|a|Vulkan", 0, crate::APP_VERSION));
         store.save(&c).unwrap();
         assert!(dir.join(FILE_NAME).is_file());

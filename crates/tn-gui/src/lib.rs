@@ -10,14 +10,18 @@
 
 pub mod app;
 pub mod backend;
+pub mod browse;
 pub mod config;
 pub mod device;
 pub mod errors;
 pub mod estimate;
+pub mod explorer;
 pub mod files;
 pub mod fmt;
 pub mod jobs;
+pub mod location;
 pub mod picker;
+pub mod shell;
 pub mod testutil;
 pub mod ui;
 pub mod worker;

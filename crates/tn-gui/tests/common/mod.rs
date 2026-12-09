@@ -5,42 +5,85 @@
 use egui_kittest::Harness;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use std::sync::Arc;
 use tn_gui::app::App;
+use tn_gui::shell::FakeShell;
 use tn_gui::backend::mock::{MockBackend, MockHandle, MockOptions, MOCK_MAGIC};
 use tn_gui::backend::{Calibration, CodecBackend};
 use tn_gui::config::{ConfigStore, ThemeChoice};
 use tn_gui::testutil::{sample_text, temp_dir};
 use tn_gui::ui::Gui;
 
-pub const SIZE: [f32; 2] = [1100.0, 720.0];
+pub const SIZE: [f32; 2] = [1180.0, 760.0];
 
 pub struct Rig {
     pub harness: Harness<'static, Gui>,
     pub mock: MockHandle,
     pub dir: PathBuf,
+    /// the folder above `dir` (shown as /home/anna)
+    pub base: PathBuf,
+    /// stands in for the system: what was opened, and a trash folder inside the test tree
+    pub shell: Arc<FakeShell>,
     /// the app's clock, seconds
     pub t: f64,
 }
 
 impl Rig {
     pub fn new(name: &str, dark: bool, opts: MockOptions) -> Rig {
+        Rig::with(name, dark, opts, |_| {})
+    }
+
+    /// `prepare`: make files in the folder before the window first lists it.
+    pub fn with(name: &str, dark: bool, opts: MockOptions, prepare: impl FnOnce(&Path)) -> Rig {
         // the files live in ".../Documents", shown in the window as a home folder
         let base = temp_dir(name);
         let dir = base.join("Documents");
         std::fs::create_dir_all(&dir).unwrap();
+        prepare(&dir);
         let (backend, mock) = MockBackend::new(opts);
-        let mut app = App::new(move || -> Box<dyn CodecBackend> { Box::new(backend) }, ConfigStore::in_memory());
-        app.path_alias.push((base, "/home/anna".to_string()));
+        let mut app = App::new(move || -> Box<dyn CodecBackend> { Box::new(backend.clone()) }, ConfigStore::in_memory());
+        app.path_alias.push((base.clone(), "/home/anna".to_string()));
         if let Some(model) = std::env::var_os("TURBONACRITH_MODEL_DIR") {
             app.path_alias.push((PathBuf::from(model), "/home/anna/.cache/turbonacrith/smollm2-135m".to_string()));
         }
+        // never the real trash, never a real program: everything stays in the test tree
+        let shell = Arc::new(FakeShell::new(Some(base.join(".trash"))));
+        app.shell = shell.clone();
         app.config.theme = if dark { ThemeChoice::Dark } else { ThemeChoice::Light };
+        app.start_at(&dir);
         let mut gui = Gui::new(app);
         gui.manual_clock = true;
         let harness = Harness::builder().with_size(SIZE).with_pixels_per_point(1.0).with_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light }).wgpu().build_eframe(move |_cc| gui);
-        let mut rig = Rig { harness, mock, dir, t: 100.0 };
+        let mut rig = Rig { harness, mock, dir, base, shell, t: 100.0 };
         rig.until("devices", |app| app.devices_known);
+        rig.until("the folder", |app| app.explorer.ready && app.explorer.loading.is_none());
         rig
+    }
+
+    /// Select exactly these names in the list (as clicks with Ctrl would).
+    pub fn select(&mut self, names: &[&str]) {
+        let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+        self.app().explorer.select_names(&names);
+        assert_eq!(self.app().explorer.selected_count(), names.len(), "all of {names:?} in the list");
+    }
+
+    /// The view row of a name.
+    pub fn row(&mut self, name: &str) -> usize {
+        let e = &self.app().explorer;
+        let i = e.find_name(name).unwrap_or_else(|| panic!("{name} is not in the list"));
+        e.row_of(i).expect("shown")
+    }
+
+    /// The names the list shows, in order.
+    pub fn names(&mut self) -> Vec<String> {
+        let e = &self.app().explorer;
+        e.view.iter().map(|&i| e.items[i].name.clone()).collect()
+    }
+
+    /// Wait until the list shows its new place.
+    pub fn settle(&mut self) {
+        self.until("the list", |app| app.explorer.loading.is_none());
+        self.frames(2);
     }
 
     pub fn app(&mut self) -> &mut App {
@@ -69,7 +112,11 @@ impl Rig {
             if done(self.app()) {
                 return;
             }
-            assert!(start.elapsed() < Duration::from_secs(20), "timed out waiting for: {what}");
+            if start.elapsed() > Duration::from_secs(20) {
+                let app = self.app();
+                let jobs: Vec<String> = app.queue.jobs.iter().map(|j| format!("{} {:?} {:?}", j.name, j.spec.op, j.state)).collect();
+                panic!("timed out waiting for: {what}\njobs: {jobs:#?}\ndialog: {:?}\nlocation: {:?}\nnotice: {:?}", app.dialog, app.explorer.location, app.notice);
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -116,7 +163,8 @@ impl Rig {
         p
     }
 
-    /// A stand-in `.tnc` file as the simulated backend writes them.
+    /// A stand-in `.tnc` file as the simulated backend writes them (without stored data:
+    /// it extracts as filler).
     pub fn mock_tnc(&self, name: &str, original: u64, stored: usize, entries: &[(&str, u64)]) -> PathBuf {
         let p = self.dir.join(name);
         let list: Vec<serde_json::Value> = entries.iter().map(|(path, size)| serde_json::json!([if path.ends_with('/') { "d" } else { "f" }, path.trim_end_matches('/'), size, 1_796_000_000i64])).collect();
@@ -125,10 +173,6 @@ impl Rig {
         data.resize(stored.max(data.len()), b'.');
         std::fs::write(&p, data).unwrap();
         p
-    }
-
-    pub fn id_of(&mut self, path: &Path) -> u64 {
-        self.app().files.iter().find(|f| f.path == path).expect("in the list").id
     }
 }
 

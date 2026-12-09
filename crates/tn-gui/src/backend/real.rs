@@ -101,7 +101,7 @@ impl RealBackend {
         // no settings of our own beyond the stream count: a file made here is byte-identical
         // to one made by the command-line tool with the same input and settings
         let params = Params { max_streams: spec.streams.max(1), ..Default::default() };
-        let write = WriteOptions { overwrite: spec.overwrite, verify: spec.verify, ..Default::default() };
+        let write = WriteOptions { overwrite: spec.overwrite, verify: spec.verify, no_metadata: spec.no_metadata };
         let provider = self.provider(device_id, spec.model_dir.as_deref());
         provider.set_progress(Some(prog.clone()));
         let mut tap = Tap { inner: provider, live, decoding: false };
@@ -147,21 +147,37 @@ impl RealBackend {
         provider.set_progress(Some(prog.clone()));
         let mut tap = Tap { inner: provider, live, decoding: true };
         let (mut files, mut skipped) = (1u64, Vec::new());
-        let st = if archive {
+        let st = if spec.op == Op::Test {
+            // decode everything, write nothing
+            let st = tn_codec::test_file(input, &DecodeOptions::default(), &mut tap, &prog).map_err(err)?;
+            files = idx.trailer.entries.as_ref().map(|e| e.iter().filter(|e| e.kind == container::EntryKind::File).count() as u64).unwrap_or(1);
+            st
+        } else if archive {
             // into a folder; on an error or a cancel the codec removes whatever it created
-            let xopts = tn_codec::archive::ExtractOptions { overwrite: spec.overwrite, ..Default::default() };
-            let (st, report) = tn_codec::extract_archive(input, &spec.output, xopts, &DecodeOptions::default(), &mut tap, &prog).map_err(err)?;
+            let xopts = tn_codec::archive::ExtractOptions { overwrite: spec.overwrite, rename_existing: spec.rename_existing, ..Default::default() };
+            let (st, report) = if spec.select.is_empty() && spec.base.is_empty() {
+                tn_codec::extract_archive(input, &spec.output, xopts, &DecodeOptions::default(), &mut tap, &prog).map_err(err)?
+            } else {
+                // only the blocks that hold the chosen files are decoded
+                tn_codec::extract_archive_selected(input, &spec.output, &spec.select, &spec.base, xopts, &DecodeOptions::default(), &mut tap, &prog).map_err(err)?
+            };
             files = report.files;
             skipped = report.skipped;
+            skipped.extend(report.renamed.iter().map(|(e, p)| format!("{e}: saved as {} (the name was taken)", p.display())));
             live.set_phase(Phase::Finishing);
             st
         } else {
+            if let Some(dir) = spec.output.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display())).map_err(err)?;
+            }
             // written as `<name>.part` and renamed when complete, by the codec
             let st = tn_codec::decompress_file(input, &spec.output, spec.overwrite, &DecodeOptions::default(), &mut tap, &prog).map_err(err)?;
             live.set_phase(Phase::Finishing);
             st
         };
         let s = prog.snapshot();
+        let total = idx.trailer.original_size;
+        let text_bytes = if total > 0 && st.original < total { (text_bytes as u128 * st.original as u128 / total as u128) as u64 } else { text_bytes };
         Ok(JobSummary {
             output: spec.result.clone(),
             original_bytes: st.original,
@@ -294,8 +310,17 @@ impl ModelProvider for Tap<'_> {
     }
 }
 
-/// Read the header and the structure of a `.tnc` file.
+/// Read the header and the structure of a `.tnc` file, every payload checksum included.
 pub fn inspect_tnc(path: &Path) -> Result<TncInfo, UserError> {
+    read_tnc(path, true)
+}
+
+/// Header, block list and file table only (no payload is read): for browsing inside.
+pub fn list_tnc(path: &Path) -> Result<TncInfo, UserError> {
+    read_tnc(path, false)
+}
+
+fn read_tnc(path: &Path, verify_payloads: bool) -> Result<TncInfo, UserError> {
     let err = |e: anyhow::Error| UserError::from_anyhow(&e, false);
     let f = std::fs::File::open(path).with_context(|| format!("cannot open {}", path.display())).map_err(err)?;
     let file_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -318,6 +343,7 @@ pub fn inspect_tnc(path: &Path) -> Result<TncInfo, UserError> {
         max_streams_bound: h.max_streams,
         creator: h.creator.clone(),
         archive: h.content_kind == container::CONTENT_ARCHIVE,
+        original_bytes: None,
         entries: Vec::new(),
         body: None,
         problem: None,
@@ -337,9 +363,10 @@ pub fn inspect_tnc(path: &Path) -> Result<TncInfo, UserError> {
             })
             .collect()
     };
-    match tn_codec::inspect_file(path, true) {
+    match tn_codec::inspect_file(path, verify_payloads) {
         Ok(idx) => {
             let t = &idx.trailer;
+            info.original_bytes = Some(t.original_size);
             info.entries = t.entries.as_deref().map(table).unwrap_or_default();
             let (mut text, mut bin, mut text_stored, mut bin_stored) = (0u64, 0u64, 0u64, 0u64);
             for b in &idx.blocks {
@@ -359,13 +386,14 @@ pub fn inspect_tnc(path: &Path) -> Result<TncInfo, UserError> {
                 binary_stored_bytes: bin_stored,
                 checksum_name: if t.checksum_alg == container::CHECKSUM_BLAKE3_256 { "BLAKE3".to_string() } else { format!("checksum {}", t.checksum_alg) },
                 checksum_hex: hex(&t.checksum),
-                payload_checksums_ok: true,
+                payload_checksums_ok: verify_payloads,
             });
         }
         Err(e) => {
             // a damaged archive may still have a readable file table at its end
             if let Ok((_, t)) = tn_codec::files::read_ends(path) {
                 info.entries = t.entries.as_deref().map(table).unwrap_or_default();
+                info.original_bytes = Some(t.original_size);
             }
             info.problem = Some(UserError::from_anyhow(&e, false));
         }
@@ -414,12 +442,12 @@ impl CodecBackend for RealBackend {
         live.set_phase(Phase::Preparing);
         self.guarded(|me| match spec.op {
             Op::Compress => me.compress(spec, live, dev, &id),
-            Op::Extract => me.extract(spec, live, dev, &id),
+            Op::Extract | Op::Test => me.extract(spec, live, dev, &id),
         })
     }
 
     fn tools(&self) -> Tools {
-        Tools { inspect: Arc::new(inspect_tnc), model_status: Arc::new(model_status) }
+        Tools { inspect: Arc::new(inspect_tnc), list: Arc::new(list_tnc), model_status: Arc::new(model_status) }
     }
 }
 

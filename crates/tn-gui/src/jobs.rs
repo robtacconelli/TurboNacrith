@@ -17,6 +17,17 @@ pub enum JobState {
     Cancelled,
 }
 
+/// What happens when a job has finished well.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct After {
+    /// when the list shows this folder, refresh it and select these names
+    pub select_in: Option<(std::path::PathBuf, Vec<String>)>,
+    /// open this in the system (the destination folder, or a file extracted to look at it)
+    pub open: Option<std::path::PathBuf>,
+    /// extracted only to look at it (a temporary folder)
+    pub view: bool,
+}
+
 pub struct Job {
     pub id: u64,
     /// the rows of the file list this job belongs to (several for an archive)
@@ -36,6 +47,7 @@ pub struct Job {
     pub ended_at: Option<f64>,
     /// what was promised before the start, seconds
     pub estimate_secs: Option<f64>,
+    pub after: After,
 }
 
 impl Job {
@@ -85,6 +97,7 @@ impl Job {
                     (Op::Compress, true) => "Step 1 of 2: Compressing".to_string(),
                     (Op::Compress, false) => "Compressing".to_string(),
                     (Op::Extract, _) => "Extracting".to_string(),
+                    (Op::Test, _) => "Testing: extracting without saving anything".to_string(),
                 },
                 Phase::Verifying => "Step 2 of 2: Double-checking the result".to_string(),
                 Phase::Finishing => "Finishing…".to_string(),
@@ -107,6 +120,8 @@ pub fn done_text(op: Op, s: &JobSummary) -> String {
         ),
         Op::Extract if s.archive => format!("Extracted {} ({}) in {} — verified, identical to the originals", files_words(s.files), fmt::size(s.original_bytes), fmt::clock(secs)),
         Op::Extract => format!("Extracted {} in {} — verified, identical to the original", fmt::size(s.original_bytes), fmt::clock(secs)),
+        Op::Test if s.archive => format!("Tested: complete and undamaged — {} ({}) checked in {}", files_words(s.files), fmt::size(s.original_bytes), fmt::clock(secs)),
+        Op::Test => format!("Tested: complete and undamaged — {} checked in {}", fmt::size(s.original_bytes), fmt::clock(secs)),
     }
 }
 
@@ -126,7 +141,8 @@ pub fn done_status(op: Op, s: &JobSummary) -> String {
         Op::Extract => {
             let _ = name;
             "Done — extracted".to_string()
-        },
+        }
+        Op::Test => "Done — undamaged".to_string(),
     }
 }
 
@@ -142,12 +158,21 @@ impl JobQueue {
     }
 
     /// Add a job at the end of the queue. The spec's id is assigned here.
-    pub fn push(&mut self, file_ids: &[u64], name: &str, input_bytes: u64, mut spec: JobSpec, estimate_secs: Option<f64>) -> u64 {
+    pub fn push(&mut self, file_ids: &[u64], name: &str, input_bytes: u64, spec: JobSpec, estimate_secs: Option<f64>) -> u64 {
+        let id = self.push_after(name, input_bytes, spec, estimate_secs, After::default());
+        if let Some(j) = self.jobs.last_mut() {
+            j.file_ids = file_ids.to_vec();
+        }
+        id
+    }
+
+    /// Add a job with what to do once it has finished well.
+    pub fn push_after(&mut self, name: &str, input_bytes: u64, mut spec: JobSpec, estimate_secs: Option<f64>, after: After) -> u64 {
         self.next_id += 1;
         spec.id = self.next_id;
         self.jobs.push(Job {
             id: spec.id,
-            file_ids: file_ids.to_vec(),
+            file_ids: Vec::new(),
             spec,
             name: name.to_string(),
             input_bytes,
@@ -158,6 +183,7 @@ impl JobQueue {
             started_at: None,
             ended_at: None,
             estimate_secs,
+            after,
         });
         self.next_id
     }
@@ -261,7 +287,7 @@ mod tests {
     use crate::errors::ErrorKind;
 
     fn spec(name: &str) -> JobSpec {
-        JobSpec { id: 0, op: Op::Compress, inputs: vec![name.into()], output: format!("{name}.tnc").into(), result: format!("{name}.tnc").into(), archive: false, overwrite: false, device: DeviceChoice::Auto, streams: 32, verify: false, model_dir: None }
+        JobSpec { id: 0, op: Op::Compress, inputs: vec![name.into()], output: format!("{name}.tnc").into(), result: format!("{name}.tnc").into(), archive: false, overwrite: false, device: DeviceChoice::Auto, streams: 32, verify: false, model_dir: None, select: Vec::new(), base: String::new(), rename_existing: false, no_metadata: false }
     }
 
     fn queue3() -> JobQueue {

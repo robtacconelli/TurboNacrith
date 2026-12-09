@@ -15,6 +15,18 @@ pub enum Icon {
     Settings,
     About,
     Drop,
+    Test,
+    Info,
+    Back,
+    Forward,
+    Up,
+    Refresh,
+    Folder,
+    File,
+    Archive,
+    Link,
+    Drive,
+    Places,
 }
 
 /// Colours of the app that do not come from the egui theme.
@@ -113,6 +125,71 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line((0.5, 0.44), (0.5, 0.72));
             p.circle_filled(at(0.5, 0.29), 0.055 * s, color);
         }
+        Icon::Test => {
+            // a magnifier over a tick
+            p.circle_stroke(at(0.42, 0.42), 0.28 * s, st);
+            line((0.62, 0.62), (0.90, 0.90));
+            path(&[(0.28, 0.43), (0.39, 0.54), (0.57, 0.32)]);
+        }
+        Icon::Info => {
+            path(&[(0.22, 0.08), (0.78, 0.08), (0.78, 0.92), (0.22, 0.92), (0.22, 0.08)]);
+            line((0.5, 0.44), (0.5, 0.76));
+            p.circle_filled(at(0.5, 0.28), 0.05 * s, color);
+        }
+        Icon::Back | Icon::Forward | Icon::Up => {
+            let pts: [(f32, f32); 3] = match icon {
+                Icon::Back => [(0.55, 0.22), (0.27, 0.5), (0.55, 0.78)],
+                Icon::Forward => [(0.45, 0.22), (0.73, 0.5), (0.45, 0.78)],
+                _ => [(0.22, 0.55), (0.5, 0.27), (0.78, 0.55)],
+            };
+            path(&pts);
+            match icon {
+                Icon::Back => line((0.29, 0.5), (0.80, 0.5)),
+                Icon::Forward => line((0.20, 0.5), (0.71, 0.5)),
+                _ => line((0.5, 0.29), (0.5, 0.82)),
+            }
+        }
+        Icon::Refresh => {
+            let c = at(0.5, 0.5);
+            let r = 0.30 * s;
+            let pts: Vec<Pos2> = (0..=20).map(|k| {
+                let a = -0.3 + k as f32 * 5.2 / 20.0;
+                pos2(c.x + r * a.cos(), c.y + r * a.sin())
+            }).collect();
+            let end = *pts.first().unwrap();
+            p.line(pts, st);
+            p.line(vec![end + vec2(-0.16 * s, -0.02 * s), end, end + vec2(0.02 * s, -0.17 * s)], st);
+        }
+        Icon::Folder => {
+            p.add(egui::Shape::convex_polygon(vec![at(0.06, 0.86), at(0.06, 0.16), at(0.40, 0.16), at(0.50, 0.28), at(0.94, 0.28), at(0.94, 0.86)], color.gamma_multiply(0.35), st));
+        }
+        Icon::File => {
+            path(&[(0.62, 0.06), (0.20, 0.06), (0.20, 0.94), (0.80, 0.94), (0.80, 0.24), (0.62, 0.06)]);
+            path(&[(0.62, 0.06), (0.62, 0.24), (0.80, 0.24)]);
+        }
+        Icon::Archive => {
+            // a box with a band: a file that holds files
+            p.add(egui::Shape::convex_polygon(vec![at(0.10, 0.20), at(0.90, 0.20), at(0.90, 0.88), at(0.10, 0.88)], color.gamma_multiply(0.22), st));
+            line((0.10, 0.40), (0.90, 0.40));
+            line((0.5, 0.20), (0.5, 0.60));
+            path(&[(0.40, 0.52), (0.40, 0.64), (0.60, 0.64), (0.60, 0.52)]);
+        }
+        Icon::Link => {
+            path(&[(0.62, 0.06), (0.20, 0.06), (0.20, 0.94), (0.80, 0.94), (0.80, 0.24), (0.62, 0.06)]);
+            path(&[(0.36, 0.76), (0.36, 0.52), (0.62, 0.52)]);
+            path(&[(0.52, 0.42), (0.62, 0.52), (0.52, 0.62)]);
+        }
+        Icon::Drive => {
+            path(&[(0.08, 0.34), (0.92, 0.34), (0.92, 0.74), (0.08, 0.74), (0.08, 0.34)]);
+            p.circle_filled(at(0.78, 0.54), 0.05 * s, color);
+            line((0.18, 0.54), (0.50, 0.54));
+        }
+        Icon::Places => {
+            // a house
+            path(&[(0.10, 0.50), (0.5, 0.14), (0.90, 0.50)]);
+            path(&[(0.22, 0.40), (0.22, 0.88), (0.78, 0.88), (0.78, 0.40)]);
+            path(&[(0.42, 0.88), (0.42, 0.62), (0.58, 0.62), (0.58, 0.88)]);
+        }
         Icon::Drop => {
             // a tray with an arrow dropping in, wider than the toolbar icon
             line((0.5, 0.04), (0.5, 0.52));
@@ -122,7 +199,7 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
     }
 }
 
-pub const TOOL_SIZE: Vec2 = vec2(92.0, 66.0);
+pub const TOOL_SIZE: Vec2 = vec2(74.0, 56.0);
 
 /// A large toolbar button: icon above, label below.
 pub fn tool_button(ui: &mut Ui, icon: Icon, label: &str, enabled: bool, primary: bool) -> Response {
@@ -145,10 +222,10 @@ pub fn tool_button(ui: &mut Ui, icon: Icon, label: &str, enabled: bool, primary:
         if resp.has_focus() {
             p.rect_stroke(rect, CornerRadius::same(8), v.selection.stroke, StrokeKind::Inside);
         }
-        let icon_rect = Rect::from_center_size(pos2(rect.center().x, rect.top() + 25.0), vec2(28.0, 28.0));
+        let icon_rect = Rect::from_center_size(pos2(rect.center().x, rect.top() + 21.0), vec2(24.0, 24.0));
         let icon_color = if enabled && primary { palette.accent } else { fg };
         paint_icon(p, icon_rect, icon, icon_color);
-        p.text(pos2(rect.center().x, rect.bottom() - 14.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(13.5), fg);
+        p.text(pos2(rect.center().x, rect.bottom() - 11.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(13.0), fg);
     }
     resp
 }
@@ -242,4 +319,26 @@ pub fn chip(ui: &mut Ui, text: &str, color: Color32) {
     p.rect_filled(rect, CornerRadius::same((size.y / 2.0) as u8), color.gamma_multiply(0.14));
     p.rect_stroke(rect, CornerRadius::same((size.y / 2.0) as u8), Stroke::new(1.0, color.gamma_multiply(0.6)), StrokeKind::Inside);
     p.galley(rect.center() - galley.size() / 2.0, galley, color);
+}
+
+/// A small square button with an icon (the navigation bar).
+pub fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, enabled: bool) -> Response {
+    let size = vec2(30.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, tip));
+    if ui.is_rect_visible(rect) {
+        let v = ui.visuals();
+        let (bg, fg) = if !enabled {
+            (Color32::TRANSPARENT, v.weak_text_color().gamma_multiply(0.6))
+        } else if resp.is_pointer_button_down_on() {
+            (v.widgets.active.weak_bg_fill, v.strong_text_color())
+        } else if resp.hovered() || resp.has_focus() {
+            (v.widgets.hovered.weak_bg_fill, v.strong_text_color())
+        } else {
+            (Color32::TRANSPARENT, v.text_color())
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+        paint_icon(ui.painter(), Rect::from_center_size(rect.center(), vec2(18.0, 18.0)), icon, fg);
+    }
+    resp.on_hover_text(tip)
 }

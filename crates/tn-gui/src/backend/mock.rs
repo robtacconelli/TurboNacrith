@@ -11,7 +11,8 @@ use super::{Calibration, CodecBackend, EntryInfo, EntryType, JobSpec, JobSummary
 use crate::device::{self, DeviceChoice, DeviceInfo, DeviceKind};
 use crate::errors::UserError;
 use crate::estimate::{self, BYTES_PER_TOKEN};
-use std::io::{Read, Write};
+use tn_codec::container::{self, EntryKind};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,11 +38,14 @@ pub struct MockOptions {
     pub model_installed: bool,
     /// graphics cards step at most this many streams together (as when memory is short)
     pub streams_limit: Option<u64>,
+    /// measuring a device whose name contains this never comes back and ignores Cancel
+    /// (an engine creation stuck inside a graphics driver), until `MockHandle::release`
+    pub hang_on: Option<String>,
 }
 
 impl Default for MockOptions {
     fn default() -> Self {
-        MockOptions { text_bps: 6000.0, setup: Duration::from_millis(1500), tick: Duration::from_millis(50), ratio: 0.116, devices: demo_devices(), manual: false, model_installed: true, streams_limit: None }
+        MockOptions { text_bps: 6000.0, setup: Duration::from_millis(1500), tick: Duration::from_millis(50), ratio: 0.116, devices: demo_devices(), manual: false, model_installed: true, streams_limit: None, hang_on: None }
     }
 }
 
@@ -95,6 +99,9 @@ struct Shared {
     started: AtomicU64,
     finished: AtomicU64,
     model_installed: AtomicBool,
+    /// measurements that got stuck (`hang_on`), and the switch that lets them go
+    hung: AtomicU64,
+    release: AtomicBool,
 }
 
 /// Remote control of a [`MockBackend`] that lives on the worker thread.
@@ -120,14 +127,31 @@ impl MockHandle {
     pub fn jobs_finished(&self) -> u64 {
         self.0.finished.load(Ordering::SeqCst)
     }
+    /// Measurements stuck so far (`MockOptions::hang_on`).
+    pub fn hung(&self) -> u64 {
+        self.0.hung.load(Ordering::SeqCst)
+    }
+    /// Let stuck measurements end (with an error).
+    pub fn release(&self) {
+        self.0.release.store(true, Ordering::SeqCst);
+    }
     pub fn set_model_installed(&self, yes: bool) {
         self.0.model_installed.store(yes, Ordering::SeqCst);
     }
 }
 
+#[derive(Clone)]
 pub struct MockBackend {
     opts: MockOptions,
     shared: Arc<Shared>,
+}
+
+/// What a stand-in `.tnc` file holds.
+struct Stored {
+    header: MockHeader,
+    /// the original bytes (files written by this version of the simulation; older stand-ins
+    /// and hand-made ones have none, and extract as filler text)
+    data: Option<Vec<u8>>,
 }
 
 impl MockBackend {
@@ -213,8 +237,12 @@ impl MockBackend {
         live.set_phase(Phase::Preparing);
         let t_setup = Instant::now();
         let open_err = |e: std::io::Error, p: &Path| UserError::from_anyhow(&anyhow::Error::from(e).context(format!("cannot open {}", p.display())), false);
+        let io = |e: std::io::Error| UserError::from_anyhow(&anyhow::Error::from(e).context("writing the output"), false);
         let input_len = std::fs::metadata(spec.input()).map_err(|e| open_err(e, spec.input()))?.len();
         let mut entries: Vec<EntryInfo> = Vec::new();
+        let mut content: Vec<u8> = Vec::new();
+        let mut stored: Option<Stored> = None;
+        // (bytes to work through, share of text, streams)
         let (original, text_fraction, streams) = match spec.op {
             Op::Compress => {
                 let (mut bytes, mut text) = (0u64, 0f64);
@@ -223,10 +251,9 @@ impl MockBackend {
                     let top = input.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                     if md.is_dir() {
                         let scan = crate::files::scan(input);
-                        bytes += scan.size;
                         text += scan.size as f64 * scan.text_fraction as f64;
                         entries.push(EntryInfo { kind: EntryType::Folder, path: top.clone(), size: 0, modified_unix: mtime(&md) });
-                        for f in crate::files::expand(std::slice::from_ref(input)).0.iter().take(2000) {
+                        for f in crate::files::expand(std::slice::from_ref(input)).0.iter() {
                             let rel = f.strip_prefix(input).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
                             // every folder on the way is an entry of its own, as in a real archive
                             let parts: Vec<&str> = rel.split('/').collect();
@@ -236,37 +263,63 @@ impl MockBackend {
                                     entries.push(EntryInfo { kind: EntryType::Folder, path: dir, size: 0, modified_unix: mtime(&md) });
                                 }
                             }
+                            let data = std::fs::read(f).map_err(|e| open_err(e, f))?;
                             let fmd = std::fs::metadata(f).ok();
-                            entries.push(EntryInfo { kind: EntryType::File, path: format!("{top}/{rel}"), size: fmd.as_ref().map(|m| m.len()).unwrap_or(0), modified_unix: fmd.as_ref().and_then(mtime) });
+                            entries.push(EntryInfo { kind: EntryType::File, path: format!("{top}/{rel}"), size: data.len() as u64, modified_unix: if spec.no_metadata { None } else { fmd.as_ref().and_then(mtime) } });
+                            bytes += data.len() as u64;
+                            content.extend_from_slice(&data);
                         }
                     } else {
+                        let data = std::fs::read(input).map_err(|e| open_err(e, input))?;
                         let tf = crate::files::scan(input).text_fraction as f64;
-                        bytes += md.len();
-                        text += md.len() as f64 * tf;
-                        entries.push(EntryInfo { kind: EntryType::File, path: top, size: md.len(), modified_unix: mtime(&md) });
+                        bytes += data.len() as u64;
+                        text += data.len() as f64 * tf;
+                        entries.push(EntryInfo { kind: EntryType::File, path: top, size: data.len() as u64, modified_unix: if spec.no_metadata { None } else { mtime(&md) } });
+                        content.extend_from_slice(&data);
                     }
                 }
                 let tf = if bytes > 0 { text / bytes as f64 } else { 0.0 };
                 (bytes, tf, estimate::expected_streams(text as u64, spec.streams))
             }
-            Op::Extract => {
-                let h = read_mock_header(spec.input())?;
-                entries = h.entries;
-                (h.original, h.text_fraction, h.streams)
+            Op::Extract | Op::Test => {
+                let st = read_mock(spec.input())?;
+                entries = st.header.entries.clone();
+                let h = (st.header.original, st.header.text_fraction, st.header.streams);
+                stored = Some(st);
+                h
             }
         };
         let archive = match spec.op {
             Op::Compress => spec.archive,
-            Op::Extract => !entries.is_empty(),
+            Op::Extract | Op::Test => !entries.is_empty(),
         };
-        let files = if archive { entries.iter().filter(|e| e.kind == EntryType::File).count() as u64 } else { 1 };
-        // an archive is extracted into a folder; nothing in it may exist unless replacing was chosen
+        // extraction of an archive: what is chosen, where it goes, and that nothing is in the way
         let into_folder = spec.op == Op::Extract && archive;
-        if into_folder && !spec.overwrite {
-            if let Some(e) = entries.iter().find(|e| e.kind != EntryType::Folder && spec.output.join(&e.path).exists()) {
-                return Err(UserError::output_exists(&spec.output.join(&e.path)));
+        let mut plan: Vec<(container::Entry, std::ops::Range<u64>, PathBuf)> = Vec::new();
+        let mut work_bytes = original;
+        let mut renamed = 0usize;
+        if into_folder {
+            let table = as_table(&entries);
+            let sel = tn_codec::archive::select_entries(&table, &spec.select, &spec.base).map_err(|e| UserError::from_anyhow(&e, false))?;
+            let mut ranges = sel.ranges.iter();
+            let mut promised: Vec<PathBuf> = Vec::new();
+            for e in sel.entries {
+                let r = if e.kind == EntryKind::File && e.size > 0 { ranges.next().cloned().unwrap_or(0..0) } else { 0..0 };
+                let mut target = spec.output.join(&e.path);
+                if e.kind == EntryKind::File && std::fs::symlink_metadata(&target).is_ok() {
+                    if spec.rename_existing && !spec.overwrite {
+                        target = tn_codec::archive::free_name(&target, &|p| promised.iter().any(|q| q == p));
+                        renamed += 1;
+                    } else if !spec.overwrite {
+                        return Err(UserError::output_exists(&target));
+                    }
+                }
+                promised.push(target.clone());
+                plan.push((e, r, target));
             }
+            work_bytes = plan.iter().map(|(_, r, _)| r.end - r.start).sum();
         }
+        let files = if archive { if into_folder { plan.iter().filter(|p| p.0.kind == EntryKind::File).count() as u64 } else { entries.iter().filter(|e| e.kind == EntryType::File).count() as u64 } } else { 1 };
         if !self.opts.manual && !self.shared.model_installed.load(Ordering::SeqCst) {
             live.set_phase(Phase::Downloading);
             let total = 271_165_812u64;
@@ -276,7 +329,16 @@ impl MockBackend {
             }
             self.shared.model_installed.store(true, Ordering::SeqCst);
         }
-        let mut out = if into_folder { None } else { Some(PartFile::create(&spec.output, spec.overwrite)?) };
+        let mut out = match spec.op {
+            Op::Compress => Some(PartFile::create(&spec.output, spec.overwrite)?),
+            Op::Extract if !into_folder => {
+                if let Some(dir) = spec.output.parent() {
+                    std::fs::create_dir_all(dir).map_err(io)?;
+                }
+                Some(PartFile::create(&spec.output, spec.overwrite)?)
+            }
+            _ => None,
+        };
         live.set_phase(Phase::LoadingModel);
         self.wait(self.opts.setup, live)?;
         live.set_engine(&format!("simulated {}", dev.label()));
@@ -284,19 +346,21 @@ impl MockBackend {
             Some(limit) if dev.kind.is_gpu() && streams > limit => live.set_streams_reduced(streams, limit),
             _ => live.set_streams(streams),
         }
-        if archive {
+        if into_folder {
+            live.set_entries(plan.iter().filter(|p| p.0.kind == EntryKind::File).map(|p| (p.1.end - p.1.start, p.0.path.clone())).collect());
+        } else if archive {
             live.set_entries(entries.iter().filter(|e| e.kind == EntryType::File).map(|e| (e.size, e.path.clone())).collect());
         }
         live.set_device_mem(if dev.kind.is_gpu() { 130_000_000 + streams * 25_100_000 + 300_000_000 } else { 0 });
         let setup_secs = t_setup.elapsed().as_secs_f64();
 
-        let text_bytes = (original as f64 * text_fraction) as u64;
+        let text_bytes = (work_bytes as f64 * text_fraction) as u64;
         let bps = match spec.op {
             Op::Compress => self.bps(&dev),
-            Op::Extract => self.bps(&dev) * estimate::extract_factor(streams, dev.kind.is_gpu()),
+            Op::Extract | Op::Test => self.bps(&dev) * estimate::extract_factor(streams, dev.kind.is_gpu()),
         };
         let t_work = Instant::now();
-        let (model_secs, coder_secs, _host) = self.work(original.max(1), text_bytes, bps, live, Phase::Working)?;
+        let (model_secs, coder_secs, _host) = self.work(work_bytes.max(1), text_bytes, bps, live, Phase::Working)?;
         let work_secs = t_work.elapsed().as_secs_f64();
 
         let mut verify_secs = 0.0;
@@ -307,50 +371,60 @@ impl MockBackend {
         }
 
         live.set_phase(Phase::Finishing);
-        let io = |e: std::io::Error| UserError::from_anyhow(&anyhow::Error::from(e).context("writing the output"), false);
         let compressed = match (spec.op, out.as_mut()) {
             (Op::Compress, Some(out)) => {
                 // text shrinks a lot; other data (photos, archives) hardly at all
                 let body = ((text_bytes as f64 * self.opts.ratio + (original - text_bytes) as f64 * BINARY_RATIO) as u64).max(16);
                 let list: Vec<serde_json::Value> = if archive { entries.iter().map(|e| serde_json::json!([if e.kind == EntryType::Folder { "d" } else { "f" }, e.path, e.size, e.modified_unix])).collect() } else { Vec::new() };
-                let header = format!("{}\n", serde_json::json!({"original": original, "text_fraction": text_fraction, "streams": streams, "entries": list}));
+                let (method, packed) = tn_codec::blob::pack(&content, 1);
+                let header = format!("{}\n", serde_json::json!({"original": original, "text_fraction": text_fraction, "streams": streams, "entries": list, "data": {"method": method, "raw": content.len(), "len": packed.len(), "xxh3": format!("{:016x}", container::xxh3(&content))}}));
                 let w = out.writer();
                 w.write_all(MOCK_MAGIC).map_err(io)?;
                 w.write_all(header.as_bytes()).map_err(io)?;
-                write_filler(w, body.saturating_sub((MOCK_MAGIC.len() + header.len()) as u64)).map_err(io)?;
-                body.max((MOCK_MAGIC.len() + header.len()) as u64)
+                w.write_all(&packed).map_err(io)?;
+                let used = (MOCK_MAGIC.len() + header.len() + packed.len()) as u64;
+                write_filler(w, body.saturating_sub(used)).map_err(io)?;
+                body.max(used)
             }
             (Op::Extract, Some(out)) => {
-                write_filler(out.writer(), original).map_err(io)?;
+                match stored.as_ref().and_then(|s| s.data.as_ref()) {
+                    Some(d) => out.writer().write_all(d).map_err(io)?,
+                    None => write_filler(out.writer(), original).map_err(io)?,
+                }
                 input_len
             }
-            (_, None) => {
+            (Op::Extract, None) => {
                 std::fs::create_dir_all(&spec.output).map_err(io)?;
-                for e in &entries {
-                    let p = spec.output.join(&e.path);
-                    if e.kind == EntryType::Folder {
-                        std::fs::create_dir_all(&p).map_err(io)?;
-                    } else {
+                let data = stored.as_ref().and_then(|s| s.data.as_ref());
+                for (e, r, p) in &plan {
+                    if e.kind == EntryKind::Dir {
+                        std::fs::create_dir_all(p).map_err(io)?;
+                    } else if e.kind == EntryKind::File {
                         if let Some(dir) = p.parent() {
                             std::fs::create_dir_all(dir).map_err(io)?;
                         }
-                        let mut f = std::fs::File::create(&p).map_err(io)?;
-                        write_filler(&mut f, e.size).map_err(io)?;
+                        let mut f = std::fs::File::create(p).map_err(io)?;
+                        match data {
+                            Some(d) => f.write_all(&d[r.start as usize..r.end as usize]).map_err(io)?,
+                            None => write_filler(&mut f, e.size).map_err(io)?,
+                        }
                     }
                 }
                 input_len
             }
+            _ => input_len,
         };
         if let Some(out) = out {
             out.commit().map_err(io)?;
         }
+        let _ = renamed;
         Ok(JobSummary {
             output: spec.result.clone(),
-            original_bytes: original,
+            original_bytes: work_bytes,
             compressed_bytes: compressed,
             tokens: (text_bytes as f64 / BYTES_PER_TOKEN) as u64,
             text_bytes,
-            binary_bytes: original - text_bytes,
+            binary_bytes: work_bytes - text_bytes.min(work_bytes),
             blocks: original.div_ceil(4 << 20).max(1),
             streams: streams as usize,
             setup_secs,
@@ -359,13 +433,31 @@ impl MockBackend {
             model_secs,
             coder_secs,
             engine: format!("simulated {}", dev.label()),
-            verified: spec.op == Op::Extract || spec.verify,
+            verified: spec.op != Op::Compress || spec.verify,
             device: Some(dev),
             archive,
             files,
             skipped: Vec::new(),
         })
     }
+}
+
+/// The simulated file table as the codec's own entries (paths and sizes; enough for
+/// `tn_codec::archive::select_entries`).
+fn as_table(entries: &[EntryInfo]) -> Vec<container::Entry> {
+    entries
+        .iter()
+        .map(|e| container::Entry {
+            kind: match e.kind {
+                EntryType::File => EntryKind::File,
+                EntryType::Folder => EntryKind::Dir,
+                EntryType::Link => EntryKind::Symlink,
+            },
+            path: e.path.clone(),
+            size: if e.kind == EntryType::File { e.size } else { 0 },
+            ..Default::default()
+        })
+        .collect()
 }
 
 fn write_filler(w: &mut impl Write, mut n: u64) -> std::io::Result<()> {
@@ -389,16 +481,24 @@ fn mtime(md: &std::fs::Metadata) -> Option<i64> {
     md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs() as i64)
 }
 
-fn read_mock_header(path: &Path) -> Result<MockHeader, UserError> {
-    let mut f = std::fs::File::open(path).map_err(|e| UserError::from_anyhow(&anyhow::Error::from(e).context(format!("cannot open {}", path.display())), false))?;
-    let mut buf = Vec::new();
-    let _ = std::io::Read::by_ref(&mut f).take(4 << 20).read_to_end(&mut buf);
+fn read_mock_header(path: &Path, check: bool) -> Result<MockHeader, UserError> {
+    read_mock_checked(path, check).map(|s| s.header)
+}
+
+fn read_mock(path: &Path) -> Result<Stored, UserError> {
+    read_mock_checked(path, true)
+}
+
+/// `check`: unpack the stored bytes and compare their checksum (else the header only, as
+/// browsing reads a real file).
+fn read_mock_checked(path: &Path, check: bool) -> Result<Stored, UserError> {
+    let buf = std::fs::read(path).map_err(|e| UserError::from_anyhow(&anyhow::Error::from(e).context(format!("cannot open {}", path.display())), false))?;
     if !buf.starts_with(MOCK_MAGIC) {
         return Err(UserError::from_format(&tn_codec::FormatError::BadMagic));
     }
     let rest = &buf[MOCK_MAGIC.len()..];
-    let line = rest.split(|&b| b == b'\n').next().unwrap_or(&[]);
-    let v: serde_json::Value = serde_json::from_slice(line).map_err(|_| UserError::from_format(&tn_codec::FormatError::Corrupt("header checksum mismatch".into())))?;
+    let nl = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+    let v: serde_json::Value = serde_json::from_slice(&rest[..nl]).map_err(|_| UserError::from_format(&tn_codec::FormatError::Corrupt("header checksum mismatch".into())))?;
     let entries = v["entries"]
         .as_array()
         .map(|a| {
@@ -407,14 +507,47 @@ fn read_mock_header(path: &Path) -> Result<MockHeader, UserError> {
                 .collect()
         })
         .unwrap_or_default();
-    Ok(MockHeader { original: v["original"].as_u64().unwrap_or(0), text_fraction: v["text_fraction"].as_f64().unwrap_or(1.0), streams: v["streams"].as_u64().unwrap_or(1), entries })
+    let header = MockHeader { original: v["original"].as_u64().unwrap_or(0), text_fraction: v["text_fraction"].as_f64().unwrap_or(1.0), streams: v["streams"].as_u64().unwrap_or(1), entries };
+    let data = match v.get("data") {
+        Some(d) if d.is_object() && check => {
+            let len = d["len"].as_u64().unwrap_or(0) as usize;
+            let body = rest.get(nl + 1..nl + 1 + len).ok_or_else(|| UserError::from_format(&tn_codec::FormatError::Truncated("the file ends inside block 0".into())))?;
+            let damaged = || UserError::from_format(&tn_codec::FormatError::Corrupt("block 0 (original bytes 0..1): payload checksum mismatch".into()));
+            let raw = tn_codec::blob::unpack(d["method"].as_u64().unwrap_or(0), body, d["raw"].as_u64().unwrap_or(0) as usize).map_err(|_| damaged())?;
+            if format!("{:016x}", container::xxh3(&raw)) != d["xxh3"].as_str().unwrap_or("") {
+                return Err(damaged());
+            }
+            Some(raw)
+        }
+        _ => None,
+    };
+    Ok(Stored { header, data })
 }
 
+/// Header and tables (browsing).
+fn mock_list(path: &Path) -> Result<TncInfo, UserError> {
+    mock_info(path, read_mock_header(path, false)?)
+}
+
+/// Everything checked (the Info window): damage is reported in the description, as a real
+/// file's would be.
 fn mock_inspect(path: &Path) -> Result<TncInfo, UserError> {
-    let h = read_mock_header(path)?;
+    let h = read_mock_header(path, false)?;
+    let mut info = mock_info(path, h)?;
+    if let Err(e) = read_mock_header(path, true) {
+        if let Some(b) = info.body.as_mut() {
+            b.payload_checksums_ok = false;
+        }
+        info.problem = Some(e);
+    }
+    Ok(info)
+}
+
+fn mock_info(path: &Path, h: MockHeader) -> Result<TncInfo, UserError> {
     let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let text = (h.original as f64 * h.text_fraction) as u64;
     let mut info = sample_info(path.to_path_buf(), file_bytes, h.original, text, h.streams);
+    info.original_bytes = Some(h.original);
     info.archive = !h.entries.is_empty();
     info.entries = h.entries;
     Ok(info)
@@ -442,6 +575,7 @@ pub fn sample_info(path: PathBuf, file_bytes: u64, original: u64, text_bytes: u6
         max_streams_bound: 32,
         creator: Some("TurboNacrith (simulation)".into()),
         archive: false,
+        original_bytes: Some(original),
         entries: Vec::new(),
         body: Some(TncBody {
             original_bytes: original,
@@ -474,6 +608,14 @@ impl CodecBackend for MockBackend {
         let dev = self.device(device);
         live.set_device(Some(dev.clone()));
         live.set_phase(Phase::LoadingModel);
+        if self.opts.hang_on.as_deref().is_some_and(|h| dev.label().contains(h)) {
+            // stuck in the "driver": deaf to Cancel
+            self.shared.hung.fetch_add(1, Ordering::SeqCst);
+            while !self.shared.release.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            return Err(UserError::other("the simulated driver gave up"));
+        }
         self.wait(self.opts.setup, live)?;
         live.set_phase(Phase::Working);
         if self.opts.manual {
@@ -507,6 +649,7 @@ impl CodecBackend for MockBackend {
         let shared = self.shared.clone();
         Tools {
             inspect: Arc::new(mock_inspect),
+            list: Arc::new(mock_list),
             model_status: Arc::new(move |model_dir: Option<&Path>| {
                 let installed = shared.model_installed.load(Ordering::SeqCst);
                 ModelStatus {
