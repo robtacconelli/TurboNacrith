@@ -1,5 +1,6 @@
 #!/bin/bash
 unset DISPLAY XAUTHORITY
+. /work/rust/env.sh  # TMPDIR, TURBONACRITH_MODEL_DIR (never download into ~/.cache)
 cd "$(dirname "$0")/.."
 A=/work/basalt-smol/Nacrith-GPU/benchmark/alice29.txt
 flock /work/basalt-smol/.tmp/gpu-bench.lock bash -c "

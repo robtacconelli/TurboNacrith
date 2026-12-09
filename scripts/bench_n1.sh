@@ -1,6 +1,7 @@
 #!/bin/bash
 # numerics-1 speed suite, both attention variants, NVIDIA Vulkan then CPU, all under the GPU lock.
 unset DISPLAY XAUTHORITY
+. /work/rust/env.sh  # TMPDIR, TURBONACRITH_MODEL_DIR (never download into ~/.cache)
 cd "$(dirname "$0")/.."
 T=target/release/tn
 A=${ALICE:-/work/basalt-smol/Nacrith-GPU/benchmark/alice29.txt}

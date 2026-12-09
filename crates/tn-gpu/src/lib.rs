@@ -22,10 +22,16 @@ fn maxch() -> usize {
     W_MAX / kernels::att_ch()
 }
 
+/// One wgpu Instance per process, shared by every Gpu: creating many instances (one per device)
+/// made the NVIDIA Vulkan adapter disappear from enumeration after ~15 devices.
 fn instance() -> wgpu::Instance {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    desc.backends = wgpu::Backends::PRIMARY;
-    wgpu::Instance::new(desc)
+    static INST: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+    INST.get_or_init(|| {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        desc.backends = wgpu::Backends::PRIMARY;
+        wgpu::Instance::new(desc)
+    })
+    .clone()
 }
 
 pub fn list_adapters() -> Vec<String> {
