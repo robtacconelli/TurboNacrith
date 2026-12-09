@@ -457,7 +457,7 @@ mod tests {
         }
         let (files, cut) = expand(&[d.join("docs"), d.join("single.txt")]);
         assert!(!cut);
-        let names: Vec<String> = files.iter().map(|p| p.strip_prefix(&d).unwrap().to_string_lossy().to_string()).collect();
+        let names: Vec<String> = files.iter().map(|p| p.strip_prefix(&d).unwrap().to_string_lossy().replace('\\', "/")).collect();
         assert_eq!(names, ["docs/a.txt", "docs/b.txt", "docs/sub/c.txt", "single.txt"]);
     }
 

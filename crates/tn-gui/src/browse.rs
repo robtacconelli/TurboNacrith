@@ -356,11 +356,21 @@ mod tests {
         std::fs::create_dir_all(d.join("Letters")).unwrap();
         std::fs::write(d.join("book.txt"), b"hello world").unwrap();
         std::fs::write(d.join(".secret"), b"x").unwrap();
+        // Windows hides by attribute, not by a leading dot
+        #[cfg(windows)]
+        {
+            let st = std::process::Command::new("attrib").arg("+h").arg(d.join(".secret")).status().unwrap();
+            assert!(st.success());
+        }
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(d.join("Letters"), d.join("to-letters")).unwrap();
             std::os::unix::fs::symlink(&d, d.join("Letters/loop")).unwrap();
             std::os::unix::fs::symlink(d.join("missing"), d.join("broken")).unwrap();
+        }
+        // a name that is not valid UTF-8 (macOS file systems refuse to create one: EILSEQ)
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
             use std::os::unix::ffi::OsStrExt;
             std::fs::write(d.join(std::ffi::OsStr::from_bytes(b"bad-\xff-name.txt")), b"z").unwrap();
         }
@@ -375,8 +385,11 @@ mod tests {
             assert_eq!(get("broken").kind, ItemKind::Link { to_folder: false });
             assert!(get("to-letters").target.as_deref().unwrap().ends_with("Letters"));
             // shown lossily, operated on by the real path
-            let bad = get("bad-\u{fffd}-name.txt");
-            assert!(bad.path.exists() && bad.path.file_name().unwrap().len() == 14);
+            #[cfg(not(target_os = "macos"))]
+            {
+                let bad = get("bad-\u{fffd}-name.txt");
+                assert!(bad.path.exists() && bad.path.file_name().unwrap().len() == 14);
+            }
             // a link back up is just a row: listing never walks into it
             let inner = list_dir(&d.join("Letters")).unwrap();
             assert_eq!(inner[0].kind, ItemKind::Link { to_folder: true });

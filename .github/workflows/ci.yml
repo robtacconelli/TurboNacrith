@@ -40,10 +40,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x86_64, os: ubuntu-22.04 }
-          - { name: windows-x86_64, os: windows-latest }
-          - { name: macos-arm64, os: macos-15 }
-          - { name: macos-x86_64, os: macos-15-intel }
+          - { name: linux-x86_64, os: ubuntu-22.04, gpu: llvmpipe }
+          - { name: windows-x86_64, os: windows-latest, gpu: Microsoft }
+          - { name: macos-arm64, os: macos-15, gpu: Apple }
+          - { name: macos-x86_64, os: macos-15-intel, gpu: Apple }
     defaults:
       run:
         shell: bash
@@ -78,7 +78,7 @@ jobs:
           rustc --version
 
       - name: Tests without the model
-        run: cargo test --workspace --release --locked
+        run: cargo test --workspace --release --locked --no-fail-fast
 
       - name: Model cache
         uses: actions/cache@v4
@@ -103,7 +103,7 @@ jobs:
       - name: Tests with the model
         env:
           TN_GOLDEN_DEVICES: cpu
-        run: cargo test --workspace --release --locked
+        run: cargo test --workspace --release --locked --no-fail-fast
 
       # ---- informative GPU probes: never fail the run ----
       - name: "Probe: adapters"
@@ -131,13 +131,13 @@ jobs:
           "$TN" golden check tests/golden --devices 'gpu#0' 2>&1 | tee "$PROBE/golden-gpu0.log"
           grep -q "all golden files decode and re-encode identically" "$PROBE/golden-gpu0.log"
 
-      - name: "Probe: integer primitives on every adapter"
+      - name: "Probe: integer primitives on the runner's adapter"
         if: always()
         continue-on-error: true
         timeout-minutes: 15
         run: |
           [ "$RUNNER_OS" = Windows ] && export TN_BACKENDS=dx12
-          "$TN" check prims 2>&1 | tee "$PROBE/check-prims.log"
+          "$TN" check prims --gpus "${{ matrix.gpu }}" 2>&1 | tee "$PROBE/check-prims.log"
 
       - name: Summary
         if: always()
