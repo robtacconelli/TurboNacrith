@@ -23,8 +23,24 @@ pub struct Sample {
     pub t: f64,
     pub done_bytes: u64,
     pub tokens: u64,
+    /// seconds inside the model / in the coder / in the rest of the host work
     pub model_secs: f64,
-    pub work_secs: f64,
+    pub coder_secs: f64,
+    pub host_secs: f64,
+}
+
+impl Sample {
+    pub fn work_secs(&self) -> f64 {
+        self.model_secs + self.coder_secs + self.host_secs
+    }
+}
+
+/// Where the working time goes: shares that add up to 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Split {
+    pub model: f32,
+    pub coder: f32,
+    pub host: f32,
 }
 
 /// Smoothed speed of a running job from its recent readings.
@@ -142,18 +158,18 @@ impl RateTracker {
         Some((total_bytes - last.done_bytes) as f64 / rate)
     }
 
-    /// Share of the recent working time spent inside the model, 0..=1.
-    pub fn model_share(&self) -> Option<f32> {
+    /// Where the recent working time went (model / coder / reading and writing).
+    pub fn split(&self) -> Option<Split> {
         let (a, b) = self.span()?;
-        let work = b.work_secs - a.work_secs;
-        if work <= 1e-6 {
-            // no recent reading of the split: fall back to the totals
-            if b.work_secs > 1e-6 {
-                return Some((b.model_secs / b.work_secs).clamp(0.0, 1.0) as f32);
+        let share = |m: f64, c: f64, h: f64| {
+            let total = m + c + h;
+            if total <= 1e-6 {
+                return None;
             }
-            return None;
-        }
-        Some(((b.model_secs - a.model_secs) / work).clamp(0.0, 1.0) as f32)
+            Some(Split { model: (m / total) as f32, coder: (c / total) as f32, host: (h / total) as f32 })
+        };
+        // recent readings first; with no recent change, the totals
+        share(b.model_secs - a.model_secs, b.coder_secs - a.coder_secs, b.host_secs - a.host_secs).or_else(|| share(b.model_secs, b.coder_secs, b.host_secs))
     }
 
     pub fn spark(&self) -> impl ExactSizeIterator<Item = f32> + '_ {
@@ -289,7 +305,7 @@ mod tests {
     }
 
     fn s(t: f64, done: u64) -> Sample {
-        Sample { t, done_bytes: done, tokens: done / 4, model_secs: t * 0.9, work_secs: t }
+        Sample { t, done_bytes: done, tokens: done / 4, model_secs: t * 0.9, coder_secs: t * 0.04, host_secs: t * 0.06 }
     }
 
     #[test]
@@ -307,7 +323,9 @@ mod tests {
         assert!((r.eta_secs(100_000).unwrap() - 90.0).abs() < 1e-6);
         assert_eq!(r.eta_secs(10_000), Some(0.0));
         assert_eq!(r.eta_secs(0), None);
-        assert!((r.model_share().unwrap() - 0.9).abs() < 1e-4);
+        let sp = r.split().unwrap();
+        assert!((sp.model - 0.9).abs() < 1e-4 && (sp.coder - 0.04).abs() < 1e-4 && (sp.host - 0.06).abs() < 1e-4, "{sp:?}");
+        assert!((s(2.0, 0).work_secs() - 2.0).abs() < 1e-9);
     }
 
     #[test]

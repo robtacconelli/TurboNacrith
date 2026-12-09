@@ -1,0 +1,430 @@
+//! A simulated compressor: no model, no GPU, no real compression. It walks through the same
+//! phases, counters and errors as the real one, at a configurable speed, and writes
+//! stand-in files. Used by the UI tests, the screenshots and `--demo`.
+//!
+//! Two modes:
+//! - automatic: progress advances with the wall clock (`MockOptions::text_bps`);
+//! - manual: a test moves the job with [`MockHandle`] (exact fractions, exact timings), which
+//!   makes screenshots of a job "in the middle" reproducible.
+
+use super::{Calibration, CodecBackend, JobSpec, JobSummary, Live, ModelStatus, Op, PartFile, Phase, TncBody, TncInfo, Tools};
+use crate::device::{self, DeviceChoice, DeviceInfo, DeviceKind};
+use crate::errors::UserError;
+use crate::estimate::{self, BYTES_PER_TOKEN};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const MOCK_MAGIC: &[u8] = b"TNMOCK1\n";
+
+#[derive(Clone, Debug)]
+pub struct MockOptions {
+    /// simulated speed on the first GPU, bytes of text per second (the CPU is 5x slower)
+    pub text_bps: f64,
+    /// simulated time to load the model
+    pub setup: Duration,
+    /// how often the simulated job advances
+    pub tick: Duration,
+    /// compressed size / original size of the stand-in output
+    pub ratio: f64,
+    pub devices: Vec<DeviceInfo>,
+    /// jobs wait for [`MockHandle`] instead of the clock
+    pub manual: bool,
+    pub model_installed: bool,
+}
+
+impl Default for MockOptions {
+    fn default() -> Self {
+        MockOptions { text_bps: 6000.0, setup: Duration::from_millis(1500), tick: Duration::from_millis(50), ratio: 0.116, devices: demo_devices(), manual: false, model_installed: true }
+    }
+}
+
+impl MockOptions {
+    /// As fast as possible: for tests that only care about the flow.
+    pub fn instant() -> MockOptions {
+        MockOptions { text_bps: 1e12, setup: Duration::ZERO, tick: Duration::from_millis(1), ..Default::default() }
+    }
+    pub fn manual() -> MockOptions {
+        MockOptions { manual: true, setup: Duration::ZERO, tick: Duration::from_millis(1), ..Default::default() }
+    }
+}
+
+/// The devices of a typical desktop.
+pub fn demo_devices() -> Vec<DeviceInfo> {
+    device::order_devices(
+        vec![
+            DeviceInfo::gpu("NVIDIA GeForce RTX 5060", "Vulkan", DeviceKind::DiscreteGpu, "NVIDIA 580.95.05"),
+            DeviceInfo::gpu("llvmpipe (LLVM 20.1.2, 256 bits)", "Vulkan", DeviceKind::SoftwareGpu, "llvmpipe Mesa 25.0.7"),
+        ],
+        DeviceInfo::cpu(16),
+    )
+}
+
+/// What a test sets while a manual job runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ManualState {
+    pub phase: Phase,
+    /// 0..=1 of the current phase
+    pub fraction: f64,
+    /// seconds inside the model / coder / rest so far
+    pub model_secs: f64,
+    pub coder_secs: f64,
+    pub host_secs: f64,
+    /// download progress (phase `Downloading`)
+    pub download: (u64, u64),
+}
+
+impl Default for ManualState {
+    fn default() -> Self {
+        ManualState { phase: Phase::Preparing, fraction: 0.0, model_secs: 0.0, coder_secs: 0.0, host_secs: 0.0, download: (0, 0) }
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    manual: Mutex<ManualState>,
+    finish: AtomicBool,
+    fail_next: Mutex<Option<UserError>>,
+    /// jobs started / finished (any outcome)
+    started: AtomicU64,
+    finished: AtomicU64,
+    model_installed: AtomicBool,
+}
+
+/// Remote control of a [`MockBackend`] that lives on the worker thread.
+#[derive(Clone)]
+pub struct MockHandle(Arc<Shared>);
+
+impl MockHandle {
+    /// Move the running manual job.
+    pub fn set(&self, state: ManualState) {
+        *self.0.manual.lock().unwrap() = state;
+    }
+    /// Let the running manual job complete successfully.
+    pub fn finish(&self) {
+        self.0.finish.store(true, Ordering::SeqCst);
+    }
+    /// The next job fails with `e` once it is under way.
+    pub fn fail_next(&self, e: UserError) {
+        *self.0.fail_next.lock().unwrap() = Some(e);
+    }
+    pub fn jobs_started(&self) -> u64 {
+        self.0.started.load(Ordering::SeqCst)
+    }
+    pub fn jobs_finished(&self) -> u64 {
+        self.0.finished.load(Ordering::SeqCst)
+    }
+    pub fn set_model_installed(&self, yes: bool) {
+        self.0.model_installed.store(yes, Ordering::SeqCst);
+    }
+}
+
+pub struct MockBackend {
+    opts: MockOptions,
+    shared: Arc<Shared>,
+}
+
+impl MockBackend {
+    pub fn new(opts: MockOptions) -> (MockBackend, MockHandle) {
+        let shared = Arc::new(Shared::default());
+        shared.model_installed.store(opts.model_installed, Ordering::SeqCst);
+        (MockBackend { opts, shared: shared.clone() }, MockHandle(shared))
+    }
+
+    fn device(&self, choice: &DeviceChoice) -> DeviceInfo {
+        device::resolve(choice, &self.opts.devices).cloned().unwrap_or_else(|| DeviceInfo::cpu(1))
+    }
+
+    fn bps(&self, d: &DeviceInfo) -> f64 {
+        match d.kind {
+            DeviceKind::Cpu => self.opts.text_bps / 5.0,
+            DeviceKind::SoftwareGpu => self.opts.text_bps / 20.0,
+            _ => self.opts.text_bps,
+        }
+    }
+
+    /// Sleep in ticks; `Err` as soon as the job is cancelled.
+    fn wait(&self, d: Duration, live: &Live) -> Result<(), UserError> {
+        let end = Instant::now() + d;
+        loop {
+            live.check_cancel()?;
+            let now = Instant::now();
+            if now >= end {
+                return Ok(());
+            }
+            std::thread::sleep(self.opts.tick.min(end - now));
+        }
+    }
+
+    /// The working phase: returns (model, coder, host) seconds.
+    fn work(&self, total: u64, text_bytes: u64, bps: f64, live: &Live, phase: Phase) -> Result<(f64, f64, f64), UserError> {
+        live.set_phase(phase);
+        live.set_progress(0, total, 0);
+        live.set_times(0, 0, 0);
+        if self.opts.manual {
+            loop {
+                live.check_cancel()?;
+                let m = self.shared.manual.lock().unwrap().clone();
+                live.set_phase(m.phase);
+                let done = (total as f64 * m.fraction.clamp(0.0, 1.0)) as u64;
+                live.set_progress(done, total, (done as f64 * text_bytes as f64 / total.max(1) as f64 / BYTES_PER_TOKEN) as u64);
+                live.set_times((m.model_secs * 1e9) as u64, (m.coder_secs * 1e9) as u64, (m.host_secs * 1e9) as u64);
+                live.set_download(m.download.0, m.download.1);
+                if let Some(e) = self.shared.fail_next.lock().unwrap().take() {
+                    return Err(e);
+                }
+                if self.shared.finish.swap(false, Ordering::SeqCst) {
+                    live.set_progress(total, total, (text_bytes as f64 / BYTES_PER_TOKEN) as u64);
+                    return Ok((m.model_secs, m.coder_secs, m.host_secs));
+                }
+                std::thread::sleep(self.opts.tick);
+            }
+        }
+        let t0 = Instant::now();
+        let fail = self.shared.fail_next.lock().unwrap().take();
+        loop {
+            live.check_cancel()?;
+            let el = t0.elapsed().as_secs_f64();
+            let done = ((el * bps) as u64).min(total);
+            live.set_progress(done, total, (done as f64 * text_bytes as f64 / total.max(1) as f64 / BYTES_PER_TOKEN) as u64);
+            let ns = (el * 1e9) as u64;
+            live.set_times(ns / 100 * 91, ns / 100 * 4, ns / 100 * 5);
+            if let Some(e) = &fail {
+                if done * 10 >= total * 3 {
+                    return Err(e.clone());
+                }
+            }
+            if done >= total {
+                return Ok((el * 0.91, el * 0.04, el * 0.05));
+            }
+            std::thread::sleep(self.opts.tick);
+        }
+    }
+
+    fn run_inner(&self, spec: &JobSpec, live: &Live) -> Result<JobSummary, UserError> {
+        let dev = self.device(&spec.device);
+        live.set_device(Some(dev.clone()));
+        live.set_phase(Phase::Preparing);
+        let t_setup = Instant::now();
+        let input_len = std::fs::metadata(&spec.input).map_err(|e| UserError::from_anyhow(&anyhow::Error::from(e).context(format!("cannot open {}", spec.input.display())), false))?.len();
+        let (original, text_fraction, streams) = match spec.op {
+            Op::Compress => {
+                let tf = crate::files::classify(&spec.input).map(|c| c.text_fraction).unwrap_or(1.0) as f64;
+                (input_len, tf, estimate::expected_streams((input_len as f64 * tf) as u64, spec.streams))
+            }
+            Op::Extract => {
+                let h = read_mock_header(&spec.input)?;
+                (h.original, h.text_fraction, h.streams)
+            }
+        };
+        if !self.opts.manual && !self.shared.model_installed.load(Ordering::SeqCst) {
+            live.set_phase(Phase::Downloading);
+            let total = 271_165_812u64;
+            for i in 0..=10u64 {
+                live.set_download(total * i / 10, total);
+                self.wait(self.opts.tick, live)?;
+            }
+            self.shared.model_installed.store(true, Ordering::SeqCst);
+        }
+        let mut out = PartFile::create(&spec.output, spec.overwrite)?;
+        live.set_phase(Phase::LoadingModel);
+        self.wait(self.opts.setup, live)?;
+        live.set_engine(&format!("simulated {}", dev.label()));
+        live.set_streams(streams);
+        live.set_device_mem(if dev.kind.is_gpu() { 130_000_000 + streams * 25_100_000 + 300_000_000 } else { 0 });
+        let setup_secs = t_setup.elapsed().as_secs_f64();
+
+        let text_bytes = (original as f64 * text_fraction) as u64;
+        let bps = match spec.op {
+            Op::Compress => self.bps(&dev),
+            Op::Extract => self.bps(&dev) * estimate::extract_factor(streams, dev.kind.is_gpu()),
+        };
+        let t_work = Instant::now();
+        let (model_secs, coder_secs, _host) = self.work(original.max(1), text_bytes, bps, live, Phase::Working)?;
+        let work_secs = t_work.elapsed().as_secs_f64();
+
+        let mut verify_secs = 0.0;
+        if spec.op == Op::Compress && spec.verify && !self.opts.manual {
+            let t = Instant::now();
+            self.work(original.max(1), text_bytes, self.bps(&dev) * estimate::extract_factor(streams, dev.kind.is_gpu()), live, Phase::Verifying)?;
+            verify_secs = t.elapsed().as_secs_f64();
+        }
+
+        live.set_phase(Phase::Finishing);
+        let io = |e: std::io::Error| UserError::from_anyhow(&anyhow::Error::from(e).context("writing the output"), false);
+        let compressed = match spec.op {
+            Op::Compress => {
+                let body = ((original as f64 * self.opts.ratio) as u64).max(16);
+                let header = format!("{{\"original\":{original},\"text_fraction\":{text_fraction},\"streams\":{streams}}}\n");
+                let w = out.writer();
+                w.write_all(MOCK_MAGIC).map_err(io)?;
+                w.write_all(header.as_bytes()).map_err(io)?;
+                write_filler(w, body.saturating_sub((MOCK_MAGIC.len() + header.len()) as u64)).map_err(io)?;
+                body.max((MOCK_MAGIC.len() + header.len()) as u64)
+            }
+            Op::Extract => {
+                write_filler(out.writer(), original).map_err(io)?;
+                input_len
+            }
+        };
+        out.commit().map_err(io)?;
+        Ok(JobSummary {
+            output: spec.output.clone(),
+            original_bytes: original,
+            compressed_bytes: compressed,
+            tokens: (text_bytes as f64 / BYTES_PER_TOKEN) as u64,
+            text_bytes,
+            binary_bytes: original - text_bytes,
+            blocks: original.div_ceil(4 << 20).max(1),
+            streams: streams as usize,
+            setup_secs,
+            work_secs,
+            verify_secs,
+            model_secs,
+            coder_secs,
+            engine: format!("simulated {}", dev.label()),
+            verified: spec.op == Op::Extract || spec.verify,
+            device: Some(dev),
+        })
+    }
+}
+
+fn write_filler(w: &mut impl Write, mut n: u64) -> std::io::Result<()> {
+    const LINE: &[u8] = b"This file was written by the TurboNacrith simulation. It holds no real data.\n";
+    while n > 0 {
+        let k = (n as usize).min(LINE.len());
+        w.write_all(&LINE[..k])?;
+        n -= k as u64;
+    }
+    Ok(())
+}
+
+struct MockHeader {
+    original: u64,
+    text_fraction: f64,
+    streams: u64,
+}
+
+fn read_mock_header(path: &Path) -> Result<MockHeader, UserError> {
+    let mut f = std::fs::File::open(path).map_err(|e| UserError::from_anyhow(&anyhow::Error::from(e).context(format!("cannot open {}", path.display())), false))?;
+    let mut buf = vec![0u8; 512];
+    let n = f.read(&mut buf).unwrap_or(0);
+    buf.truncate(n);
+    if !buf.starts_with(MOCK_MAGIC) {
+        return Err(UserError::from_format(&tn_codec::FormatError::BadMagic));
+    }
+    let rest = &buf[MOCK_MAGIC.len()..];
+    let line = rest.split(|&b| b == b'\n').next().unwrap_or(&[]);
+    let v: serde_json::Value = serde_json::from_slice(line).map_err(|_| UserError::from_format(&tn_codec::FormatError::Corrupt("header checksum mismatch".into())))?;
+    Ok(MockHeader { original: v["original"].as_u64().unwrap_or(0), text_fraction: v["text_fraction"].as_f64().unwrap_or(1.0), streams: v["streams"].as_u64().unwrap_or(1) })
+}
+
+fn mock_inspect(path: &Path) -> Result<TncInfo, UserError> {
+    let h = read_mock_header(path)?;
+    let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let text = (h.original as f64 * h.text_fraction) as u64;
+    Ok(sample_info(path.to_path_buf(), file_bytes, h.original, text, h.streams))
+}
+
+/// A `.tnc` description with the values a real file made today would show.
+pub fn sample_info(path: PathBuf, file_bytes: u64, original: u64, text_bytes: u64, streams: u64) -> TncInfo {
+    let binary = original - text_bytes;
+    let binary_stored = (binary as f64 * 0.6) as u64;
+    TncInfo {
+        path,
+        file_bytes,
+        format_version: 0,
+        numerics: "numerics-1-draft".into(),
+        model_repo: "HuggingFaceTB/SmolLM2-135M".into(),
+        model_revision: "93efa2f097d58c2a74874c7e644dbc9b0cee75a2".into(),
+        weights_sha256: "80521b40281d6ce74e35c9282c22539e75aa0ac8578892b2a59955ef78d55da1".into(),
+        tokenizer_sha256: "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c".into(),
+        window: 2048,
+        sinks: 4,
+        attention_bits: 8,
+        predictor: "language model only".into(),
+        coder: "rc56, 24-bit".into(),
+        block_size: 4 << 20,
+        max_streams_bound: 32,
+        creator: Some("TurboNacrith (simulation)".into()),
+        body: Some(TncBody {
+            original_bytes: original,
+            blocks: original.div_ceil(4 << 20).max(1),
+            tokens: (text_bytes as f64 / BYTES_PER_TOKEN) as u64,
+            streams,
+            text_bytes,
+            text_stored_bytes: file_bytes.saturating_sub(binary_stored + 300),
+            binary_bytes: binary,
+            binary_stored_bytes: binary_stored,
+            checksum_name: "BLAKE3".into(),
+            checksum_hex: "5f2b0c8a41d97e36b0a4c1e89d3f7a2256c08e1b94d7f3a06e2c5b81f9d04a73".into(),
+            payload_checksums_ok: true,
+        }),
+        problem: None,
+    }
+}
+
+impl CodecBackend for MockBackend {
+    fn name(&self) -> &'static str {
+        "simulation"
+    }
+    fn is_simulated(&self) -> bool {
+        true
+    }
+    fn devices(&mut self) -> Vec<DeviceInfo> {
+        self.opts.devices.clone()
+    }
+    fn calibrate(&mut self, device: &DeviceChoice, _model_dir: Option<&Path>, live: &Live) -> Result<Calibration, UserError> {
+        let dev = self.device(device);
+        live.set_device(Some(dev.clone()));
+        live.set_phase(Phase::LoadingModel);
+        self.wait(self.opts.setup, live)?;
+        live.set_phase(Phase::Working);
+        if self.opts.manual {
+            // a test decides when the measurement ends
+            while !self.shared.finish.swap(false, Ordering::SeqCst) {
+                live.check_cancel()?;
+                std::thread::sleep(self.opts.tick);
+            }
+        } else {
+            self.wait(self.opts.tick * 4, live)?;
+        }
+        let bps = self.bps(&dev);
+        Ok(Calibration {
+            device_key: dev.key(),
+            device_label: dev.label(),
+            compress_bps: bps,
+            extract_bps: None,
+            tokens_per_sec: bps / BYTES_PER_TOKEN,
+            setup_secs: if dev.kind.is_gpu() { 6.0 } else { 3.0 },
+            measured_unix: crate::config::unix_now(),
+            app_version: crate::APP_VERSION.to_string(),
+        })
+    }
+    fn run(&mut self, spec: &JobSpec, live: &Live) -> Result<JobSummary, UserError> {
+        self.shared.started.fetch_add(1, Ordering::SeqCst);
+        let r = self.run_inner(spec, live);
+        self.shared.finished.fetch_add(1, Ordering::SeqCst);
+        r
+    }
+    fn tools(&self) -> Tools {
+        let shared = self.shared.clone();
+        Tools {
+            inspect: Arc::new(mock_inspect),
+            model_status: Arc::new(move |model_dir: Option<&Path>| {
+                let installed = shared.model_installed.load(Ordering::SeqCst);
+                ModelStatus {
+                    name: "SmolLM2-135M".into(),
+                    folder: model_dir.map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("(simulated)")),
+                    folder_source: if model_dir.is_some() { "Settings".into() } else { "automatic".into() },
+                    installed,
+                    download_bytes: if installed { 0 } else { 271_165_812 },
+                    can_download: model_dir.is_none(),
+                    problem: None,
+                }
+            }),
+        }
+    }
+}

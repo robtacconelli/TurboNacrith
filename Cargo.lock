@@ -3924,12 +3924,11 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
- "sha2",
  "tn-codec",
  "tn-cpu",
  "tn-gpu",
  "tn-model",
- "ureq",
+ "tn-runtime",
 ]
 
 [[package]]

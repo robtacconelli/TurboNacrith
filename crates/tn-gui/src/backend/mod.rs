@@ -8,7 +8,6 @@
 //! reads once per frame. Cancelling sets a flag in it that the backend checks often.
 
 pub mod mock;
-pub mod model_store;
 pub mod real;
 
 use crate::device::{DeviceChoice, DeviceInfo};
@@ -76,8 +75,26 @@ impl Phase {
     }
 }
 
-/// (done bytes, total bytes, tokens) read from wherever the pipeline keeps them.
-pub type ProgressSource = Arc<dyn Fn() -> (u64, u64, u64) + Send + Sync>;
+/// What a progress source reports (the real backend reads it from `tn_codec::Progress`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reading {
+    pub phase: Option<Phase>,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub tokens: u64,
+    /// nanoseconds inside the model / in the entropy coder / reading, preparing and writing
+    pub model_nanos: u64,
+    pub coder_nanos: u64,
+    pub host_nanos: u64,
+    pub download_done: u64,
+    pub download_total: u64,
+    pub engine: String,
+}
+
+/// Reads the pipeline's own counters when the UI asks.
+pub type ProgressSource = Arc<dyn Fn() -> Reading + Send + Sync>;
+/// Called once when the user cancels (forwards the request to the pipeline).
+pub type CancelHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Shared state of one job: written by the worker thread, read by the UI.
 #[derive(Default)]
@@ -87,9 +104,10 @@ pub struct Live {
     total_bytes: AtomicU64,
     done_bytes: AtomicU64,
     tokens: AtomicU64,
-    /// nanoseconds inside model calls / since the current phase started coding
+    /// nanoseconds inside model calls / in the coder / in everything else on the host
     model_nanos: AtomicU64,
-    work_nanos: AtomicU64,
+    coder_nanos: AtomicU64,
+    host_nanos: AtomicU64,
     /// streams in use (compress: the upper bound of the file layout; extract: decoded together)
     streams: AtomicU64,
     /// memory held by our own buffers on the device (estimate), 0 = unknown
@@ -99,6 +117,7 @@ pub struct Live {
     engine: Mutex<String>,
     device: Mutex<Option<DeviceInfo>>,
     source: Mutex<Option<ProgressSource>>,
+    on_cancel: Mutex<Option<CancelHook>>,
 }
 
 /// A consistent-enough copy of [`Live`] for one frame.
@@ -109,8 +128,10 @@ pub struct LiveSnapshot {
     pub total_bytes: u64,
     pub done_bytes: u64,
     pub tokens: u64,
+    /// seconds of the current phase inside the model / in the coder / in the rest (reading, writing)
     pub model_secs: f64,
-    pub work_secs: f64,
+    pub coder_secs: f64,
+    pub host_secs: f64,
     pub streams: u64,
     pub device_mem_bytes: u64,
     pub download_done: u64,
@@ -130,7 +151,8 @@ impl Default for LiveSnapshot {
             done_bytes: 0,
             tokens: 0,
             model_secs: 0.0,
-            work_secs: 0.0,
+            coder_secs: 0.0,
+            host_secs: 0.0,
             streams: 0,
             device_mem_bytes: 0,
             download_done: 0,
@@ -159,27 +181,47 @@ impl Live {
     // ---- UI side ----
     pub fn request_cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+        let hook = self.on_cancel.lock().unwrap().clone();
+        if let Some(f) = hook {
+            f();
+        }
     }
     pub fn snapshot(&self) -> LiveSnapshot {
-        let (done, total, tokens) = match self.source.lock().unwrap().as_ref() {
-            Some(f) => f(),
-            None => (self.done_bytes.load(Ordering::Relaxed), self.total_bytes.load(Ordering::Relaxed), self.tokens.load(Ordering::Relaxed)),
-        };
-        LiveSnapshot {
+        let source = self.source.lock().unwrap().clone();
+        let mut s = LiveSnapshot {
             phase: Phase::from_u8(self.phase.load(Ordering::Relaxed)),
             cancel_requested: self.cancel.load(Ordering::Relaxed),
-            total_bytes: total,
-            done_bytes: done,
-            tokens,
+            total_bytes: self.total_bytes.load(Ordering::Relaxed),
+            done_bytes: self.done_bytes.load(Ordering::Relaxed),
+            tokens: self.tokens.load(Ordering::Relaxed),
             model_secs: self.model_nanos.load(Ordering::Relaxed) as f64 * 1e-9,
-            work_secs: self.work_nanos.load(Ordering::Relaxed) as f64 * 1e-9,
+            coder_secs: self.coder_nanos.load(Ordering::Relaxed) as f64 * 1e-9,
+            host_secs: self.host_nanos.load(Ordering::Relaxed) as f64 * 1e-9,
             streams: self.streams.load(Ordering::Relaxed),
             device_mem_bytes: self.device_mem_bytes.load(Ordering::Relaxed),
             download_done: self.download_done.load(Ordering::Relaxed),
             download_total: self.download_total.load(Ordering::Relaxed),
             engine: self.engine.lock().unwrap().clone(),
             device: self.device.lock().unwrap().clone(),
+        };
+        if let Some(f) = source {
+            let r = f();
+            if let Some(p) = r.phase {
+                s.phase = p;
+            }
+            s.done_bytes = r.done_bytes;
+            s.total_bytes = r.total_bytes;
+            s.tokens = r.tokens;
+            s.model_secs = r.model_nanos as f64 * 1e-9;
+            s.coder_secs = r.coder_nanos as f64 * 1e-9;
+            s.host_secs = r.host_nanos as f64 * 1e-9;
+            s.download_done = r.download_done;
+            s.download_total = r.download_total;
+            if !r.engine.is_empty() {
+                s.engine = r.engine;
+            }
         }
+        s
     }
 
     // ---- worker side ----
@@ -197,32 +239,26 @@ impl Live {
     pub fn set_phase(&self, p: Phase) {
         self.phase.store(p as u8, Ordering::Relaxed);
     }
-    /// Start a phase with its own progress counters (compressing, then verifying).
-    pub fn begin_phase(&self, p: Phase, source: Option<ProgressSource>) {
+    /// Follow a pipeline: progress is read from `source` from now on, and a cancel request
+    /// is forwarded through `on_cancel` (at once, if the user already asked).
+    pub fn attach(&self, source: Option<ProgressSource>, on_cancel: Option<CancelHook>) {
         *self.source.lock().unwrap() = source;
-        self.done_bytes.store(0, Ordering::Relaxed);
-        self.tokens.store(0, Ordering::Relaxed);
-        self.model_nanos.store(0, Ordering::Relaxed);
-        self.work_nanos.store(0, Ordering::Relaxed);
-        self.set_phase(p);
+        *self.on_cancel.lock().unwrap() = on_cancel.clone();
+        if self.is_cancelled() {
+            if let Some(f) = on_cancel {
+                f();
+            }
+        }
     }
     pub fn set_progress(&self, done: u64, total: u64, tokens: u64) {
         self.done_bytes.store(done, Ordering::Relaxed);
         self.total_bytes.store(total, Ordering::Relaxed);
         self.tokens.store(tokens, Ordering::Relaxed);
     }
-    pub fn set_total(&self, total: u64) {
-        self.total_bytes.store(total, Ordering::Relaxed);
-    }
-    pub fn add_model_nanos(&self, n: u64) {
-        self.model_nanos.fetch_add(n, Ordering::Relaxed);
-    }
-    pub fn set_times(&self, model_nanos: u64, work_nanos: u64) {
+    pub fn set_times(&self, model_nanos: u64, coder_nanos: u64, host_nanos: u64) {
         self.model_nanos.store(model_nanos, Ordering::Relaxed);
-        self.work_nanos.store(work_nanos, Ordering::Relaxed);
-    }
-    pub fn set_work_nanos(&self, n: u64) {
-        self.work_nanos.store(n, Ordering::Relaxed);
+        self.coder_nanos.store(coder_nanos, Ordering::Relaxed);
+        self.host_nanos.store(host_nanos, Ordering::Relaxed);
     }
     pub fn set_streams(&self, n: u64) {
         self.streams.store(n, Ordering::Relaxed);
@@ -258,8 +294,9 @@ pub struct JobSummary {
     pub setup_secs: f64,
     pub work_secs: f64,
     pub verify_secs: f64,
-    /// seconds of `work_secs` spent inside the model
+    /// seconds of `work_secs` spent inside the model / in the coder
     pub model_secs: f64,
+    pub coder_secs: f64,
     pub engine: String,
     /// the result was extracted again and compared (compress), or all checksums passed (extract)
     pub verified: bool,
@@ -283,6 +320,23 @@ pub struct Calibration {
     pub measured_unix: u64,
     /// version of the app that measured (a new version measures again)
     pub app_version: String,
+}
+
+/// Whether the language model is on this computer.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ModelStatus {
+    /// "SmolLM2-135M"
+    pub name: String,
+    pub folder: PathBuf,
+    /// where the folder comes from: "Settings", "TURBONACRITH_MODEL_DIR", "automatic"
+    pub folder_source: String,
+    pub installed: bool,
+    /// bytes still to fetch (0 when installed)
+    pub download_bytes: u64,
+    /// the app may fetch the missing files itself (only into its own cache folder)
+    pub can_download: bool,
+    /// why the status could not be determined
+    pub problem: Option<String>,
 }
 
 /// What is inside a `.tnc` file, for the information window.
@@ -329,8 +383,9 @@ pub struct TncBody {
     pub payload_checksums_ok: bool,
 }
 
-/// The compressor as the app sees it. One instance lives on the worker thread.
-pub trait CodecBackend: Send {
+/// The compressor as the app sees it. One instance lives on the worker thread (it is created
+/// there and never leaves: engines hold GPU objects).
+pub trait CodecBackend {
     /// "tn-codec" / "simulation"
     fn name(&self) -> &'static str;
     /// true when nothing real happens (demo mode); the UI says so.
@@ -344,10 +399,18 @@ pub trait CodecBackend: Send {
     /// Run one job to the end. Must stop soon after `live` is cancelled, returning
     /// `UserError::cancelled()` and leaving no partial output behind.
     fn run(&mut self, spec: &JobSpec, live: &Live) -> Result<JobSummary, UserError>;
-    /// Read the header and structure of a `.tnc` file. Needs no model.
-    fn inspect(&self, path: &Path) -> Result<TncInfo, UserError>;
-    /// A reader for `.tnc` files that can be used from another thread while a job runs.
-    fn inspector(&self) -> Arc<dyn Fn(&Path) -> Result<TncInfo, UserError> + Send + Sync>;
+    /// Functions that need neither the model nor the worker thread.
+    fn tools(&self) -> Tools;
+}
+
+/// Quick, model-free functions of a backend. They can be called from any thread while a job
+/// runs on the worker.
+#[derive(Clone)]
+pub struct Tools {
+    /// Read the header and structure of a `.tnc` file.
+    pub inspect: Arc<dyn Fn(&Path) -> Result<TncInfo, UserError> + Send + Sync>,
+    /// Is the language model on this computer, and if not, how much must be downloaded?
+    pub model_status: Arc<dyn Fn(Option<&Path>) -> ModelStatus + Send + Sync>,
 }
 
 /// Output written as `<name>.part`, renamed when complete, removed when dropped early.

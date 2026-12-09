@@ -102,52 +102,38 @@ pub fn resolve<'a>(choice: &DeviceChoice, devices: &'a [DeviceInfo]) -> Option<&
     }
 }
 
-/// Parse one line of `tn_gpu::list_adapters()`:
-/// `name | Backend | DeviceType | driver ... | max_buffer ... | packed_4x8_dot ...`.
-pub fn parse_adapter_line(line: &str) -> Option<DeviceInfo> {
-    let mut parts = line.split(" | ");
-    let name = parts.next()?.trim();
-    let backend = parts.next()?.trim();
-    let device_type = parts.next()?.trim();
-    if name.is_empty() {
-        return None;
+impl DeviceInfo {
+    /// A graphics adapter as the system reports it. `backend`: "Vulkan", "Metal", "Dx12", ...
+    pub fn gpu(name: &str, backend: &str, kind: DeviceKind, detail: &str) -> DeviceInfo {
+        let backend = match backend {
+            "Dx12" => "DirectX 12",
+            "BrowserWebGpu" => "WebGPU",
+            "Gl" => "OpenGL",
+            other => other,
+        };
+        DeviceInfo { choice: DeviceChoice::Gpu(name.to_string()), name: name.to_string(), backend: backend.to_string(), kind, detail: detail.to_string() }
     }
-    let detail: Vec<&str> = parts.collect();
-    let kind = match device_type {
-        "DiscreteGpu" => DeviceKind::DiscreteGpu,
-        "IntegratedGpu" => DeviceKind::IntegratedGpu,
-        "Cpu" => DeviceKind::SoftwareGpu,
-        _ => DeviceKind::OtherGpu,
-    };
-    let backend = match backend {
-        "Dx12" => "DirectX 12",
-        "BrowserWebGpu" => "WebGPU",
-        "Gl" => "OpenGL",
-        other => other,
-    };
-    Some(DeviceInfo { choice: DeviceChoice::Gpu(name.to_string()), name: name.to_string(), backend: backend.to_string(), kind, detail: detail.join(", ") })
 }
 
-/// Device list from adapter lines + the CPU. Adapters reported twice under one name (the
-/// same card through two APIs) are listed once: the backend selects adapters by name.
-pub fn devices_from_adapter_lines(lines: &[String], threads: usize) -> Vec<DeviceInfo> {
+/// The list shown in the device selector: real GPUs first (discrete, integrated, other), then
+/// the CPU, then software implementations. Adapters reported twice under one name (the same
+/// card through two APIs) are listed once, because the runtime selects adapters by name.
+pub fn order_devices(gpus: Vec<DeviceInfo>, cpu: DeviceInfo) -> Vec<DeviceInfo> {
     let mut out: Vec<DeviceInfo> = Vec::new();
-    for l in lines {
-        if let Some(d) = parse_adapter_line(l) {
-            if !out.iter().any(|o| o.name == d.name) {
-                out.push(d);
-            }
+    for d in gpus {
+        if d.kind != DeviceKind::Cpu && !out.iter().any(|o| o.name == d.name) {
+            out.push(d);
         }
     }
     out.sort_by_key(|d| match d.kind {
         DeviceKind::DiscreteGpu => 0,
         DeviceKind::IntegratedGpu => 1,
         DeviceKind::OtherGpu => 2,
-        DeviceKind::SoftwareGpu => 4,
         DeviceKind::Cpu => 3,
+        DeviceKind::SoftwareGpu => 4,
     });
     let at = out.iter().position(|d| d.kind == DeviceKind::SoftwareGpu).unwrap_or(out.len());
-    out.insert(at, DeviceInfo::cpu(threads));
+    out.insert(at, cpu);
     out
 }
 
@@ -197,34 +183,34 @@ impl SystemGpuStats for NoSystemGpuStats {}
 mod tests {
     use super::*;
 
-    fn lines() -> Vec<String> {
+    fn gpus() -> Vec<DeviceInfo> {
         vec![
-            "llvmpipe (LLVM 20.1.2, 256 bits) | Vulkan | Cpu | driver llvmpipe Mesa 25 | max_buffer 2048 MiB, max_storage_binding 2048 MiB | packed_4x8_dot (instance) true".to_string(),
-            "NVIDIA GeForce RTX 5060 | Vulkan | DiscreteGpu | driver NVIDIA 580.1 | max_buffer 8192 MiB, max_storage_binding 4096 MiB | packed_4x8_dot (instance) true".to_string(),
-            "NVIDIA GeForce RTX 5060 | Dx12 | DiscreteGpu | driver x | y | z".to_string(),
-            "garbage".to_string(),
+            DeviceInfo::gpu("llvmpipe (LLVM 20.1.2, 256 bits)", "Vulkan", DeviceKind::SoftwareGpu, "llvmpipe Mesa 25"),
+            DeviceInfo::gpu("NVIDIA GeForce RTX 5060", "Vulkan", DeviceKind::DiscreteGpu, "NVIDIA 580.1"),
+            DeviceInfo::gpu("NVIDIA GeForce RTX 5060", "Dx12", DeviceKind::DiscreteGpu, "x"),
         ]
     }
 
     #[test]
-    fn parses_and_orders_adapters() {
-        let d = devices_from_adapter_lines(&lines(), 16);
+    fn orders_and_labels_devices() {
+        let d = order_devices(gpus(), DeviceInfo::cpu(16));
         let labels: Vec<String> = d.iter().map(|x| x.label()).collect();
         assert_eq!(labels, ["NVIDIA GeForce RTX 5060 — Vulkan", "CPU — 16 threads", "llvmpipe (LLVM 20.1.2, 256 bits) — Vulkan"]);
         assert_eq!(d[0].kind, DeviceKind::DiscreteGpu);
         assert_eq!(d[2].kind, DeviceKind::SoftwareGpu);
-        assert!(d[0].detail.contains("driver NVIDIA"));
+        assert!(d[0].detail.contains("NVIDIA"));
         assert_eq!(d[0].key(), "gpu|NVIDIA GeForce RTX 5060|Vulkan");
         assert_eq!(d[1].key(), "cpu|16 threads");
+        assert_eq!(DeviceInfo::gpu("X", "Dx12", DeviceKind::IntegratedGpu, "").backend, "DirectX 12");
     }
 
     #[test]
     fn auto_prefers_real_gpu_then_cpu() {
-        let d = devices_from_adapter_lines(&lines(), 8);
+        let d = order_devices(gpus(), DeviceInfo::cpu(8));
         assert_eq!(resolve(&DeviceChoice::Auto, &d).unwrap().name, "NVIDIA GeForce RTX 5060");
         assert_eq!(resolve(&DeviceChoice::Cpu, &d).unwrap().name, "CPU");
         // only a software rasterizer: auto means the CPU
-        let d = devices_from_adapter_lines(&lines()[..1], 8);
+        let d = order_devices(gpus()[..1].to_vec(), DeviceInfo::cpu(8));
         assert_eq!(resolve(&DeviceChoice::Auto, &d).unwrap().kind, DeviceKind::Cpu);
         // explicit choice of the software adapter is respected
         let sw = DeviceChoice::Gpu("llvmpipe (LLVM 20.1.2, 256 bits)".into());

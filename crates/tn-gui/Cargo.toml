@@ -18,11 +18,10 @@ tn-model.workspace = true
 tn-cpu.workspace = true
 tn-gpu.workspace = true
 tn-codec.workspace = true
+tn-runtime.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 directories.workspace = true
-ureq.workspace = true
 blake3.workspace = true
 serde = { version = "1", features = ["derive"] }
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland", "accesskit"] }
