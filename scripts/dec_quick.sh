@@ -1,6 +1,7 @@
 #!/bin/bash
 # quick decode/prefill timing + per-kernel profile (under the GPU lock)
 unset DISPLAY XAUTHORITY
+. /work/rust/env.sh  # TMPDIR, TURBONACRITH_MODEL_DIR (never download into ~/.cache)
 cd "$(dirname "$0")/.."
 A=/work/basalt-smol/Nacrith-GPU/benchmark/alice29.txt
 T=target/release/tn

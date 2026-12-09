@@ -1,6 +1,7 @@
 #!/bin/bash
 # GPU timing suite. Waits for an idle GPU, then runs everything under the shared GPU lock.
 unset DISPLAY XAUTHORITY
+. /work/rust/env.sh  # TMPDIR, TURBONACRITH_MODEL_DIR (never download into ~/.cache)
 cd "$(dirname "$0")/.."
 T=target/release/tn
 A=${ALICE:-/work/basalt-smol/Nacrith-GPU/benchmark/alice29.txt}

@@ -1,6 +1,7 @@
 #!/bin/bash
 # sweep GEMM threshold (GEMV for n <= G, tiled above) and attention chunk size, under the GPU lock
 unset DISPLAY XAUTHORITY
+. /work/rust/env.sh  # TMPDIR, TURBONACRITH_MODEL_DIR (never download into ~/.cache)
 cd "$(dirname "$0")/.."
 A=/work/basalt-smol/Nacrith-GPU/benchmark/alice29.txt
 T=$PWD/target/release/tn

@@ -1,6 +1,6 @@
 var<workgroup> psh: array<i32, 384>;    // [GROUP][CH] probabilities
 var<workgroup> kix: array<u32, 128>;    // [CH] head-vector index of each key
-var<workgroup> part: array<i32, 768>;   // [64 threads][GROUP][4]
+var<workgroup> part: array<i32, 3072>;  // [256 threads][GROUP][4]
 
 // exact (floor(n / s), n mod s) for n < 2^32, 0 < s < 2^28, given inv = floor((2^32 - 1) / s):
 // the multiply-high estimate is at most 2 below the quotient.
@@ -31,7 +31,7 @@ fn att_prob(e: u32, sum: u32, inv: u32) -> u32 {
     return q + divmod(rm + sum / 2u, sum, inv).x;
 }
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) t: u32) {
     let r = wid.x;
     let g = wid.y;
@@ -42,13 +42,13 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     if (ch * CH >= ks.nk) { return; }
     let nch = (ks.nk + CH - 1u) / CH;
     let jn = min(CH, ks.nk - ch * CH);
-    for (var jj = t; jj < jn; jj += 64u) { kix[jj] = kv_index(row, ks, g, ch * CH + jj); }
+    for (var jj = t; jj < jn; jj += 256u) { kix[jj] = kv_index(row, ks, g, ch * CH + jj); }
     for (var i = 0u; i < GROUP; i++) {
         let h = g * GROUP + i;
         var sum = 0u;
         for (var c = 0u; c < nch; c++) { sum += csum[ch_base(r, h) + c]; }
         let inv = 0xffffffffu / sum;
-        for (var jj = t; jj < CH; jj += 64u) {
+        for (var jj = t; jj < CH; jj += 256u) {
             var pv = 0;
             if (jj < jn) { pv = bitcast<i32>(att_prob(sc[sc_base(r, h) + ch * CH + jj], sum, inv)); }
             psh[i * CH + jj] = pv;
@@ -56,7 +56,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     }
     workgroupBarrier();
     // thread: word w of the V vector (4 or 2 channels), keys jj = kg mod (64 / KW)
-    let nkg = 64u / KW;
+    let nkg = 256u / KW;
     let w = t % KW;
     let kg = t / KW;
     var a0 = 0; var a1 = 0; var a2 = 0; var a3 = 0;
@@ -91,9 +91,11 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     if (ATT16) { cpw = 2u; }
     let wc = t / cpw;
     let bc = t % cpw;
-    for (var i = 0u; i < GROUP; i++) {
-        var s = 0;
-        for (var k = 0u; k < nkg; k++) { s += part[(k * KW + wc) * 12u + i * 4u + bc]; }
-        pacc[(ch_base(r, g * GROUP + i) + ch) * 64u + t] = s;
+    if (t < 64u) {
+        for (var i = 0u; i < GROUP; i++) {
+            var s = 0;
+            for (var k = 0u; k < nkg; k++) { s += part[(k * KW + wc) * 12u + i * 4u + bc]; }
+            pacc[(ch_base(r, g * GROUP + i) + ch) * 64u + t] = s;
+        }
     }
 }
