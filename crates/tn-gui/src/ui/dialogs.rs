@@ -970,7 +970,7 @@ fn about(app: &mut App, ui: &mut Ui) -> Act {
     title(ui, crate::APP_NAME);
     ui.label(RichText::new(format!("Version {} — early preview", crate::APP_BUILD)).weak());
     ui.add_space(6.0);
-    ui.label("A file compressor for text. A small AI language model (SmolLM2-135M) predicts each word from the words before it, and only the surprises are stored. That makes text several times smaller than zip or 7z can — and it takes much longer.");
+    ui.label("A file compressor for text. A small AI language model (SmolLM2-135M) predicts each word from the words before it, and only the surprises are stored. On plain text that gives files about two to three times smaller than zip or 7z make — and it takes much longer.");
     ui.add_space(4.0);
     ui.label("Files that are not text are stored with ordinary compression (Brotli).");
     ui.add_space(4.0);

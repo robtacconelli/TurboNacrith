@@ -972,7 +972,7 @@ fn device_body(app: &mut App, ui: &mut Ui) {
             }
         }
         ui.add_space(6.0);
-        ui.label(RichText::new("Text is slow to compress by design: zip handles millions of bytes per second, this handles thousands — and gets files several times smaller.").small().weak());
+        ui.label(RichText::new("Text is slow to compress by design: zip handles millions of bytes per second, this handles thousands — and on plain text gets files about two to three times smaller.").small().weak());
     }
 }
 

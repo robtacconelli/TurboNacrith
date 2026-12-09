@@ -1,11 +1,13 @@
 # TurboNacrith
 
 TurboNacrith is a lossless compressor for text. A small language model (SmolLM2-135M) predicts each next token
-from the text before it, and a range coder stores only how surprising the actual token was, so English text
-ends up at about a third of the size that zip or xz reach (alice29.txt: 18,253 bytes, xz -9e: 48,536). It runs on any GPU (through
-Vulkan, Metal or DirectX 12) or on the CPU, and the model is computed with **integer arithmetic only**: every
-device produces bit-identical predictions, so a `.tnc` file made on one machine decodes on any other. It is
-slow by design (kilobytes per second) and is meant for text you want to keep small, not for everyday zipping.
+from the text before it, and a range coder stores only how surprising the actual token was. On plain English
+text the files come out about two to three times smaller than with zip or 7z (alice29.txt, 152,089 bytes:
+18,253 bytes, against 54,191 with gzip -9 and 48,536 with xz -9e; zip and 7z use the same methods as gzip and
+xz). It runs on any GPU (through Vulkan, Metal or DirectX 12) or on the CPU, and the model is computed with
+**integer arithmetic only**: every device produces bit-identical predictions, so a `.tnc` file made on one
+machine decodes on any other. It is slow by design (kilobytes per second) and is meant for text you want to
+keep small, not for everyday zipping.
 
 > **Preview.** This is the first public preview (0.1.0-preview.1). The file format is **draft version 0 and
 > not frozen: files made with this preview may not open in later versions.** Keep your originals. `tn info`
