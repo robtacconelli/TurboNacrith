@@ -71,8 +71,10 @@ impl CodecOpts {
 
 #[derive(Args)]
 pub struct CompressArgs {
-    pub input: PathBuf,
-    /// output file (default: INPUT.tnc)
+    /// one file, or several files and folders (they become an archive)
+    #[arg(required = true)]
+    pub inputs: Vec<PathBuf>,
+    /// output file (default: INPUT.tnc for a single input)
     #[arg(short, long)]
     pub output: Option<PathBuf>,
     #[command(flatten)]
@@ -91,7 +93,7 @@ pub struct CompressArgs {
 #[derive(Args)]
 pub struct DecompressArgs {
     pub input: PathBuf,
-    /// output file (default: INPUT without .tnc)
+    /// output file (default: INPUT without .tnc); for an archive: the folder to extract into (default: the current folder)
     #[arg(short, long)]
     pub output: Option<PathBuf>,
     /// auto | cpu | gpu | gpu:<adapter name substring>
@@ -170,16 +172,78 @@ fn all_devices() -> Vec<String> {
     d
 }
 
+/// A golden original: `NAME.orig` (one file) or `NAME.dir` (a folder, stored as an archive
+/// without times and modes so that its bytes do not depend on the checkout).
+enum GoldenOrig {
+    File(Vec<u8>),
+    Dir(PathBuf),
+}
+
+fn golden_orig(dir: &Path, name: &str) -> Result<GoldenOrig> {
+    let d = dir.join(format!("{name}.dir"));
+    if d.is_dir() {
+        return Ok(GoldenOrig::Dir(d));
+    }
+    Ok(GoldenOrig::File(std::fs::read(dir.join(format!("{name}.orig"))).with_context(|| format!("{name}.orig"))?))
+}
+
+fn golden_encode(orig: &GoldenOrig, p: &Params, prov: &mut CliProvider) -> Result<(Vec<u8>, pipeline::CompressStats)> {
+    let mut tnc = Vec::new();
+    let st = match orig {
+        GoldenOrig::File(data) => pipeline::compress(&mut &data[..], Some(data.len() as u64), &mut tnc, p, prov, &Progress::new())?,
+        GoldenOrig::Dir(d) => {
+            let mut found = tn_codec::archive::collect(std::slice::from_ref(d))?;
+            for it in found.items.iter_mut() {
+                it.entry.mtime = None;
+                it.entry.unix_mode = None;
+                it.entry.win_attr = None;
+            }
+            let mut src = tn_codec::archive::ArchiveSource::new(found.items);
+            pipeline::compress_content(&mut src, None, &mut tnc, p, prov, &Progress::new())?
+        }
+    };
+    Ok((tnc, st))
+}
+
+/// Decode `tnc` and compare with the original. Returns (identical, engine name).
+fn golden_decode(orig: &GoldenOrig, tnc: &[u8], prov: &mut CliProvider) -> Result<(bool, Option<String>)> {
+    match orig {
+        GoldenOrig::File(data) => {
+            let mut back = Vec::new();
+            let st = pipeline::decompress(&mut Cursor::new(tnc), &mut back, prov, &DecodeOptions::default(), &Progress::new())?;
+            Ok((&back == data, st.engine))
+        }
+        GoldenOrig::Dir(d) => {
+            let idx = pipeline::scan(&mut Cursor::new(tnc), true)?;
+            let entries = idx.trailer.entries.context("the golden file is not an archive")?;
+            let tmp = std::env::temp_dir().join(format!("tn-golden-{}-{}", std::process::id(), d.file_name().unwrap().to_string_lossy()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            let mut sink = tn_codec::archive::ArchiveSink::new(&tmp, entries.clone(), Default::default())?;
+            let st = pipeline::decompress(&mut Cursor::new(tnc), &mut sink, prov, &DecodeOptions::default(), &Progress::new())?;
+            sink.finish()?;
+            // every entry equals the committed tree, and the tree has nothing else
+            let parent = d.parent().unwrap_or(Path::new("."));
+            let mut same = true;
+            for e in entries.iter().filter(|e| e.kind == tn_codec::container::EntryKind::File) {
+                same &= std::fs::read(tmp.join(&e.path)).ok() == std::fs::read(parent.join(&e.path)).ok();
+            }
+            let on_disk = tn_codec::archive::collect(std::slice::from_ref(d))?.items.len();
+            same &= on_disk == entries.len();
+            let _ = std::fs::remove_dir_all(&tmp);
+            Ok((same, st.engine))
+        }
+    }
+}
+
 pub fn golden(model_dir: Option<PathBuf>, cmd: GoldenCmd) -> Result<()> {
     match cmd {
         GoldenCmd::Make { dir, device } => {
             let mut prov = CliProvider::new(model_dir, &device, true);
             for (name, p) in read_manifest(&dir)? {
-                let orig = std::fs::read(dir.join(format!("{name}.orig")))?;
-                let mut tnc = Vec::new();
-                let st = pipeline::compress(&mut &orig[..], Some(orig.len() as u64), &mut tnc, &p, &mut prov, &Progress::new())?;
+                let orig = golden_orig(&dir, &name)?;
+                let (tnc, st) = golden_encode(&orig, &p, &mut prov)?;
                 std::fs::write(dir.join(format!("{name}.tnc")), &tnc)?;
-                println!("{name:<12} {:>6} B -> {:>5} B  {:>4} tokens, {} block(s), up to {} stream(s)", orig.len(), tnc.len(), st.tokens, st.blocks, st.max_streams);
+                println!("{name:<12} {:>6} B -> {:>5} B  {:>4} tokens, {} block(s), up to {} stream(s)", st.original, tnc.len(), st.tokens, st.blocks, st.max_streams);
             }
             Ok(())
         }
@@ -195,16 +259,15 @@ pub fn golden(model_dir: Option<PathBuf>, cmd: GoldenCmd) -> Result<()> {
                 let t_dev = Instant::now();
                 let mut engine = String::new();
                 for (name, p) in &entries {
-                    let orig = std::fs::read(dir.join(format!("{name}.orig"))).with_context(|| format!("{name}.orig"))?;
+                    let orig = golden_orig(&dir, name)?;
                     let tnc = std::fs::read(dir.join(format!("{name}.tnc"))).with_context(|| format!("{name}.tnc"))?;
                     let t = Instant::now();
-                    let mut back = Vec::new();
-                    let dec = match pipeline::decompress(&mut Cursor::new(&tnc), &mut back, &mut prov, &DecodeOptions::default(), &Progress::new()) {
-                        Ok(st) => {
-                            if let Some(e) = st.engine {
+                    let dec = match golden_decode(&orig, &tnc, &mut prov) {
+                        Ok((same, eng)) => {
+                            if let Some(e) = eng {
                                 engine = e;
                             }
-                            if back == orig {
+                            if same {
                                 "decode OK".to_string()
                             } else {
                                 failures += 1;
@@ -220,9 +283,8 @@ pub fn golden(model_dir: Option<PathBuf>, cmd: GoldenCmd) -> Result<()> {
                     let enc = if no_encode {
                         "encode skipped".to_string()
                     } else {
-                        let mut again = Vec::new();
-                        match pipeline::compress(&mut &orig[..], Some(orig.len() as u64), &mut again, p, &mut prov, &Progress::new()) {
-                            Ok(_) if again == tnc => "encode identical".to_string(),
+                        match golden_encode(&orig, p, &mut prov) {
+                            Ok((again, _)) if again == tnc => "encode identical".to_string(),
                             Ok(_) => {
                                 failures += 1;
                                 "encode DIFFERS".to_string()
@@ -285,15 +347,31 @@ fn size_line(original: u64, compressed: u64) -> String {
 
 pub fn compress(model_dir: Option<PathBuf>, a: CompressArgs) -> Result<()> {
     let t0 = Instant::now();
-    let output = a.output.clone().unwrap_or_else(|| files::default_compressed_name(&a.input));
+    let output = match (&a.output, a.inputs.len()) {
+        (Some(o), _) => o.clone(),
+        (None, 1) => {
+            // `dir/` -> `dir.tnc`
+            let abs = std::path::absolute(&a.inputs[0]).unwrap_or_else(|_| a.inputs[0].clone());
+            let name = abs.file_name().context("cannot name the output after this input; use -o")?;
+            files::default_compressed_name(&a.inputs[0].with_file_name(name))
+        }
+        _ => bail!("several inputs make an archive: name it with -o FILE.tnc"),
+    };
+    let archive = files::needs_archive(&a.inputs);
     let mut prov = CliProvider::new(model_dir, &a.device, a.quiet);
     let prog = Arc::new(Progress::new());
     let ui = ProgressUi::start("Compressing", prog.clone(), !a.quiet);
-    let res = files::compress_file(&a.input, &output, a.force, &a.codec.params(), &mut prov, &prog);
+    let res = files::compress_paths(&a.inputs, &output, a.force, &a.codec.params(), &mut prov, &prog);
     ui.finish(res.is_ok());
-    let st = res?;
+    let (st, skipped) = res?;
     let wall = t0.elapsed().as_secs_f64();
-    println!("{} -> {}", a.input.display(), output.display());
+    for s in &skipped {
+        eprintln!("warning: not stored: {s}");
+    }
+    println!("{} -> {}", a.inputs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "), output.display());
+    if archive {
+        println!("  archive     {:>12} entries", commas(st.entries));
+    }
     println!("  original    {:>12} B", commas(st.original));
     println!("{}", size_line(st.original, st.compressed));
     println!(
@@ -319,15 +397,34 @@ pub fn compress(model_dir: Option<PathBuf>, a: CompressArgs) -> Result<()> {
 
 pub fn decompress(model_dir: Option<PathBuf>, a: DecompressArgs) -> Result<()> {
     let t0 = Instant::now();
-    let output = a.output.clone().unwrap_or_else(|| files::default_decompressed_name(&a.input));
+    let named = |e: anyhow::Error| e.context(a.input.display().to_string());
+    let h = files::read_header(&a.input).map_err(named)?;
+    let archive = h.content_kind == container::CONTENT_ARCHIVE;
+    let output = match (&a.output, archive) {
+        (Some(o), _) => o.clone(),
+        (None, true) => PathBuf::from("."),
+        (None, false) => files::default_decompressed_name(&a.input),
+    };
     let mut prov = CliProvider::new(model_dir, &a.device, a.quiet);
     let prog = Arc::new(Progress::new());
     let ui = ProgressUi::start("Decompressing", prog.clone(), !a.quiet);
-    let res = files::decompress_file(&a.input, &output, a.force, &DecodeOptions { max_group: a.max_batch_streams }, &mut prov, &prog);
+    let dopts = DecodeOptions { max_group: a.max_batch_streams };
+    let res = if archive {
+        let x = tn_codec::archive::ExtractOptions { overwrite: a.force, ..Default::default() };
+        files::extract_archive(&a.input, &output, x, &dopts, &mut prov, &prog).map(|(st, rep)| (st, Some(rep)))
+    } else {
+        files::decompress_file(&a.input, &output, a.force, &dopts, &mut prov, &prog).map(|st| (st, None))
+    };
     ui.finish(res.is_ok());
-    let st = res.with_context(|| a.input.display().to_string())?;
+    let (st, report) = res.map_err(named)?;
     let wall = t0.elapsed().as_secs_f64();
     println!("{} -> {}", a.input.display(), output.display());
+    if let Some(r) = &report {
+        for s in &r.skipped {
+            eprintln!("warning: {s}");
+        }
+        println!("  extracted   {} file(s), {} folder(s), {} link(s); every file checksum verified", commas(r.files), commas(r.dirs), commas(r.links));
+    }
     println!("  original    {:>12} B   block checksums and BLAKE3 verified", commas(st.original));
     println!("{}", size_line(st.original, st.compressed));
     println!(
@@ -341,7 +438,6 @@ pub fn decompress(model_dir: Option<PathBuf>, a: DecompressArgs) -> Result<()> {
     Ok(())
 }
 
-/// `tn info FILE`: print the header, the end record and a block summary.
 pub fn info(path: &Path, list_blocks: bool) -> Result<()> {
     let f = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let file_len = f.metadata()?.len();
@@ -385,6 +481,24 @@ pub fn info(path: &Path, list_blocks: bool) -> Result<()> {
             println!("  text             {} B -> {} B in token streams{}", commas(text), commas(sb), if text > 0 { format!(" ({:.4} bpb)", bpb(sb, text)) } else { String::new() });
             println!("  binary           {} B -> {} B stored", commas(bin), commas(bb));
             println!("  integrity        structure and all payload checksums OK");
+            if let Some(entries) = &t.entries {
+                use tn_codec::container::EntryKind;
+                let n = |k: EntryKind| entries.iter().filter(|e| e.kind == k).count();
+                println!("  content          archive: {} file(s), {} folder(s), {} link(s)", n(EntryKind::File), n(EntryKind::Dir), n(EntryKind::Symlink));
+                if list_blocks {
+                    let mut off = 0u64;
+                    for e in entries {
+                        match e.kind {
+                            EntryKind::File => println!("    file  {:>12} B at {:<12} {}", commas(e.size), off, e.path),
+                            EntryKind::Dir => println!("    dir   {:>14}    {:<12} {}/", "", "", e.path),
+                            EntryKind::Symlink => println!("    link  {:>14}    {:<12} {} -> {}", "", "", e.path, e.target),
+                        }
+                        off += e.size;
+                    }
+                }
+            } else {
+                println!("  content          single file");
+            }
             if list_blocks {
                 for b in &idx.blocks {
                     let m = &b.meta;

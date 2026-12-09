@@ -14,3 +14,4 @@ mixed:      --streams 1                                   # text + invalid UTF-8
 streams:    --streams 4 --min-stream-tokens 64 --block-size 1500   # 2 blocks, several streams per block
 head:       --streams 2 --min-stream-tokens 64 --adaptive-head 10  # adaptive head
 att16:      --streams 1 --att16                           # int16 attention variant
+archive:    --streams 2 --min-stream-tokens 64 --block-size 700    # folder archive.dir: 6 files in 3 folders (text, binary, empty), 2+ blocks shared by the files

@@ -1,4 +1,4 @@
-# `.tnc` container format: draft v0 (revision 2)
+# `.tnc` container format: draft v0 (revision 3)
 
 > **Status: DRAFT. Not frozen.** Anything here may change until the user approves format version 1.
 > Files written in draft versions (format version 0) carry no compatibility promise.
@@ -9,7 +9,7 @@ File extension: **`.tnc`**.
 
 The implementation is `crates/tn-codec` (`container.rs` for the structures, `pipeline.rs` for reading and writing).
 The entropy coder is specified in [CODER.md](CODER.md), the model arithmetic in [NUMERICS.md](NUMERICS.md).
-Section 8 lists what changed since the first draft.
+Section 9 lists what changed since the first draft.
 
 ## 1. Layout
 
@@ -28,6 +28,9 @@ end    := "TE" u32le len  section*  u64le xxh3_64(sections)  u32le back  "1CNT"
 - The format version number is not part of the magic. It is the first (critical) section of the header, so a reader can
   always tell which version wrote a file and refuse it cleanly if it does not support that version.
 - An empty input gives a file with a header, no block, and an end record.
+- A `.tnc` file holds either **one file** (the default, and the primary use) or an **archive** of files and folders
+  (section 5). The extension is the same; the header says which (`CONTENT` section). Both use the same blocks: what the
+  blocks code is called the *content* below. For a single file the content is the file's bytes.
 
 The header holds only what is known before the input is read, and the end record holds what is known after it
 (size and checksum of the original). A writer can therefore stream: it never seeks back and never needs the whole input
@@ -65,6 +68,7 @@ string  := varint length + UTF-8
 | 0x0011 | CONTEXT | yes | varint attention window, varint sink count, varint attention variant (8 or 16) |
 | 0x0012 | PREDICTOR | yes | varint count, then count x (string key, signed varint value) |
 | 0x0013 | CODER | yes | varint coder id (1 = `rc56`), varint CDF total bits (24), varint minimum count (1) |
+| 0x0014 | CONTENT | yes | varint kind: 0 = single file, 1 = archive (section 5). Absent = single file. |
 | 0x0030 | CREATOR | no | string: tool name and version (informational) |
 
 - **LAYOUT** values are upper bounds that every block must respect. A decoder may size its buffers and the model's
@@ -81,7 +85,7 @@ string  := varint length + UTF-8
   | `adaptive_head_shift` | k in 1..=24 | adaptive head with learning rate 2^-k (NUMERICS.md appendix A). Absent = off. |
 
   There is no n-gram model, mixer or confidence skip in this format (the ablation in the research notebook showed they
-  do not help; see section 8).
+  do not help; see section 9).
 - **CODER**: the entropy coder and the shape of the count tables it is given.
 
 ### End record sections
@@ -90,8 +94,10 @@ string  := varint length + UTF-8
 | --- | --- | --- | --- |
 | 0x0020 | ORIGINAL | yes | varint original size in bytes, u8 checksum algorithm id (1 = BLAKE3-256), 32 bytes checksum |
 | 0x0021 | TOTALS | yes | varint block count, varint token count of all blocks |
+| 0x0022 | ENTRIES | yes | the file table of an archive (section 5). Present if and only if CONTENT kind = 1. |
 
-A reader checks TOTALS and the original size against the blocks it walked.
+A reader checks TOTALS and the original size against the blocks it walked. "Original" means the content: the bytes of
+the single file, or the concatenated file bytes of an archive.
 
 ### Checksums: choice
 
@@ -135,7 +141,14 @@ payload := blob[blob_stored_len]  stream_0[byte_len_0]  ...  stream_{N-1}[byte_l
 The segments cover the block's bytes in order. Their lengths add up to `original_len`.
 
 - A **binary** segment is copied from the blob. The blob is the concatenation of all binary segments of the block, in
-  order, stored raw or as one Brotli stream. A writer uses Brotli only if it is strictly smaller.
+  order, stored with the method named by `blob_method`. This field is a codec id: 0 = raw, 1 = Brotli; a later format
+  version can add methods, and a reader refuses a method it does not know.
+  - Method 1: `blob[blob_stored_len]` is one complete Brotli stream as defined by RFC 7932 (window at most 2^24; no
+    "large window" extension, no custom dictionary) that decodes to exactly `blob_raw_len` bytes. A reader stops
+    inflating at `blob_raw_len + 1` bytes and treats any other length as corruption.
+  - The encoder settings only affect the size, never whether a conforming decoder reproduces the bytes. The reference
+    writer uses quality 11 and window bits `clamp(ceil(log2(blob_raw_len)), 16, 24)`, and falls back to method 0
+    unless Brotli is strictly smaller.
 - A **text** segment is the concatenation of the byte strings of its tokens (section 4). The block's token sequence is
   the concatenation of the tokens of its text segments, in order. A text segment ends exactly at a token boundary: the
   decoder takes tokens until the segment length is reached, and it is an error if a token would cross the segment end.
@@ -175,7 +188,104 @@ A token id maps to a fixed byte string, derived from `tokenizer.json` (identifie
 Decoding text is concatenation of these byte strings. The decoder does not run the tokenizer, and a token may end in
 the middle of a UTF-8 character. The encoder may use any tokenization whose byte strings concatenate to the text.
 
-## 5. Reading a file
+## 5. Archives (draft)
+
+An archive stores several files and folders in one `.tnc`, like tar. It is complementary to single-file compression
+and costs a single file nothing: without a CONTENT section a file is a single file, exactly as before.
+
+### Content stream
+
+The *content* of an archive is the concatenation of the bytes of its regular files, in the order of the file table.
+It is cut into blocks, segments and streams exactly like a single file (section 3). Consequences:
+- Small files share blocks and streams. A 300-byte source file does not pay a cold start: the model's context simply
+  continues from the previous file. (Each stream start costs about 30 bytes on English text, section 8.)
+- Text files and binary files can be mixed freely: segmentation sends each part to the model or to Brotli.
+- A file may span several blocks, and a block may hold many files. A token may straddle the end of one file and the
+  start of the next: file boundaries are byte offsets in the content, nothing more.
+- To extract one file a reader decodes only the blocks that overlap its byte range (`original_offset`,
+  `original_len` of the block metadata).
+
+ORIGINAL (end record) is the size and BLAKE3 of the whole content stream.
+
+### File table (ENTRIES section of the end record)
+
+The table is in the end record because sizes and checksums are final only after the files have been read, and the
+end record is found from the end of the file without walking the blocks: listing an archive is immediate and needs no
+model.
+
+```
+ENTRIES := varint entry_count
+           varint method              0 = raw, 1 = Brotli (same ids and rules as blob_method)
+           varint raw_len             length of the table before compression
+           table bytes                to the end of the section
+
+table   := entry*                     entry_count entries, in content order
+entry   := u8 kind_flags              bits 0-1: type (0 = file, 1 = directory, 2 = symbolic link)
+                                      bit 2: has mtime   bit 3: has Unix mode   bit 4: has Windows attributes
+                                      bits 5-7: 0 (a reader refuses an entry with unknown bits)
+           string path
+           file only:    varint size, u64le xxh3_64(the file's bytes)
+           symlink only: string target
+           if bit 2:     signed varint seconds since 1970-01-01T00:00:00Z, varint nanoseconds (< 10^9)
+           if bit 3:     varint mode          permission bits only (mode & 0o7777)
+           if bit 4:     varint attributes    Windows FILE_ATTRIBUTE_* bits (READONLY 0x1, HIDDEN 0x2, SYSTEM 0x4, ARCHIVE 0x20)
+```
+
+- File `i` occupies content bytes `[o_i, o_i + size_i)` with `o_i` the sum of the sizes of the files before it.
+  The sum of all sizes equals the ORIGINAL size. Directories, symbolic links and empty files occupy nothing.
+- A directory entry is needed only for an empty directory or to carry a directory's time and mode: parent
+  directories of any entry are implied.
+- The per-file checksum lets a reader verify a single extracted file and name the damaged file. (Blocks have their
+  own checksums; the whole content has the BLAKE3.)
+- Owner and group ids are not stored (not portable). Hard links, devices, sockets and extended attributes are not
+  representable; a writer stores a hard link as a regular file and skips the others with a warning.
+- Limits: at most 2^32 entries; `raw_len` at most 2^30; the end record of an archive may be up to 2^31 bytes
+  (1 MiB for a single file).
+
+### Paths (rules for writers and readers)
+
+A path is UTF-8, relative, with `/` between components.
+1. Not empty; at most 4,096 bytes; each component 1 to 255 bytes.
+2. No leading `/`, no trailing `/`, no empty component, no component equal to `.` or `..`, no NUL byte.
+3. No two entries have the same path. A directory entry comes before the entries inside it.
+4. A writer on Windows converts `\` to `/` and drops the drive. A writer refuses a file name that is not valid
+   Unicode (it reports it and continues with the other files unless told to stop).
+A reader rejects an archive whose table breaks rules 1 to 3 before it writes anything.
+
+### Extraction safety
+
+A reader extracts below one destination directory and must never create or modify anything outside it:
+1. Paths are joined to the destination component by component. Rules 1 and 2 already exclude absolute paths and `..`.
+2. Before creating an entry, every existing parent component must be a real directory. If a component is a symbolic
+   link (or a Windows reparse point), the reader refuses the entry: it never writes *through* a link, including
+   one created by an earlier entry of the same archive.
+3. A symbolic-link entry is created only if its target is relative and, resolved lexically from the link's own
+   directory, stays inside the destination. Otherwise it is skipped with a warning. Readers may skip all links
+   (the default on Windows).
+4. Names the platform cannot represent safely are refused, not adapted silently: on Windows, components containing
+   `\ : * ? " < > |` or control characters, ending in a dot or a space, or equal to a reserved device name (`CON`,
+   `NUL`, `COM1`, ...). On case-insensitive file systems a reader refuses an entry that would overwrite a file
+   created by an earlier entry of the same archive.
+5. Existing files are not overwritten unless the user asked for it.
+6. Mode bits are applied with setuid, setgid and sticky cleared unless the user asked to keep them. Times are set
+   after the data is written, directory times and modes after their contents.
+7. A file is complete only after its xxh3 matched. On an error or a cancellation the reader removes what this run
+   created.
+
+### Order of entries
+
+The order is the writer's choice and is recorded by the table. It matters for size: neighbours share model context
+and the Brotli window. The reference writer puts directories first, then files sorted by (extension, path), so
+files of one kind are adjacent and, within a kind, files of one folder. Open point: a content-based order (group
+by detected language or by similarity) could do better.
+
+### Status
+
+Implemented in `tn-codec` (`archive.rs`): `tn compress DIR...` writes an archive, `tn decompress` extracts it with
+the rules above, `tn info` lists it. Symbolic links are written and read on Unix only; Windows attributes are stored
+and restored only on Windows. See the open points in section 8.
+
+## 6. Reading a file
 
 1. Check the magic, read and verify the header. Refuse unknown format versions, numerics, models, critical sections,
    predictor keys and coder ids, each with its own message.
@@ -185,12 +295,14 @@ the middle of a UTF-8 character. The encoder may use any tokenization whose byte
    range.
 3. For each block: unpack the blob, decode the streams, rebuild the bytes from the segments, and verify the block
    checksum. A mismatch here with an intact payload means the decoder's model or numerics differ from the encoder's.
-4. Verify the BLAKE3 of the whole output.
+4. Verify the BLAKE3 of the whole content.
+5. For an archive: read and check the file table first (step 2 gives the end record), then write the content into
+   the files it describes, under the extraction rules of section 5, checking each file's xxh3.
 
 Limits a reader enforces in draft v0: header and end record at most 1 MiB, block metadata at most 64 MiB, block size at
 most 2^30, at most 4096 streams per block, at most 2^24 tokens per stream, stream length at most `3 * tokens + 8` bytes.
 
-## 6. Versioning and compatibility guarantee
+## 7. Versioning and compatibility guarantee
 
 1. **A released format version or numerics version is frozen forever.** Any change to how bits are produced or interpreted
    gets a new version number, never a silent edit. That includes a table entry, a rounding rule, a kernel's semantics, a
@@ -210,7 +322,7 @@ Note on encoder determinism: the token streams depend only on the model, the num
 Brotli blob depends on the Brotli encoder (`brotli` crate, pinned in `Cargo.lock`). Any conforming Brotli decoder reads it,
 but a different encoder version may produce different (equally valid) blob bytes.
 
-## 7. Open points (to settle before v1)
+## 8. Open points (to settle before v1)
 
 - **Fixed overhead.** Header, block metadata and end record take about 340 bytes for a single-block file (header 226,
   of which the model identification is 104 and the tokenizer hash 36). On a small file that is visible in the
@@ -223,8 +335,12 @@ but a different encoder version may produce different (equally valid) blob bytes
 - A text mode for valid text in other encodings (Latin-1, UTF-16), which is binary today.
 - An optional block index in the end record for random access (the end record already has room for sections).
 - Input from a pipe on decompression (the reference reader needs a seekable file for the up-front scan).
+- Archives: a content-based entry order; priming the model with a file's name or type at its start; storing the
+  original file name and time for a single file (an optional section); one digest over table and content for signing;
+  whether tiny text files (below the 64-byte text threshold when isolated) should be joined before segmentation
+  (today a small text file between binary files is stored with Brotli).
 
-## 8. Changes since draft v0 revision 1
+## 9. Changes since draft v0 revision 1
 
 Revision 1 was the header-only draft of the prototype phase (`tn-model/src/format.rs`). Revision 2 is the first complete
 container. Format version stays 0 (draft); revision 1 files were never written.
@@ -241,3 +357,11 @@ container. Format version stays 0 (draft); revision 1 files were never written.
 | binary data: Brotli (method 1) or raw (method 0) per block | pure-Rust encoder and decoder, standardized bit stream |
 | tokens are defined as byte strings (section 4); text is verified against them | exact round trip without depending on the tokenizer library's decoder |
 | a block's token sequence is split into contiguous, equal-length streams | settled the "contiguous vs interleaved" open point: contiguous keeps each stream a normal text |
+
+Revision 3 (same day):
+
+| change | reason |
+| --- | --- |
+| CONTENT header section and ENTRIES end-record section: tar-style archives in the same `.tnc` extension (section 5) | folders and several files in one container; a single file is unchanged and pays nothing |
+| Brotli blob: decoder requirements stated normatively, encoder settings informatively; `blob_method` named a codec id | the stored stream is standard, the encoder is free |
+| end record size limit depends on the content kind | the file table of a large archive does not fit 1 MiB |

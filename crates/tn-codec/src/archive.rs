@@ -1,0 +1,539 @@
+//! Archives: several files and folders in one `.tnc` (FORMAT.md section 5).
+//!
+//! Writing: `collect` walks the inputs into a list of entries, `ArchiveSource` feeds the
+//! concatenated file bytes to the pipeline and returns the final file table.
+//! Reading: `ArchiveSink` is the pipeline's output; it cuts the content stream back into
+//! files under a destination directory, following the extraction-safety rules.
+
+use crate::container::{path_problem, Entry, EntryKind};
+use crate::pipeline::ContentSource;
+use anyhow::{bail, Context, Result};
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use xxhash_rust::xxh3::Xxh3;
+
+/// An entry to be written, with where its data comes from.
+#[derive(Clone, Debug)]
+pub struct Pending {
+    pub entry: Entry,
+    pub source: PathBuf,
+}
+
+/// The result of walking the inputs.
+#[derive(Clone, Debug, Default)]
+pub struct Collected {
+    /// directories first, then links, then files by (extension, path)
+    pub items: Vec<Pending>,
+    /// bytes of all files as found (they are read again, and re-measured, when compressing)
+    pub total_bytes: u64,
+    /// what was left out and why
+    pub skipped: Vec<String>,
+}
+
+fn mtime_of(md: &std::fs::Metadata) -> Option<(i64, u32)> {
+    let t = md.modified().ok()?;
+    Some(match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            // before 1970: floor to the second below
+            let d = e.duration();
+            if d.subsec_nanos() == 0 {
+                (-(d.as_secs() as i64), 0)
+            } else {
+                (-(d.as_secs() as i64) - 1, 1_000_000_000 - d.subsec_nanos())
+            }
+        }
+    })
+}
+
+#[cfg(unix)]
+fn unix_mode_of(md: &std::fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Some(md.permissions().mode() & 0o7777)
+}
+#[cfg(not(unix))]
+fn unix_mode_of(_md: &std::fs::Metadata) -> Option<u32> {
+    None
+}
+
+#[cfg(windows)]
+fn win_attr_of(md: &std::fs::Metadata) -> Option<u32> {
+    use std::os::windows::fs::MetadataExt;
+    Some(md.file_attributes() & 0x27)
+}
+#[cfg(not(windows))]
+fn win_attr_of(_md: &std::fs::Metadata) -> Option<u32> {
+    None
+}
+
+fn walk(disk: &Path, name: &str, out: &mut Collected) -> Result<()> {
+    let md = std::fs::symlink_metadata(disk).with_context(|| format!("cannot read {}", disk.display()))?;
+    if let Some(why) = path_problem(name) {
+        out.skipped.push(format!("{}: {why}", disk.display()));
+        return Ok(());
+    }
+    let base = Entry { path: name.to_string(), mtime: mtime_of(&md), unix_mode: unix_mode_of(&md), win_attr: win_attr_of(&md), ..Default::default() };
+    let ft = md.file_type();
+    if ft.is_symlink() {
+        match std::fs::read_link(disk).ok().and_then(|t| t.to_str().map(|s| s.replace('\\', "/"))) {
+            Some(target) if !target.is_empty() => out.items.push(Pending { entry: Entry { kind: EntryKind::Symlink, target, unix_mode: None, ..base }, source: disk.to_path_buf() }),
+            _ => out.skipped.push(format!("{}: symbolic link with an unreadable target", disk.display())),
+        }
+    } else if ft.is_dir() {
+        out.items.push(Pending { entry: Entry { kind: EntryKind::Dir, ..base }, source: disk.to_path_buf() });
+        let mut names: Vec<std::ffi::OsString> = Vec::new();
+        for e in std::fs::read_dir(disk).with_context(|| format!("cannot list {}", disk.display()))? {
+            names.push(e.with_context(|| format!("cannot list {}", disk.display()))?.file_name());
+        }
+        names.sort();
+        for n in names {
+            match n.to_str() {
+                Some(s) => walk(&disk.join(&n), &format!("{name}/{s}"), out)?,
+                None => out.skipped.push(format!("{}: the name is not valid Unicode", disk.join(&n).display())),
+            }
+        }
+    } else if ft.is_file() {
+        out.total_bytes += md.len();
+        out.items.push(Pending { entry: Entry { kind: EntryKind::File, size: md.len(), ..base }, source: disk.to_path_buf() });
+    } else {
+        out.skipped.push(format!("{}: not a regular file, directory or link", disk.display()));
+    }
+    Ok(())
+}
+
+fn extension(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match name.rfind('.') {
+        Some(i) if i > 0 => name[i + 1..].to_lowercase(),
+        _ => String::new(),
+    }
+}
+
+/// Walk `inputs` (files and directories) into the entry list of an archive. Each input
+/// appears under its own name at the top of the archive; a directory brings everything
+/// below it. Symbolic links are stored as links, never followed.
+pub fn collect(inputs: &[PathBuf]) -> Result<Collected> {
+    let mut out = Collected::default();
+    let mut tops: HashSet<String> = HashSet::new();
+    for input in inputs {
+        let abs = std::path::absolute(input).with_context(|| format!("cannot resolve {}", input.display()))?;
+        let name = match abs.components().next_back() {
+            Some(Component::Normal(n)) => n.to_str().with_context(|| format!("{}: the name is not valid Unicode", input.display()))?.to_string(),
+            _ => bail!("{}: cannot add a file system root or '..' to an archive; name a folder", input.display()),
+        };
+        if !tops.insert(name.clone()) {
+            bail!("two inputs are both named '{name}'; an archive cannot hold both at its top level");
+        }
+        walk(input, &name, &mut out)?;
+    }
+    // directories first (a directory precedes its contents), then links, then files grouped
+    // by extension so that files of one kind are neighbours in the content stream
+    let rank = |k: EntryKind| match k {
+        EntryKind::Dir => 0,
+        EntryKind::Symlink => 1,
+        EntryKind::File => 2,
+    };
+    out.items.sort_by_cached_key(|p| (rank(p.entry.kind), if p.entry.kind == EntryKind::File { extension(&p.entry.path) } else { String::new() }, p.entry.path.clone()));
+    Ok(out)
+}
+
+/// The content stream of an archive: the files of `items` one after the other. Sizes and
+/// checksums are taken from what is actually read.
+pub struct ArchiveSource {
+    items: Vec<Pending>,
+    next: usize,
+    current: Option<(File, usize)>,
+    hasher: Xxh3,
+    size: u64,
+}
+
+impl ArchiveSource {
+    pub fn new(items: Vec<Pending>) -> ArchiveSource {
+        ArchiveSource { items, next: 0, current: None, hasher: Xxh3::new(), size: 0 }
+    }
+}
+
+impl ContentSource for ArchiveSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.current.is_none() {
+                while self.next < self.items.len() && self.items[self.next].entry.kind != EntryKind::File {
+                    self.next += 1;
+                }
+                if self.next == self.items.len() {
+                    return Ok(0);
+                }
+                let i = self.next;
+                self.next += 1;
+                let path = &self.items[i].source;
+                let f = File::open(path).map_err(|e| std::io::Error::new(e.kind(), format!("cannot open {}: {e}", path.display())))?;
+                self.current = Some((f, i));
+                self.hasher = Xxh3::new();
+                self.size = 0;
+            }
+            let (f, i) = self.current.as_mut().unwrap();
+            let n = f.read(buf).map_err(|e| std::io::Error::new(e.kind(), format!("cannot read {}: {e}", self.items[*i].source.display())))?;
+            if n > 0 {
+                self.hasher.update(&buf[..n]);
+                self.size += n as u64;
+                return Ok(n);
+            }
+            let i = *i;
+            self.items[i].entry.size = self.size;
+            self.items[i].entry.xxh3 = self.hasher.digest();
+            self.current = None;
+        }
+    }
+
+    fn entries(&mut self) -> Result<Option<Vec<Entry>>> {
+        if self.current.is_some() || self.items[self.next..].iter().any(|p| p.entry.kind == EntryKind::File) {
+            bail!("internal error: the file table was requested before the content was read");
+        }
+        // a file never opened (none here) keeps size 0; empty files get the hash of nothing
+        let empty = Xxh3::new().digest();
+        Ok(Some(
+            self.items
+                .iter()
+                .map(|p| {
+                    let mut e = p.entry.clone();
+                    if e.kind == EntryKind::File && e.size == 0 {
+                        e.xxh3 = empty;
+                    }
+                    e
+                })
+                .collect(),
+        ))
+    }
+
+    fn is_archive(&self) -> bool {
+        true
+    }
+}
+
+// ---- extraction ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExtractOptions {
+    /// replace existing files
+    pub overwrite: bool,
+    /// apply setuid / setgid / sticky bits instead of clearing them
+    pub keep_special_mode_bits: bool,
+    /// do not create symbolic links (always the case outside Unix)
+    pub skip_links: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ExtractReport {
+    pub files: u64,
+    pub dirs: u64,
+    pub links: u64,
+    /// entries that were not created, with the reason
+    pub skipped: Vec<String>,
+}
+
+/// Why a path component cannot be created on Windows, or `None`.
+pub fn windows_name_problem(c: &str) -> Option<&'static str> {
+    if c.chars().any(|ch| matches!(ch, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || (ch as u32) < 0x20) {
+        return Some("character not allowed in Windows file names");
+    }
+    if c.ends_with('.') || c.ends_with(' ') {
+        return Some("name ends with a dot or a space");
+    }
+    let stem = c.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit() && stem.as_bytes()[3] != b'0');
+    if reserved {
+        return Some("reserved Windows device name");
+    }
+    None
+}
+
+/// Whether a relative link target, resolved lexically from the directory of `link_path`,
+/// stays inside the archive root.
+pub fn link_target_is_safe(link_path: &str, target: &str) -> bool {
+    if target.is_empty() || target.starts_with('/') || target.contains('\0') || target.contains('\\') || target.contains(':') {
+        return false;
+    }
+    let mut depth = link_path.split('/').count() as i64 - 1;
+    for c in target.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => depth += 1,
+        }
+    }
+    true
+}
+
+/// The pipeline's output for an archive: writes the content stream into the files of the
+/// table below `root`. Call `finish` after the pipeline succeeded; if the sink is dropped
+/// without it, everything this run created is removed.
+pub struct ArchiveSink {
+    root: PathBuf,
+    entries: Vec<Entry>,
+    opts: ExtractOptions,
+    /// index of the next file entry to open
+    next: usize,
+    current: Option<(File, usize, u64, PathBuf)>,
+    hasher: Xxh3,
+    created_files: Vec<PathBuf>,
+    created_dirs: Vec<PathBuf>,
+    created_lower: HashSet<String>,
+    report: ExtractReport,
+    done: bool,
+}
+
+impl ArchiveSink {
+    /// Checks the whole table against the destination before anything is written:
+    /// path rules, platform names, and (without `overwrite`) that no target exists.
+    pub fn new(root: &Path, entries: Vec<Entry>, opts: ExtractOptions) -> Result<ArchiveSink> {
+        for e in &entries {
+            if let Some(why) = path_problem(&e.path) {
+                bail!("unsafe archive entry '{}': {why}", e.path.escape_debug());
+            }
+            if cfg!(windows) {
+                if let Some(why) = e.path.split('/').find_map(windows_name_problem) {
+                    bail!("archive entry '{}' cannot be created on Windows: {why}", e.path);
+                }
+            }
+            if !opts.overwrite && e.kind != EntryKind::Dir {
+                let p = root.join(&e.path);
+                if std::fs::symlink_metadata(&p).is_ok() {
+                    bail!("{} exists (use --force to overwrite)", p.display());
+                }
+            }
+        }
+        std::fs::create_dir_all(root).with_context(|| format!("cannot create {}", root.display()))?;
+        let mut s = ArchiveSink { root: root.to_path_buf(), entries, opts, next: 0, current: None, hasher: Xxh3::new(), created_files: Vec::new(), created_dirs: Vec::new(), created_lower: HashSet::new(), report: ExtractReport::default(), done: false };
+        // directories first: they are cheap, and an unsafe layout fails before model work
+        for i in 0..s.entries.len() {
+            if s.entries[i].kind == EntryKind::Dir {
+                let path = s.entries[i].path.clone();
+                s.make_dirs(&path)?;
+                s.report.dirs += 1;
+            }
+        }
+        Ok(s)
+    }
+
+    /// Create (or accept) every directory of `rel`, refusing to pass through anything that
+    /// is not a real directory.
+    fn make_dirs(&mut self, rel: &str) -> Result<PathBuf> {
+        let mut p = self.root.clone();
+        if rel.is_empty() {
+            return Ok(p);
+        }
+        for c in rel.split('/') {
+            p.push(c);
+            match std::fs::symlink_metadata(&p) {
+                Ok(md) if md.file_type().is_dir() => {}
+                Ok(_) => bail!("refusing to extract through {}: it is not a directory (a link or a file)", p.display()),
+                Err(_) => {
+                    std::fs::create_dir(&p).with_context(|| format!("cannot create directory {}", p.display()))?;
+                    self.created_dirs.push(p.clone());
+                }
+            }
+        }
+        Ok(p)
+    }
+
+    /// Parent directory made safe, then the final path of entry `i`, with the name free.
+    fn prepare(&mut self, i: usize) -> Result<PathBuf> {
+        let rel = self.entries[i].path.clone();
+        let (dir, name) = match rel.rfind('/') {
+            Some(k) => (&rel[..k], &rel[k + 1..]),
+            None => ("", &rel[..]),
+        };
+        let mut p = self.make_dirs(dir)?;
+        p.push(name);
+        let lower = rel.to_lowercase();
+        if let Ok(md) = std::fs::symlink_metadata(&p) {
+            if self.created_lower.contains(&lower) {
+                bail!("archive entry '{rel}' would overwrite a file created by an earlier entry (names differ only by case on this file system)");
+            }
+            if !self.opts.overwrite {
+                bail!("{} exists (use --force to overwrite)", p.display());
+            }
+            if md.file_type().is_dir() {
+                bail!("{} is a directory; the archive has a file of that name", p.display());
+            }
+            std::fs::remove_file(&p).with_context(|| format!("cannot replace {}", p.display()))?;
+        }
+        self.created_lower.insert(lower);
+        Ok(p)
+    }
+
+    fn open_next(&mut self) -> Result<bool> {
+        while self.next < self.entries.len() && self.entries[self.next].kind != EntryKind::File {
+            self.next += 1;
+        }
+        if self.next == self.entries.len() {
+            return Ok(false);
+        }
+        let i = self.next;
+        self.next += 1;
+        let p = self.prepare(i)?;
+        let f = std::fs::OpenOptions::new().write(true).create_new(true).open(&p).with_context(|| format!("cannot create {}", p.display()))?;
+        self.created_files.push(p.clone());
+        self.current = Some((f, i, self.entries[i].size, p));
+        self.hasher = Xxh3::new();
+        Ok(true)
+    }
+
+    fn close_current(&mut self) -> Result<()> {
+        let (f, i, _, p) = self.current.take().expect("a file is open");
+        let e = &self.entries[i];
+        if self.hasher.digest() != e.xxh3 {
+            bail!("archive entry '{}': checksum mismatch after decoding", e.path);
+        }
+        if let Some(t) = e.mtime.and_then(system_time) {
+            let _ = f.set_modified(t);
+        }
+        drop(f);
+        apply_mode(&p, e, &self.opts);
+        self.report.files += 1;
+        Ok(())
+    }
+
+    fn write_content(&mut self, mut buf: &[u8]) -> Result<()> {
+        while !buf.is_empty() {
+            if self.current.is_none() && !self.open_next()? {
+                bail!("the archive's content is longer than its file table");
+            }
+            let (f, _, left, p) = self.current.as_mut().unwrap();
+            let n = (*left).min(buf.len() as u64) as usize;
+            if n > 0 {
+                f.write_all(&buf[..n]).with_context(|| format!("cannot write {}", p.display()))?;
+                self.hasher.update(&buf[..n]);
+                *left -= n as u64;
+                buf = &buf[n..];
+            }
+            if *left == 0 {
+                self.close_current()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Complete the extraction: empty files, links, directory times and modes.
+    pub fn finish(mut self) -> Result<ExtractReport> {
+        // files of size 0 at the end of the table (and a table without content)
+        loop {
+            if let Some((_, _, left, _)) = &self.current {
+                if *left != 0 {
+                    bail!("the archive's content is shorter than its file table");
+                }
+                self.close_current()?;
+            }
+            if !self.open_next()? {
+                break;
+            }
+        }
+        for i in 0..self.entries.len() {
+            if self.entries[i].kind == EntryKind::Symlink {
+                self.make_link(i)?;
+            }
+        }
+        // deepest directories first, so that setting a time is not undone by a child
+        let mut dirs: Vec<usize> = (0..self.entries.len()).filter(|&i| self.entries[i].kind == EntryKind::Dir).collect();
+        dirs.sort_by_key(|&i| std::cmp::Reverse(self.entries[i].path.matches('/').count()));
+        for i in dirs {
+            let e = &self.entries[i];
+            let p = self.root.join(&e.path);
+            apply_mode(&p, e, &self.opts);
+            if let Some(t) = e.mtime.and_then(system_time) {
+                if let Ok(f) = File::open(&p) {
+                    let _ = f.set_modified(t);
+                }
+            }
+        }
+        self.done = true;
+        Ok(std::mem::take(&mut self.report))
+    }
+
+    fn make_link(&mut self, i: usize) -> Result<()> {
+        let e = self.entries[i].clone();
+        if self.opts.skip_links || !cfg!(unix) {
+            self.report.skipped.push(format!("{}: symbolic link not created", e.path));
+            return Ok(());
+        }
+        if !link_target_is_safe(&e.path, &e.target) {
+            self.report.skipped.push(format!("{}: symbolic link to '{}' points outside the archive", e.path, e.target.escape_debug()));
+            return Ok(());
+        }
+        let p = self.prepare(i)?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&e.target, &p).with_context(|| format!("cannot create link {}", p.display()))?;
+            self.created_files.push(p);
+            self.report.links += 1;
+        }
+        #[cfg(not(unix))]
+        let _ = p;
+        Ok(())
+    }
+}
+
+fn system_time((s, ns): (i64, u32)) -> Option<SystemTime> {
+    if s >= 0 {
+        UNIX_EPOCH.checked_add(Duration::new(s as u64, ns))
+    } else {
+        UNIX_EPOCH.checked_sub(Duration::from_secs(s.unsigned_abs()))?.checked_add(Duration::from_nanos(ns as u64))
+    }
+}
+
+#[allow(unused_variables)]
+fn apply_mode(p: &Path, e: &Entry, opts: &ExtractOptions) {
+    #[cfg(unix)]
+    if let Some(m) = e.unix_mode {
+        use std::os::unix::fs::PermissionsExt;
+        let m = if opts.keep_special_mode_bits { m & 0o7777 } else { m & 0o777 };
+        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
+    }
+    #[cfg(windows)]
+    if let Some(a) = e.win_attr {
+        if a & 1 != 0 {
+            if let Ok(md) = std::fs::metadata(p) {
+                let mut perm = md.permissions();
+                perm.set_readonly(true);
+                let _ = std::fs::set_permissions(p, perm);
+            }
+        }
+    }
+}
+
+impl Write for ArchiveSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.write_content(buf).map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for ArchiveSink {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        self.current = None;
+        for f in self.created_files.iter().rev() {
+            let _ = std::fs::remove_file(f);
+        }
+        for d in self.created_dirs.iter().rev() {
+            let _ = std::fs::remove_dir(d);
+        }
+    }
+}

@@ -1,2 +1,3 @@
 tests/golden/*.orig binary
 tests/golden/*.tnc binary
+tests/golden/*.dir/** binary
