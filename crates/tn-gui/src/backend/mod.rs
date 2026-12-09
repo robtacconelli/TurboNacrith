@@ -27,9 +27,18 @@ pub enum Op {
 pub struct JobSpec {
     pub id: u64,
     pub op: Op,
-    pub input: PathBuf,
-    /// final output path (the backend writes `<output>.part` and renames at the end)
+    /// compress: one file, or several files and folders (these make an archive).
+    /// Extract: the one `.tnc` file.
+    pub inputs: Vec<PathBuf>,
+    /// compress, and extract of a single file: the final output file (written as
+    /// `<output>.part` and renamed at the end). Extract of an archive: the folder to
+    /// extract into (created if needed).
     pub output: PathBuf,
+    /// what the user ends up with: `output`, except for an archive with one top-level
+    /// item extracted straight into `output`, where it is that item
+    pub result: PathBuf,
+    /// several files or folders in one `.tnc` (compress: will be; extract: the input is one)
+    pub archive: bool,
     /// the user agreed to replace an existing output file
     pub overwrite: bool,
     pub device: DeviceChoice,
@@ -39,6 +48,13 @@ pub struct JobSpec {
     pub verify: bool,
     /// folder with the model files; `None` = the per-user cache (downloaded on first use)
     pub model_dir: Option<PathBuf>,
+}
+
+impl JobSpec {
+    /// The first (for extraction: the only) input.
+    pub fn input(&self) -> &Path {
+        self.inputs.first().map(|p| p.as_path()).unwrap_or(Path::new(""))
+    }
 }
 
 /// What a running job is doing right now.
@@ -301,6 +317,12 @@ pub struct JobSummary {
     /// the result was extracted again and compared (compress), or all checksums passed (extract)
     pub verified: bool,
     pub device: Option<DeviceInfo>,
+    /// an archive was written or extracted
+    pub archive: bool,
+    /// files in the archive (written or created); 1 for a single file
+    pub files: u64,
+    /// entries left out, each with its reason (unreadable names, special files, links)
+    pub skipped: Vec<String>,
 }
 
 /// Measured speed of one device. Cached in the config file.
@@ -359,10 +381,33 @@ pub struct TncInfo {
     pub block_size: u64,
     pub max_streams_bound: u64,
     pub creator: Option<String>,
+    /// several files and folders (true) or one file (false)
+    pub archive: bool,
+    /// the file table of an archive
+    pub entries: Vec<EntryInfo>,
     // ---- body (present when the whole file could be walked) ----
     pub body: Option<TncBody>,
     /// why the body could not be read (damaged or incomplete file)
     pub problem: Option<UserError>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EntryType {
+    #[default]
+    File,
+    Folder,
+    Link,
+}
+
+/// One line of an archive's file table.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct EntryInfo {
+    pub kind: EntryType,
+    /// path inside the archive, `/`-separated
+    pub path: String,
+    pub size: u64,
+    /// seconds since 1970, if recorded
+    pub modified_unix: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]

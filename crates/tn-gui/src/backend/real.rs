@@ -1,7 +1,7 @@
 //! The real compressor: `tn-codec` driven through `tn-runtime` (model store, device
 //! selection, engine reuse) on the CPU or a wgpu adapter.
 
-use super::{Calibration, CancelHook, CodecBackend, JobSpec, JobSummary, Live, ModelStatus, Op, PartFile, Phase, ProgressSource, Reading, TncBody, TncInfo, Tools};
+use super::{Calibration, CancelHook, CodecBackend, EntryInfo, EntryType, JobSpec, JobSummary, Live, ModelStatus, Op, PartFile, Phase, ProgressSource, Reading, TncBody, TncInfo, Tools};
 use crate::device::{self, DeviceChoice, DeviceInfo, DeviceKind};
 use crate::errors::{ErrorKind, UserError};
 use crate::estimate::BYTES_PER_TOKEN;
@@ -94,15 +94,36 @@ impl RealBackend {
         live.set_streams(spec.streams as u64);
         ensure_model(spec.model_dir.as_deref(), &prog).map_err(err)?;
 
-        let f = std::fs::File::open(&spec.input).with_context(|| format!("cannot open {}", spec.input.display())).map_err(err)?;
-        let len = f.metadata().with_context(|| format!("cannot read {}", spec.input.display())).map_err(err)?.len();
-        let mut reader = BufReader::with_capacity(1 << 20, f);
+        let archive = spec.archive || tn_codec::files::needs_archive(&spec.inputs);
         let mut out = PartFile::create(&spec.output, spec.overwrite)?;
         let params = Params { max_streams: spec.streams.max(1), creator: Some(format!("TurboNacrith {}", crate::APP_VERSION)), ..Default::default() };
         let cfg_dir = model_folder(spec.model_dir.as_deref());
         let (provider, _) = self.provider(device_id, spec.model_dir.as_deref());
         let mut tap = Tap { inner: provider, live, on_gpu, cfg_dir, report_streams: false };
-        let st = pipeline::compress(&mut reader, Some(len), out.writer(), &params, &mut tap, &prog).map_err(err)?;
+        let mut skipped = Vec::new();
+        let st = if archive {
+            // the same steps as tn_codec::files::compress_paths, but with our own part file
+            // so that the result can be double-checked before it gets its final name
+            let mut found = tn_codec::archive::collect(&spec.inputs).map_err(err)?;
+            let own: Vec<PathBuf> = [spec.output.as_path(), out.part_path()].iter().filter_map(|p| std::path::absolute(p).ok()).collect();
+            found.items.retain(|it| match std::path::absolute(&it.source) {
+                Ok(a) if own.contains(&a) => {
+                    found.total_bytes = found.total_bytes.saturating_sub(it.entry.size);
+                    false
+                }
+                _ => true,
+            });
+            prog.set_total(found.total_bytes);
+            skipped = std::mem::take(&mut found.skipped);
+            let mut src = tn_codec::archive::ArchiveSource::new(found.items);
+            pipeline::compress_content(&mut src, None, out.writer(), &params, &mut tap, &prog).map_err(err)?
+        } else {
+            let input = spec.input();
+            let f = std::fs::File::open(input).with_context(|| format!("cannot open {}", input.display())).map_err(err)?;
+            let len = f.metadata().with_context(|| format!("cannot read {}", input.display())).map_err(err)?.len();
+            let mut reader = BufReader::with_capacity(1 << 20, f);
+            pipeline::compress(&mut reader, Some(len), out.writer(), &params, &mut tap, &prog).map_err(err)?
+        };
         let s = prog.snapshot();
 
         let mut verify_secs = 0.0;
@@ -129,7 +150,7 @@ impl RealBackend {
         live.set_phase(Phase::Finishing);
         out.commit().context("writing the output").map_err(err)?;
         Ok(JobSummary {
-            output: spec.output.clone(),
+            output: spec.result.clone(),
             original_bytes: st.original,
             compressed_bytes: st.compressed,
             tokens: st.tokens,
@@ -145,6 +166,9 @@ impl RealBackend {
             engine: st.engine.unwrap_or_default(),
             verified: spec.verify,
             device: dev,
+            archive,
+            files: if archive { st.entries } else { 1 },
+            skipped,
         })
     }
 
@@ -154,23 +178,37 @@ impl RealBackend {
         let prog = Arc::new(Progress::new());
         follow(live, &prog, false);
         // look at the file before touching the model or the output path
-        let idx = tn_codec::inspect_file(&spec.input, false).map_err(err)?;
+        let input = spec.input();
+        let idx = tn_codec::inspect_file(input, false).map_err(err)?;
+        let archive = idx.trailer.entries.is_some();
         let text_bytes: u64 = idx.blocks.iter().map(|b| b.meta.text_len()).sum();
         if idx.tokens() > 0 {
             ensure_model(spec.model_dir.as_deref(), &prog).map_err(err)?;
         }
-        let f = std::fs::File::open(&spec.input).with_context(|| format!("cannot open {}", spec.input.display())).map_err(err)?;
-        let mut reader = BufReader::with_capacity(1 << 20, f);
-        let mut out = PartFile::create(&spec.output, spec.overwrite)?;
         let cfg_dir = model_folder(spec.model_dir.as_deref());
         let (provider, _) = self.provider(device_id, spec.model_dir.as_deref());
         let mut tap = Tap { inner: provider, live, on_gpu, cfg_dir, report_streams: true };
-        let st = pipeline::decompress(&mut reader, out.writer(), &mut tap, &DecodeOptions::default(), &prog).map_err(err)?;
+        let (mut files, mut skipped) = (1u64, Vec::new());
+        let st = if archive {
+            // into a folder; on an error or a cancel the codec removes whatever it created
+            let xopts = tn_codec::archive::ExtractOptions { overwrite: spec.overwrite, ..Default::default() };
+            let (st, report) = tn_codec::extract_archive(input, &spec.output, xopts, &DecodeOptions::default(), &mut tap, &prog).map_err(err)?;
+            files = report.files;
+            skipped = report.skipped;
+            live.set_phase(Phase::Finishing);
+            st
+        } else {
+            let f = std::fs::File::open(input).with_context(|| format!("cannot open {}", input.display())).map_err(err)?;
+            let mut reader = BufReader::with_capacity(1 << 20, f);
+            let mut out = PartFile::create(&spec.output, spec.overwrite)?;
+            let st = pipeline::decompress(&mut reader, out.writer(), &mut tap, &DecodeOptions::default(), &prog).map_err(err)?;
+            live.set_phase(Phase::Finishing);
+            out.commit().context("writing the output").map_err(err)?;
+            st
+        };
         let s = prog.snapshot();
-        live.set_phase(Phase::Finishing);
-        out.commit().context("writing the output").map_err(err)?;
         Ok(JobSummary {
-            output: spec.output.clone(),
+            output: spec.result.clone(),
             original_bytes: st.original,
             compressed_bytes: st.compressed,
             tokens: st.tokens,
@@ -186,6 +224,9 @@ impl RealBackend {
             engine: st.engine.unwrap_or_default(),
             verified: true,
             device: dev,
+            archive,
+            files,
+            skipped,
         })
     }
 
@@ -430,12 +471,30 @@ pub fn inspect_tnc(path: &Path) -> Result<TncInfo, UserError> {
         block_size: h.block_size,
         max_streams_bound: h.max_streams,
         creator: h.creator.clone(),
+        archive: h.content_kind == container::CONTENT_ARCHIVE,
+        entries: Vec::new(),
         body: None,
         problem: None,
+    };
+    let table = |entries: &[container::Entry]| -> Vec<EntryInfo> {
+        entries
+            .iter()
+            .map(|e| EntryInfo {
+                kind: match e.kind {
+                    container::EntryKind::File => EntryType::File,
+                    container::EntryKind::Dir => EntryType::Folder,
+                    container::EntryKind::Symlink => EntryType::Link,
+                },
+                path: e.path.clone(),
+                size: e.size,
+                modified_unix: e.mtime.map(|m| m.0),
+            })
+            .collect()
     };
     match tn_codec::inspect_file(path, true) {
         Ok(idx) => {
             let t = &idx.trailer;
+            info.entries = t.entries.as_deref().map(table).unwrap_or_default();
             let (mut text, mut bin, mut text_stored, mut bin_stored) = (0u64, 0u64, 0u64, 0u64);
             for b in &idx.blocks {
                 text += b.meta.text_len();
@@ -457,7 +516,13 @@ pub fn inspect_tnc(path: &Path) -> Result<TncInfo, UserError> {
                 payload_checksums_ok: true,
             });
         }
-        Err(e) => info.problem = Some(UserError::from_anyhow(&e, false)),
+        Err(e) => {
+            // a damaged archive may still have a readable file table at its end
+            if let Ok((_, t)) = tn_codec::files::read_ends(path) {
+                info.entries = t.entries.as_deref().map(table).unwrap_or_default();
+            }
+            info.problem = Some(UserError::from_anyhow(&e, false));
+        }
     }
     Ok(info)
 }

@@ -20,13 +20,13 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
         if tool_button(ui, Icon::AddFiles, "Add files", true, false).on_hover_text("Choose files to compress or extract.\nYou can also drop files and folders onto the window.").clicked() {
             app.pick_and_add();
         }
-        if tool_button(ui, Icon::AddFolder, "Add folder", true, false).on_hover_text("Add every file inside a folder.").clicked() {
+        if tool_button(ui, Icon::AddFolder, "Add folder", true, false).on_hover_text("Add a whole folder. It is compressed into one file, with everything inside it.").clicked() {
             app.pick_and_add_folder();
         }
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
-        let what = if app.selected.is_empty() { "all files in the list" } else { "the selected files" };
+        let what = if app.selected.is_empty() { "everything in the list" } else { "the selected items" };
         let can = app.can_compress();
         if tool_button(ui, Icon::Compress, "Compress", can, true)
             .on_hover_text(format!("Make {what} smaller.\nYou will see how long it takes before anything starts."))
@@ -128,11 +128,11 @@ pub fn file_list(app: &mut App, ui: &mut Ui) {
             .striped(true)
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::remainder().at_least(140.0).clip(true))
+            .column(Column::exact(74.0))
+            .column(Column::exact(124.0))
+            .column(Column::exact(164.0))
             .column(Column::remainder().at_least(150.0).clip(true))
-            .column(Column::exact(84.0))
-            .column(Column::exact(136.0))
-            .column(Column::exact(176.0))
-            .column(Column::initial(250.0).at_least(140.0).clip(true))
             .min_scrolled_height(60.0)
             .header(26.0, |mut h| {
                 for (title, tip) in [
@@ -166,14 +166,14 @@ pub fn file_list(app: &mut App, ui: &mut Ui) {
                     });
                     row.col(|ui| {
                         ui.add_space(6.0);
-                        ui.label(f.kind.label());
+                        ui.label(f.type_label());
                     });
                     row.col(|ui| {
                         ui.add_space(6.0);
-                        let text = RichText::new(f.kind.method());
+                        let text = RichText::new(f.method());
                         let text = if f.kind == FileKind::Tnc || f.kind == FileKind::Empty { text.weak() } else { text };
                         let detail = match f.kind {
-                            FileKind::Mixed => format!("{}\nAbout {:.0}% of this file is text.", f.kind.method_technical(), f.text_fraction * 100.0),
+                            FileKind::Mixed | FileKind::Folder => format!("{}\nAbout {:.0}% of it is text.", f.kind.method_technical(), f.text_fraction * 100.0),
                             k => k.method_technical().to_string(),
                         };
                         ui.label(text).on_hover_text(detail);
@@ -328,7 +328,7 @@ fn job_card(ui: &mut Ui, j: &Job, now: f64, details: bool) -> CardAction {
         };
         ui.horizontal(|ui| {
             ui.label(RichText::new(verb).weak());
-            ui.add(Label::new(RichText::new(&j.name).strong()).truncate()).on_hover_text(j.spec.input.to_string_lossy());
+            ui.add(Label::new(RichText::new(&j.name).strong()).truncate()).on_hover_text(j.spec.inputs.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>().join("\n"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| match &j.state {
                 JobState::Running | JobState::Waiting => {
                     let stopping = j.is_stopping();
@@ -356,9 +356,12 @@ fn job_card(ui: &mut Ui, j: &Job, now: f64, details: bool) -> CardAction {
             JobState::Done(s) => {
                 ui.label(j.phase_text());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Saved as").weak());
-                    ui.add(Label::new(s.output.to_string_lossy()).truncate());
+                    ui.label(RichText::new(if j.spec.op == Op::Extract && s.archive { "Saved in" } else { "Saved as" }).weak());
+                    ui.add(Label::new(s.output.to_string_lossy()).truncate()).on_hover_text(s.output.to_string_lossy());
                 });
+                if !s.skipped.is_empty() {
+                    ui.label(RichText::new(format!("{} left out (special files or names that cannot be stored)", crate::jobs::files_words(s.skipped.len() as u64))).color(p.warn)).on_hover_text(s.skipped.join("\n"));
+                }
                 if details {
                     let share = if s.work_secs > 0.0 { format!("{:.0}% in the model", 100.0 * s.model_secs / s.work_secs) } else { String::new() };
                     ui.label(
@@ -440,13 +443,15 @@ pub fn device_selector(app: &mut App, ui: &mut Ui, id: &str, width: f32) {
         None => "Automatic".to_string(),
     };
     let current = match &app.config.device {
+        // in the narrow device panel the name is shown right below
+        DeviceChoice::Auto if width < 300.0 => "Automatic (fastest found)".to_string(),
         DeviceChoice::Auto => auto_label.clone(),
         other => app.devices.iter().find(|d| d.choice == *other).map(|d| d.label()).unwrap_or_else(|| auto_label.clone()),
     };
     let busy = app.queue.has_active() || app.is_calibrating();
     let mut pick: Option<DeviceChoice> = None;
     ui.add_enabled_ui(!busy, |ui| {
-        egui::ComboBox::from_id_salt(id).width(width).selected_text(fmt::middle_ellipsis(&current, 34)).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt(id).width(width).truncate().selected_text(current.as_str()).show_ui(ui, |ui| {
             if ui.selectable_label(app.config.device == DeviceChoice::Auto, &auto_label).on_hover_text("Use the fastest device found.").clicked() {
                 pick = Some(DeviceChoice::Auto);
             }
@@ -483,6 +488,25 @@ fn kv(ui: &mut Ui, key: &str, value: impl Into<egui::WidgetText>, tip: &str) {
 
 pub fn device_panel(app: &mut App, ui: &mut Ui) {
     ui.add_space(6.0);
+    // the bottom line of the panel first, so that nothing above can run into it
+    ui.set_max_width(ui.available_width() - 4.0);
+    let full = ui.available_rect_before_wrap();
+    let foot = egui::Rect::from_min_max(egui::pos2(full.left(), full.bottom() - 30.0), full.right_bottom());
+    ui.scope_builder(egui::UiBuilder::new().max_rect(foot), |ui| {
+        let mut d = app.config.show_details;
+        if ui.checkbox(&mut d, "Show technical details").on_hover_text("Tokens per second, engine names and other numbers for the curious.").changed() {
+            app.config.show_details = d;
+            app.save_config();
+        }
+    });
+    let body = egui::Rect::from_min_max(full.min, egui::pos2(full.right(), full.bottom() - 36.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+        ui.set_clip_rect(body.intersect(ui.clip_rect()));
+        ScrollArea::vertical().id_salt("device_scroll").auto_shrink([false, false]).show(ui, |ui| device_body(app, ui));
+    });
+}
+
+fn device_body(app: &mut App, ui: &mut Ui) {
     ui.label(RichText::new("Device").strong().size(16.0));
     ui.label(RichText::new("What does the work").weak().small());
     ui.add_space(2.0);
@@ -552,7 +576,7 @@ pub fn device_panel(app: &mut App, ui: &mut Ui) {
         ui.label(RichText::new("Speed, last moments").strong());
         let pts: Vec<f32> = j.tracker.spark().collect();
         let max = pts.iter().copied().fold(0.0f32, f32::max);
-        sparkline(ui, &pts, 46.0).on_hover_text(format!("Highest: {}", fmt::rate(max as f64)));
+        sparkline(ui, &pts, 40.0).on_hover_text(format!("Highest: {}", fmt::rate(max as f64)));
     } else {
         ui.label(RichText::new("Speed of this device").strong());
         if app.is_calibrating() {
@@ -578,15 +602,6 @@ pub fn device_panel(app: &mut App, ui: &mut Ui) {
         ui.add_space(6.0);
         ui.label(RichText::new("Text is slow to compress by design: zip handles millions of bytes per second, this handles thousands — and gets files several times smaller.").small().weak());
     }
-
-    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-        ui.add_space(6.0);
-        let mut d = app.config.show_details;
-        if ui.checkbox(&mut d, "Show technical details").on_hover_text("Tokens per second, engine names and other numbers for the curious.").changed() {
-            app.config.show_details = d;
-            app.save_config();
-        }
-    });
 }
 
 // ---- status bar ---------------------------------------------------------------------------------
@@ -600,7 +615,7 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 let n = app.files.len();
                 match (n, app.selected.len()) {
                     (0, _) => "No files yet".to_string(),
-                    (n, 0) => format!("{n} {} in the list", if n == 1 { "file" } else { "files" }),
+                    (n, 0) => format!("{n} {} in the list", if n == 1 { "item" } else { "items" }),
                     (n, s) => format!("{s} of {n} selected"),
                 }
             }

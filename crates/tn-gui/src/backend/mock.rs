@@ -7,7 +7,7 @@
 //! - manual: a test moves the job with [`MockHandle`] (exact fractions, exact timings), which
 //!   makes screenshots of a job "in the middle" reproducible.
 
-use super::{Calibration, CodecBackend, JobSpec, JobSummary, Live, ModelStatus, Op, PartFile, Phase, TncBody, TncInfo, Tools};
+use super::{Calibration, CodecBackend, EntryInfo, EntryType, JobSpec, JobSummary, Live, ModelStatus, Op, PartFile, Phase, TncBody, TncInfo, Tools};
 use crate::device::{self, DeviceChoice, DeviceInfo, DeviceKind};
 use crate::errors::UserError;
 use crate::estimate::{self, BYTES_PER_TOKEN};
@@ -18,6 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const MOCK_MAGIC: &[u8] = b"TNMOCK1\n";
+/// simulated stored size / original size of data that is not text
+const BINARY_RATIO: f64 = 0.97;
 
 #[derive(Clone, Debug)]
 pub struct MockOptions {
@@ -208,17 +210,61 @@ impl MockBackend {
         live.set_device(Some(dev.clone()));
         live.set_phase(Phase::Preparing);
         let t_setup = Instant::now();
-        let input_len = std::fs::metadata(&spec.input).map_err(|e| UserError::from_anyhow(&anyhow::Error::from(e).context(format!("cannot open {}", spec.input.display())), false))?.len();
+        let open_err = |e: std::io::Error, p: &Path| UserError::from_anyhow(&anyhow::Error::from(e).context(format!("cannot open {}", p.display())), false);
+        let input_len = std::fs::metadata(spec.input()).map_err(|e| open_err(e, spec.input()))?.len();
+        let mut entries: Vec<EntryInfo> = Vec::new();
         let (original, text_fraction, streams) = match spec.op {
             Op::Compress => {
-                let tf = crate::files::classify(&spec.input).map(|c| c.text_fraction).unwrap_or(1.0) as f64;
-                (input_len, tf, estimate::expected_streams((input_len as f64 * tf) as u64, spec.streams))
+                let (mut bytes, mut text) = (0u64, 0f64);
+                for input in &spec.inputs {
+                    let md = std::fs::metadata(input).map_err(|e| open_err(e, input))?;
+                    let top = input.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    if md.is_dir() {
+                        let scan = crate::files::scan_folder(input);
+                        bytes += scan.bytes;
+                        text += scan.bytes as f64 * scan.text_fraction as f64;
+                        entries.push(EntryInfo { kind: EntryType::Folder, path: top.clone(), size: 0, modified_unix: mtime(&md) });
+                        for f in crate::files::expand(std::slice::from_ref(input)).0.iter().take(2000) {
+                            let rel = f.strip_prefix(input).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+                            // every folder on the way is an entry of its own, as in a real archive
+                            let parts: Vec<&str> = rel.split('/').collect();
+                            for depth in 1..parts.len() {
+                                let dir = format!("{top}/{}", parts[..depth].join("/"));
+                                if !entries.iter().any(|e| e.path == dir) {
+                                    entries.push(EntryInfo { kind: EntryType::Folder, path: dir, size: 0, modified_unix: mtime(&md) });
+                                }
+                            }
+                            let fmd = std::fs::metadata(f).ok();
+                            entries.push(EntryInfo { kind: EntryType::File, path: format!("{top}/{rel}"), size: fmd.as_ref().map(|m| m.len()).unwrap_or(0), modified_unix: fmd.as_ref().and_then(mtime) });
+                        }
+                    } else {
+                        let tf = crate::files::classify(input).map(|c| c.text_fraction).unwrap_or(1.0) as f64;
+                        bytes += md.len();
+                        text += md.len() as f64 * tf;
+                        entries.push(EntryInfo { kind: EntryType::File, path: top, size: md.len(), modified_unix: mtime(&md) });
+                    }
+                }
+                let tf = if bytes > 0 { text / bytes as f64 } else { 0.0 };
+                (bytes, tf, estimate::expected_streams(text as u64, spec.streams))
             }
             Op::Extract => {
-                let h = read_mock_header(&spec.input)?;
+                let h = read_mock_header(spec.input())?;
+                entries = h.entries;
                 (h.original, h.text_fraction, h.streams)
             }
         };
+        let archive = match spec.op {
+            Op::Compress => spec.archive,
+            Op::Extract => !entries.is_empty(),
+        };
+        let files = if archive { entries.iter().filter(|e| e.kind == EntryType::File).count() as u64 } else { 1 };
+        // an archive is extracted into a folder; nothing in it may exist unless replacing was chosen
+        let into_folder = spec.op == Op::Extract && archive;
+        if into_folder && !spec.overwrite {
+            if let Some(e) = entries.iter().find(|e| e.kind != EntryType::Folder && spec.output.join(&e.path).exists()) {
+                return Err(UserError::output_exists(&spec.output.join(&e.path)));
+            }
+        }
         if !self.opts.manual && !self.shared.model_installed.load(Ordering::SeqCst) {
             live.set_phase(Phase::Downloading);
             let total = 271_165_812u64;
@@ -228,7 +274,7 @@ impl MockBackend {
             }
             self.shared.model_installed.store(true, Ordering::SeqCst);
         }
-        let mut out = PartFile::create(&spec.output, spec.overwrite)?;
+        let mut out = if into_folder { None } else { Some(PartFile::create(&spec.output, spec.overwrite)?) };
         live.set_phase(Phase::LoadingModel);
         self.wait(self.opts.setup, live)?;
         live.set_engine(&format!("simulated {}", dev.label()));
@@ -254,24 +300,44 @@ impl MockBackend {
 
         live.set_phase(Phase::Finishing);
         let io = |e: std::io::Error| UserError::from_anyhow(&anyhow::Error::from(e).context("writing the output"), false);
-        let compressed = match spec.op {
-            Op::Compress => {
-                let body = ((original as f64 * self.opts.ratio) as u64).max(16);
-                let header = format!("{{\"original\":{original},\"text_fraction\":{text_fraction},\"streams\":{streams}}}\n");
+        let compressed = match (spec.op, out.as_mut()) {
+            (Op::Compress, Some(out)) => {
+                // text shrinks a lot; other data (photos, archives) hardly at all
+                let body = ((text_bytes as f64 * self.opts.ratio + (original - text_bytes) as f64 * BINARY_RATIO) as u64).max(16);
+                let list: Vec<serde_json::Value> = if archive { entries.iter().map(|e| serde_json::json!([if e.kind == EntryType::Folder { "d" } else { "f" }, e.path, e.size, e.modified_unix])).collect() } else { Vec::new() };
+                let header = format!("{}\n", serde_json::json!({"original": original, "text_fraction": text_fraction, "streams": streams, "entries": list}));
                 let w = out.writer();
                 w.write_all(MOCK_MAGIC).map_err(io)?;
                 w.write_all(header.as_bytes()).map_err(io)?;
                 write_filler(w, body.saturating_sub((MOCK_MAGIC.len() + header.len()) as u64)).map_err(io)?;
                 body.max((MOCK_MAGIC.len() + header.len()) as u64)
             }
-            Op::Extract => {
+            (Op::Extract, Some(out)) => {
                 write_filler(out.writer(), original).map_err(io)?;
                 input_len
             }
+            (_, None) => {
+                std::fs::create_dir_all(&spec.output).map_err(io)?;
+                for e in &entries {
+                    let p = spec.output.join(&e.path);
+                    if e.kind == EntryType::Folder {
+                        std::fs::create_dir_all(&p).map_err(io)?;
+                    } else {
+                        if let Some(dir) = p.parent() {
+                            std::fs::create_dir_all(dir).map_err(io)?;
+                        }
+                        let mut f = std::fs::File::create(&p).map_err(io)?;
+                        write_filler(&mut f, e.size).map_err(io)?;
+                    }
+                }
+                input_len
+            }
         };
-        out.commit().map_err(io)?;
+        if let Some(out) = out {
+            out.commit().map_err(io)?;
+        }
         Ok(JobSummary {
-            output: spec.output.clone(),
+            output: spec.result.clone(),
             original_bytes: original,
             compressed_bytes: compressed,
             tokens: (text_bytes as f64 / BYTES_PER_TOKEN) as u64,
@@ -287,6 +353,9 @@ impl MockBackend {
             engine: format!("simulated {}", dev.label()),
             verified: spec.op == Op::Extract || spec.verify,
             device: Some(dev),
+            archive,
+            files,
+            skipped: Vec::new(),
         })
     }
 }
@@ -305,33 +374,48 @@ struct MockHeader {
     original: u64,
     text_fraction: f64,
     streams: u64,
+    entries: Vec<EntryInfo>,
+}
+
+fn mtime(md: &std::fs::Metadata) -> Option<i64> {
+    md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs() as i64)
 }
 
 fn read_mock_header(path: &Path) -> Result<MockHeader, UserError> {
     let mut f = std::fs::File::open(path).map_err(|e| UserError::from_anyhow(&anyhow::Error::from(e).context(format!("cannot open {}", path.display())), false))?;
-    let mut buf = vec![0u8; 512];
-    let n = f.read(&mut buf).unwrap_or(0);
-    buf.truncate(n);
+    let mut buf = Vec::new();
+    let _ = std::io::Read::by_ref(&mut f).take(4 << 20).read_to_end(&mut buf);
     if !buf.starts_with(MOCK_MAGIC) {
         return Err(UserError::from_format(&tn_codec::FormatError::BadMagic));
     }
     let rest = &buf[MOCK_MAGIC.len()..];
     let line = rest.split(|&b| b == b'\n').next().unwrap_or(&[]);
     let v: serde_json::Value = serde_json::from_slice(line).map_err(|_| UserError::from_format(&tn_codec::FormatError::Corrupt("header checksum mismatch".into())))?;
-    Ok(MockHeader { original: v["original"].as_u64().unwrap_or(0), text_fraction: v["text_fraction"].as_f64().unwrap_or(1.0), streams: v["streams"].as_u64().unwrap_or(1) })
+    let entries = v["entries"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|e| EntryInfo { kind: if e[0] == "d" { EntryType::Folder } else { EntryType::File }, path: e[1].as_str().unwrap_or("").to_string(), size: e[2].as_u64().unwrap_or(0), modified_unix: e[3].as_i64() })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(MockHeader { original: v["original"].as_u64().unwrap_or(0), text_fraction: v["text_fraction"].as_f64().unwrap_or(1.0), streams: v["streams"].as_u64().unwrap_or(1), entries })
 }
 
 fn mock_inspect(path: &Path) -> Result<TncInfo, UserError> {
     let h = read_mock_header(path)?;
     let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let text = (h.original as f64 * h.text_fraction) as u64;
-    Ok(sample_info(path.to_path_buf(), file_bytes, h.original, text, h.streams))
+    let mut info = sample_info(path.to_path_buf(), file_bytes, h.original, text, h.streams);
+    info.archive = !h.entries.is_empty();
+    info.entries = h.entries;
+    Ok(info)
 }
 
 /// A `.tnc` description with the values a real file made today would show.
 pub fn sample_info(path: PathBuf, file_bytes: u64, original: u64, text_bytes: u64, streams: u64) -> TncInfo {
     let binary = original - text_bytes;
-    let binary_stored = (binary as f64 * 0.6) as u64;
+    let binary_stored = (binary as f64 * BINARY_RATIO) as u64;
     TncInfo {
         path,
         file_bytes,
@@ -349,6 +433,8 @@ pub fn sample_info(path: PathBuf, file_bytes: u64, original: u64, text_bytes: u6
         block_size: 4 << 20,
         max_streams_bound: 32,
         creator: Some("TurboNacrith (simulation)".into()),
+        archive: false,
+        entries: Vec::new(),
         body: Some(TncBody {
             original_bytes: original,
             blocks: original.div_ceil(4 << 20).max(1),

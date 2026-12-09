@@ -20,7 +20,14 @@ pub struct PlanItem {
     pub file_id: u64,
     pub name: String,
     pub input: PathBuf,
+    /// what the user gets: a file, or (a folder, or an archive being extracted) a folder
     pub output: PathBuf,
+    /// extract of an archive: the folder handed to the extractor (`output` or its parent)
+    pub extract_into: Option<PathBuf>,
+    /// a folder (compress) or an archive (extract)
+    pub archive: bool,
+    /// files inside
+    pub files: u64,
     /// bytes of the original (extract: read from the `.tnc` file)
     pub bytes: u64,
     pub text_fraction: f32,
@@ -50,9 +57,26 @@ pub struct Plan {
     pub model: ModelStatus,
     pub streams: usize,
     pub verify: bool,
+    /// compress: everything into one `.tnc` file instead of one per list entry
+    pub together: bool,
+    /// why `together` is not on offer (two entries with the same name)
+    pub together_blocked: Option<String>,
+    /// where the one file goes, and whether that name is in use
+    pub together_output: PathBuf,
+    pub together_exists: bool,
 }
 
 impl Plan {
+    /// Whether "one file or one each" is a real question for this plan.
+    pub fn can_choose_together(&self) -> bool {
+        self.op == Op::Compress && self.runnable().count() > 1
+    }
+    pub fn is_together(&self) -> bool {
+        self.can_choose_together() && self.together && self.together_blocked.is_none()
+    }
+    pub fn files(&self) -> u64 {
+        self.runnable().map(|i| i.files).sum()
+    }
     pub fn runnable(&self) -> impl Iterator<Item = &PlanItem> {
         self.items.iter().filter(|i| i.problem.is_none())
     }
@@ -63,7 +87,19 @@ impl Plan {
         self.runnable().map(|i| (i.bytes as f64 * i.text_fraction as f64) as u64).sum()
     }
     pub fn conflicts(&self) -> usize {
-        self.runnable().filter(|i| i.exists).count()
+        if self.is_together() {
+            self.together_exists as usize
+        } else {
+            self.runnable().filter(|i| i.exists).count()
+        }
+    }
+    /// The outputs that already exist.
+    pub fn conflict_paths(&self) -> Vec<PathBuf> {
+        if self.is_together() {
+            self.together_exists.then(|| self.together_output.clone()).into_iter().collect()
+        } else {
+            self.runnable().filter(|i| i.exists).map(|i| i.output.clone()).collect()
+        }
     }
     fn loads(&self) -> Vec<Load> {
         self.runnable().map(|i| Load { bytes: i.bytes, text_fraction: i.text_fraction, streams: i.streams }).collect()
@@ -236,29 +272,30 @@ impl App {
         let mut skipped = 0;
         let mut cut = false;
         for p in paths {
-            let root = p.is_dir().then_some(p.as_path());
-            let (list, c) = files::expand(std::slice::from_ref(p));
-            cut |= c;
-            for f in list {
-                if self.files.iter().any(|e| e.path == f) {
-                    skipped += 1;
-                    continue;
-                }
-                self.next_file_id += 1;
-                self.files.push(FileEntry::new(self.next_file_id, &f, root));
-                added += 1;
+            // an unfinished output of ours is not something to compress
+            if p.extension().is_some_and(|e| e == "part") {
+                continue;
             }
+            if self.files.iter().any(|e| e.path == *p) {
+                skipped += 1;
+                continue;
+            }
+            self.next_file_id += 1;
+            let entry = FileEntry::new(self.next_file_id, p, None);
+            cut |= entry.kind == FileKind::Folder && entry.files as usize >= files::MAX_FOLDER_FILES;
+            self.files.push(entry);
+            added += 1;
         }
         let mut msg = match added {
             0 => "Nothing new to add".to_string(),
-            1 => "1 file added".to_string(),
-            n => format!("{n} files added"),
+            1 => "1 item added".to_string(),
+            n => format!("{n} items added"),
         };
         if skipped > 0 {
             msg += &format!(" ({skipped} already in the list)");
         }
         if cut {
-            msg += &format!(" — only the first {} files of the folder were added", files::MAX_FOLDER_FILES);
+            msg += &format!(" — a folder has more than {} files; size and time are estimates", files::MAX_FOLDER_FILES);
         }
         self.say(&msg, 5.0);
         added
@@ -394,6 +431,9 @@ impl App {
                 input: f.path.clone(),
                 exists: output.exists() || self.queue.output_taken(&output),
                 output,
+                extract_into: None,
+                archive: f.kind == FileKind::Folder,
+                files: f.files,
                 bytes: f.size,
                 text_fraction: f.text_fraction,
                 streams: estimate::expected_streams((f.size as f64 * f.text_fraction as f64) as u64, streams),
@@ -404,6 +444,22 @@ impl App {
                 match self.worker_inspect_now(&f.path) {
                     Ok(info) => match (&info.body, &info.problem) {
                         (Some(b), _) => {
+                            if info.archive {
+                                // an archive with one thing at its top goes straight into the
+                                // folder; several things get a folder named after the archive
+                                let tops = files::top_level(info.entries.iter().map(|e| e.path.as_str()));
+                                let own_folder = item.output.clone();
+                                let parent = own_folder.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                                if tops.len() == 1 {
+                                    item.output = parent.join(&tops[0]);
+                                    item.extract_into = Some(parent);
+                                } else {
+                                    item.extract_into = Some(own_folder);
+                                }
+                                item.exists = item.output.exists() || self.queue.output_taken(&item.output);
+                                item.archive = true;
+                                item.files = info.entries.iter().filter(|e| e.kind == crate::backend::EntryType::File).count() as u64;
+                            }
                             item.bytes = b.original_bytes;
                             item.text_fraction = if b.original_bytes > 0 { b.text_bytes as f32 / b.original_bytes as f32 } else { 0.0 };
                             item.streams = b.streams.max(1);
@@ -426,7 +482,24 @@ impl App {
             return;
         }
         self.forget_model_status();
-        let mut plan = Plan { op, items, device: self.current_device().cloned(), estimate: PlanEstimate::Measuring, model: self.model_status(), streams, verify: op == Op::Compress && self.config.verify_after_compress };
+        // one file for everything: named after the folder the entries are in
+        let inputs: Vec<PathBuf> = items.iter().filter(|i| i.problem.is_none()).map(|i| i.input.clone()).collect();
+        let together_output = files::archive_path(&inputs, folder.as_deref());
+        let mut names = BTreeSet::new();
+        let together_blocked = inputs.iter().filter_map(|p| p.file_name()).find(|n| !names.insert(n.to_os_string())).map(|n| format!("Two of these are both named \"{}\", so they cannot go into one file together.", n.to_string_lossy()));
+        let mut plan = Plan {
+            op,
+            items,
+            device: self.current_device().cloned(),
+            estimate: PlanEstimate::Measuring,
+            model: self.model_status(),
+            streams,
+            verify: op == Op::Compress && self.config.verify_after_compress,
+            together: self.config.pack_together,
+            together_blocked,
+            together_exists: together_output.exists() || self.queue.output_taken(&together_output),
+            together_output,
+        };
         self.fill_estimate(&mut plan);
         self.dialog = Dialog::Confirm(Box::new(plan));
     }
@@ -503,6 +576,17 @@ impl App {
         }
     }
 
+    /// "One file with everything" or "one file each", in the confirmation window.
+    pub fn set_together(&mut self, together: bool) {
+        if let Dialog::Confirm(plan) = &mut self.dialog {
+            plan.together = together;
+        }
+        if self.config.pack_together != together {
+            self.config.pack_together = together;
+            self.save_config();
+        }
+    }
+
     /// The answer to "a file with that name already exists".
     pub fn resolve_conflict(&mut self, how: OnConflict) {
         let Dialog::Conflict(plan) = std::mem::replace(&mut self.dialog, Dialog::None) else { return };
@@ -525,16 +609,13 @@ impl App {
             _ => None,
         };
         let mut count = 0;
-        for item in &plan.items {
-            if let Some(p) = &item.problem {
-                self.set_file_status(item.file_id, FileStatus::Failed(p.title.clone()));
-                continue;
-            }
-            let mut output = item.output.clone();
+        let device = self.config.device.clone();
+        let model_dir = self.config.effective_model_dir();
+        if plan.is_together() {
+            let mut output = plan.together_output.clone();
             let mut overwrite = false;
             if output.exists() || self.queue.output_taken(&output) {
                 match how {
-                    // never replace a file another waiting job is about to write
                     OnConflict::Replace if !self.queue.output_taken(&output) => overwrite = true,
                     _ => {
                         let q = &self.queue;
@@ -542,10 +623,51 @@ impl App {
                     }
                 }
             }
-            let spec = JobSpec { id: 0, op: plan.op, input: item.input.clone(), output, overwrite, device: self.config.device.clone(), streams: plan.streams, verify: plan.verify, model_dir: self.config.effective_model_dir() };
-            self.queue.push(item.file_id, &item.name, item.bytes, spec, per_item.map(|s| s * item.bytes as f64));
-            self.set_file_status(item.file_id, FileStatus::Waiting(plan.op));
-            count += 1;
+            let ids: Vec<u64> = plan.runnable().map(|i| i.file_id).collect();
+            let inputs: Vec<PathBuf> = plan.runnable().map(|i| i.input.clone()).collect();
+            let name = format!("{} items into {}", inputs.len(), output.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+            let secs = match &plan.estimate {
+                PlanEstimate::Known { secs, .. } => Some(*secs),
+                _ => None,
+            };
+            let spec = JobSpec { id: 0, op: plan.op, inputs, result: output.clone(), output, archive: true, overwrite, device, streams: plan.streams, verify: plan.verify, model_dir };
+            self.queue.push(&ids, &name, plan.total_bytes(), spec, secs);
+            for id in ids {
+                self.set_file_status(id, FileStatus::Waiting(plan.op));
+            }
+            count = 1;
+        } else {
+            for item in &plan.items {
+                if let Some(p) = &item.problem {
+                    self.set_file_status(item.file_id, FileStatus::Failed(p.title.clone()));
+                    continue;
+                }
+                let mut result = item.output.clone();
+                let mut output = item.extract_into.clone().unwrap_or_else(|| result.clone());
+                let mut overwrite = false;
+                if result.exists() || self.queue.output_taken(&result) {
+                    match how {
+                        // never replace a file another waiting job is about to write
+                        OnConflict::Replace if !self.queue.output_taken(&result) => overwrite = true,
+                        _ => {
+                            let q = &self.queue;
+                            if item.extract_into.is_some() {
+                                // an archive: a new folder named after it holds everything
+                                let folder = files::output_path(Op::Extract, &item.input, item.extract_into.as_deref().filter(|d| *d != result.as_path()).or(result.parent()));
+                                result = files::unique_path(&folder, &|p: &Path| q.output_taken(p));
+                                output = result.clone();
+                            } else {
+                                result = files::unique_path(&result, &|p: &Path| q.output_taken(p));
+                                output = result.clone();
+                            }
+                        }
+                    }
+                }
+                let spec = JobSpec { id: 0, op: plan.op, inputs: vec![item.input.clone()], output, result, archive: item.archive, overwrite, device: device.clone(), streams: plan.streams, verify: plan.verify, model_dir: model_dir.clone() };
+                self.queue.push(&[item.file_id], &item.name, item.bytes, spec, per_item.map(|s| s * item.bytes as f64));
+                self.set_file_status(item.file_id, FileStatus::Waiting(plan.op));
+                count += 1;
+            }
         }
         self.selected.clear();
         self.say(&format!("{count} {} started", if count == 1 { "job" } else { "jobs" }), 4.0);
@@ -587,8 +709,9 @@ impl App {
                     JobState::Failed(e) => FileStatus::Failed(e.title.clone()),
                     JobState::Cancelled => FileStatus::Cancelled,
                 };
-                (j.file_id, st)
+                j.file_ids.iter().map(move |id| (*id, st.clone())).collect::<Vec<_>>()
             })
+            .flatten()
             .collect();
         // a file's row shows its most recent job
         for (id, st) in updates {

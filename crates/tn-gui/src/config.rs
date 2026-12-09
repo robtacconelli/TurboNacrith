@@ -48,13 +48,15 @@ pub struct Config {
     pub verify_after_compress: bool,
     /// show technical details (tokens per second, engine name) in the progress and device panels
     pub show_details: bool,
+    /// compressing several things at once: one `.tnc` with everything (true) or one each
+    pub pack_together: bool,
     /// measured speed per device
     pub speeds: Vec<Calibration>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { streams: DEFAULT_STREAMS, device: DeviceChoice::Auto, model_dir: None, theme: ThemeChoice::System, output: OutputChoice::SameFolder, verify_after_compress: false, show_details: false, speeds: Vec::new() }
+        Config { streams: DEFAULT_STREAMS, device: DeviceChoice::Auto, model_dir: None, theme: ThemeChoice::System, output: OutputChoice::SameFolder, verify_after_compress: false, show_details: false, pack_together: true, speeds: Vec::new() }
     }
 }
 
@@ -170,7 +172,7 @@ mod tests {
     use super::*;
 
     fn cal(key: &str, age: u64, version: &str) -> Calibration {
-        Calibration { device_key: key.into(), device_label: key.into(), compress_bps: 6000.0, extract_bps: None, tokens_per_sec: 1650.0, setup_secs: 5.0, measured_unix: 1_000_000 - age, app_version: version.into() }
+        Calibration { device_key: key.into(), device_label: key.into(), compress_bps: 6000.0, extract_bps: None, tokens_per_sec: 1650.0, setup_secs: 5.0, measured_unix: 100_000_000 - age, app_version: version.into() }
     }
 
     #[test]
@@ -181,7 +183,7 @@ mod tests {
         assert_eq!(c, Config::default());
         assert!(warn.is_none());
         assert_eq!(c.streams, 32);
-        let mut c = Config { streams: 8, device: DeviceChoice::Gpu("NVIDIA GeForce RTX 5060".into()), model_dir: Some("/models/x".into()), theme: ThemeChoice::Dark, output: OutputChoice::Folder("/out".into()), verify_after_compress: true, show_details: true, speeds: vec![] };
+        let mut c = Config { streams: 8, device: DeviceChoice::Gpu("NVIDIA GeForce RTX 5060".into()), model_dir: Some("/models/x".into()), theme: ThemeChoice::Dark, output: OutputChoice::Folder("/out".into()), verify_after_compress: true, show_details: true, pack_together: false, speeds: vec![] };
         c.set_speed(cal("gpu|a|Vulkan", 0, crate::APP_VERSION));
         store.save(&c).unwrap();
         assert!(dir.join(FILE_NAME).is_file());
@@ -219,16 +221,16 @@ mod tests {
         c.set_speed(cal("gpu|a|Vulkan", 10, crate::APP_VERSION));
         c.set_speed(cal("cpu|16 threads", CALIBRATION_MAX_AGE_SECS + 1, crate::APP_VERSION));
         c.set_speed(cal("gpu|b|Metal", 10, "0.0.0-older"));
-        assert!(c.speed_for("gpu|a|Vulkan", 1_000_000).is_some());
-        assert!(c.speed_for("cpu|16 threads", 1_000_000).is_none(), "too old");
-        assert!(c.speed_for("gpu|b|Metal", 1_000_000).is_none(), "measured by another version");
-        assert!(c.speed_for("gpu|zzz", 1_000_000).is_none());
+        assert!(c.speed_for("gpu|a|Vulkan", 100_000_000).is_some());
+        assert!(c.speed_for("cpu|16 threads", 100_000_000).is_none(), "too old");
+        assert!(c.speed_for("gpu|b|Metal", 100_000_000).is_none(), "measured by another version");
+        assert!(c.speed_for("gpu|zzz", 100_000_000).is_none());
         // a new measurement replaces the old one
         let mut again = cal("gpu|a|Vulkan", 0, crate::APP_VERSION);
         again.compress_bps = 9000.0;
         c.set_speed(again);
         assert_eq!(c.speeds.iter().filter(|s| s.device_key == "gpu|a|Vulkan").count(), 1);
-        assert_eq!(c.speed_for("gpu|a|Vulkan", 1_000_000).unwrap().compress_bps, 9000.0);
+        assert_eq!(c.speed_for("gpu|a|Vulkan", 100_000_000).unwrap().compress_bps, 9000.0);
     }
 
     #[test]

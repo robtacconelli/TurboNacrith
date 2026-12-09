@@ -234,6 +234,21 @@ impl UserError {
                 details,
             );
         }
+        if has(&["exists (use --force"]) {
+            return UserError::new(ErrorKind::OutputExists, "A file with that name already exists", "Something in the destination folder has the same name as a file in this archive, and nothing was replaced.", Some("Extract again and choose \"Keep both\" (a new folder) or \"Replace\"."), details);
+        }
+        if has(&["unsafe archive entry", "refusing to extract through", "cannot be created on windows"]) {
+            return UserError::new(
+                ErrorKind::Damaged,
+                "This archive cannot be extracted safely",
+                "A file inside it has a name or a place that could put files outside the folder you chose, or that this system cannot create. Nothing was extracted.",
+                Some("If you made the archive yourself, make it again on this kind of computer; otherwise do not trust it."),
+                details,
+            );
+        }
+        if has(&["two inputs are both named"]) {
+            return UserError::new(ErrorKind::Other, "Two items have the same name", "Two of the chosen files or folders have the same name, so they cannot go into one file together.", Some("Compress them separately, or rename one."), details);
+        }
         if has(&["no space left", "storage full", "disk full"]) {
             return disk_full(details);
         }

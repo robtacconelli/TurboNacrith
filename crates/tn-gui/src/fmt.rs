@@ -124,6 +124,21 @@ pub fn middle_ellipsis(s: &str, max_chars: usize) -> String {
     format!("{h}…{t}")
 }
 
+/// A calendar date (UTC) from seconds since 1970: "2026-12-09".
+pub fn date(unix: i64) -> String {
+    // days-to-civil, Howard Hinnant's algorithm
+    let z = unix.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,5 +186,13 @@ mod tests {
         let m = middle_ellipsis("a-very-long-file-name-indeed.txt", 15);
         assert_eq!(m.chars().count(), 15);
         assert!(m.starts_with("a-very-") && m.ends_with(".txt") && m.contains('…'), "{m}");
+    }
+
+    #[test]
+    fn dates() {
+        assert_eq!(date(0), "1970-01-01");
+        assert_eq!(date(951_782_400), "2000-02-29");
+        assert_eq!(date(1_796_774_400), "2026-12-09");
+        assert_eq!(date(-86_400), "1969-12-31");
     }
 }

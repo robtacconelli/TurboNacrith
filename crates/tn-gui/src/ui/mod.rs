@@ -83,7 +83,7 @@ impl Gui {
 
         Panel::top("toolbar").show(ui, |ui| panels::toolbar(&mut self.app, ui));
         Panel::bottom("status").show(ui, |ui| panels::status_bar(&mut self.app, ui));
-        Panel::right("device").resizable(false).exact_size(296.0).show(ui, |ui| panels::device_panel(&mut self.app, ui));
+        Panel::right("device").resizable(false).exact_size(290.0).show(ui, |ui| panels::device_panel(&mut self.app, ui));
         if !self.app.queue.jobs.is_empty() {
             let max = (ui.available_height() * 0.6).max(150.0);
             Panel::bottom("jobs").resizable(true).default_size(210.0).size_range(120.0..=max).show(ui, |ui| panels::jobs_panel(&mut self.app, ui));
@@ -119,5 +119,7 @@ pub fn setup_style(ctx: &Context) {
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
         style.spacing.interact_size.y = 26.0;
         style.spacing.combo_width = 120.0;
+        // scroll bars that are always there and take their own space, as people expect
+        style.spacing.scroll = egui::style::ScrollStyle::solid();
     });
 }

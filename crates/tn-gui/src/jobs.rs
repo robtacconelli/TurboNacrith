@@ -19,8 +19,8 @@ pub enum JobState {
 
 pub struct Job {
     pub id: u64,
-    /// the row of the file list this job belongs to
-    pub file_id: u64,
+    /// the rows of the file list this job belongs to (several for an archive)
+    pub file_ids: Vec<u64>,
     pub spec: JobSpec,
     /// file name shown on the card
     pub name: String,
@@ -93,19 +93,28 @@ impl Job {
     }
 }
 
-/// "Compressed to 12% of its size (152.1 KB → 17.6 KB) in 0:26"
+/// "Compressed to 12% of its size (from 152.1 KB to 17.6 KB) in 0:26"
 pub fn done_text(op: Op, s: &JobSummary) -> String {
     let secs = s.setup_secs + s.work_secs + s.verify_secs;
     match op {
         Op::Compress => format!(
-            "Compressed to {} of its size ({} → {}) in {}{}",
+            "Compressed to {} of its size (from {} to {}) in {}{}",
             fmt::percent(s.compressed_bytes, s.original_bytes),
             fmt::size(s.original_bytes),
             fmt::size(s.compressed_bytes),
             fmt::clock(secs),
             if s.verified { ", double-checked" } else { "" }
         ),
+        Op::Extract if s.archive => format!("Extracted {} ({}) in {} — verified, identical to the originals", files_words(s.files), fmt::size(s.original_bytes), fmt::clock(secs)),
         Op::Extract => format!("Extracted {} in {} — verified, identical to the original", fmt::size(s.original_bytes), fmt::clock(secs)),
+    }
+}
+
+pub fn files_words(n: u64) -> String {
+    if n == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{} files", fmt::commas(n))
     }
 }
 
@@ -113,8 +122,8 @@ pub fn done_text(op: Op, s: &JobSummary) -> String {
 pub fn done_status(op: Op, s: &JobSummary) -> String {
     let name = s.output.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     match op {
-        Op::Compress => format!("Done — {} of original size → {name}", fmt::percent(s.compressed_bytes, s.original_bytes)),
-        Op::Extract => format!("Done — extracted → {name}"),
+        Op::Compress => format!("Done — now {} of the size", fmt::percent(s.compressed_bytes, s.original_bytes)),
+        Op::Extract => format!("Done — extracted as {name}"),
     }
 }
 
@@ -130,12 +139,12 @@ impl JobQueue {
     }
 
     /// Add a job at the end of the queue. The spec's id is assigned here.
-    pub fn push(&mut self, file_id: u64, name: &str, input_bytes: u64, mut spec: JobSpec, estimate_secs: Option<f64>) -> u64 {
+    pub fn push(&mut self, file_ids: &[u64], name: &str, input_bytes: u64, mut spec: JobSpec, estimate_secs: Option<f64>) -> u64 {
         self.next_id += 1;
         spec.id = self.next_id;
         self.jobs.push(Job {
             id: spec.id,
-            file_id,
+            file_ids: file_ids.to_vec(),
             spec,
             name: name.to_string(),
             input_bytes,
@@ -238,7 +247,7 @@ impl JobQueue {
 
     /// An active job will write to this path.
     pub fn output_taken(&self, path: &Path) -> bool {
-        self.jobs.iter().any(|j| j.is_active() && j.spec.output == path)
+        self.jobs.iter().any(|j| j.is_active() && (j.spec.result == path || j.spec.output == path))
     }
 }
 
@@ -249,13 +258,13 @@ mod tests {
     use crate::errors::ErrorKind;
 
     fn spec(name: &str) -> JobSpec {
-        JobSpec { id: 0, op: Op::Compress, input: name.into(), output: format!("{name}.tnc").into(), overwrite: false, device: DeviceChoice::Auto, streams: 32, verify: false, model_dir: None }
+        JobSpec { id: 0, op: Op::Compress, inputs: vec![name.into()], output: format!("{name}.tnc").into(), result: format!("{name}.tnc").into(), archive: false, overwrite: false, device: DeviceChoice::Auto, streams: 32, verify: false, model_dir: None }
     }
 
     fn queue3() -> JobQueue {
         let mut q = JobQueue::new();
         for (i, n) in ["a.txt", "b.txt", "c.txt"].iter().enumerate() {
-            q.push(i as u64 + 10, n, 1000, spec(n), Some(10.0));
+            q.push(&[i as u64 + 10], n, 1000, spec(n), Some(10.0));
         }
         q
     }
@@ -366,8 +375,8 @@ mod tests {
     #[test]
     fn summaries_in_plain_words() {
         let s = JobSummary { output: "/x/alice29.txt.tnc".into(), original_bytes: 152_089, compressed_bytes: 17_600, setup_secs: 5.0, work_secs: 21.0, ..Default::default() };
-        assert_eq!(done_text(Op::Compress, &s), "Compressed to 12% of its size (152.1 KB → 17.6 KB) in 0:26");
-        assert_eq!(done_status(Op::Compress, &s), "Done — 12% of original size → alice29.txt.tnc");
+        assert_eq!(done_text(Op::Compress, &s), "Compressed to 12% of its size (from 152.1 KB to 17.6 KB) in 0:26");
+        assert_eq!(done_status(Op::Compress, &s), "Done — now 12% of the size");
         let x = JobSummary { output: "/x/alice29.txt".into(), original_bytes: 152_089, compressed_bytes: 17_600, work_secs: 30.0, verified: true, ..Default::default() };
         assert_eq!(done_text(Op::Extract, &x), "Extracted 152.1 KB in 0:30 — verified, identical to the original");
         let mut q = queue3();

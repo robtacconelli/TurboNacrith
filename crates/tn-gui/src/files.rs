@@ -22,6 +22,8 @@ pub enum FileKind {
     /// a compressed TurboNacrith file
     Tnc,
     Empty,
+    /// a folder: compressed as a whole, with everything inside it
+    Folder,
 }
 
 impl FileKind {
@@ -33,6 +35,7 @@ impl FileKind {
             FileKind::Binary => "Other data",
             FileKind::Tnc => "TurboNacrith file",
             FileKind::Empty => "Empty file",
+            FileKind::Folder => "Folder",
         }
     }
     /// The "Compression" column, in plain words.
@@ -43,6 +46,7 @@ impl FileKind {
             FileKind::Binary => "Standard compression",
             FileKind::Tnc => "Already compressed",
             FileKind::Empty => "—",
+            FileKind::Folder => "Smart text + standard",
         }
     }
     /// The technical name of the method, for tooltips and details.
@@ -53,6 +57,7 @@ impl FileKind {
             FileKind::Binary => "Brotli (binary): this is not text, so the language model cannot help. Fast, about as small as zip or 7z.",
             FileKind::Tnc => "This is a .tnc file. Select it and choose Extract to get the original back.",
             FileKind::Empty => "The file has no contents.",
+            FileKind::Folder => "Everything in the folder goes into one .tnc file: neural (text) for the text, Brotli (binary) for the rest.",
         }
     }
 }
@@ -96,14 +101,7 @@ pub fn classify(path: &Path) -> std::io::Result<Classified> {
         total += n;
     }
     let frac = if total == 0 { 0.0 } else { text as f32 / total as f32 };
-    let kind = if frac >= 0.9 {
-        FileKind::Text
-    } else if frac <= 0.1 {
-        FileKind::Binary
-    } else {
-        FileKind::Mixed
-    };
-    Ok(Classified { kind, text_fraction: frac })
+    Ok(Classified { kind: kind_for_fraction(frac), text_fraction: frac })
 }
 
 fn sample_text_bytes(data: &[u8]) -> (usize, usize) {
@@ -111,9 +109,76 @@ fn sample_text_bytes(data: &[u8]) -> (usize, usize) {
     (text, data.len())
 }
 
+/// What kind of content a share of text means.
+pub fn kind_for_fraction(frac: f32) -> FileKind {
+    if frac >= 0.9 {
+        FileKind::Text
+    } else if frac <= 0.1 {
+        FileKind::Binary
+    } else {
+        FileKind::Mixed
+    }
+}
+
+/// What a folder holds: files, bytes and (from a sample of the files) the share of text.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct FolderScan {
+    pub files: u64,
+    pub bytes: u64,
+    pub text_fraction: f32,
+    /// the folder has more than [`MAX_FOLDER_FILES`] files; the numbers cover the first ones
+    pub cut: bool,
+}
+
+/// Most files of a folder that are opened to tell text from other data.
+const FOLDER_SAMPLES: usize = 160;
+
+pub fn scan_folder(dir: &Path) -> FolderScan {
+    let (list, cut) = expand(&[dir.to_path_buf()]);
+    let sizes: Vec<u64> = list.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).collect();
+    let bytes: u64 = sizes.iter().sum();
+    let step = list.len().div_ceil(FOLDER_SAMPLES).max(1);
+    let (mut text, mut seen) = (0.0f64, 0.0f64);
+    for (p, &len) in list.iter().zip(&sizes).step_by(step) {
+        if let Ok(c) = classify(p) {
+            text += len as f64 * c.text_fraction as f64;
+            seen += len as f64;
+        }
+    }
+    FolderScan { files: list.len() as u64, bytes, text_fraction: if seen > 0.0 { (text / seen) as f32 } else { 0.0 }, cut }
+}
+
+/// The name of the one `.tnc` file that several list entries go into: called after the
+/// folder they are in ("Holiday.tnc" for files in "Holiday"), in `folder` or next to them.
+pub fn archive_path(inputs: &[PathBuf], folder: Option<&Path>) -> PathBuf {
+    let first = inputs.first().map(|p| p.as_path()).unwrap_or(Path::new("Archive"));
+    let parent = first.parent().filter(|p| !p.as_os_str().is_empty());
+    let stem = parent.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Archive".to_string());
+    let dir = folder.or(parent).unwrap_or(Path::new("."));
+    dir.join(format!("{stem}.{EXT}"))
+}
+
+/// The top-level names inside an archive, in order of first appearance.
+pub fn top_level(paths: impl Iterator<Item = impl AsRef<str>>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in paths {
+        let top = p.as_ref().split('/').next().unwrap_or("").to_string();
+        if !top.is_empty() && !out.contains(&top) {
+            out.push(top);
+        }
+    }
+    out
+}
+
 /// Where the output of `op` on `input` goes: next to the input, or in `folder`.
 pub fn output_path(op: Op, input: &Path, folder: Option<&Path>) -> PathBuf {
     let named = match op {
+        // a folder "Letters" becomes "Letters.tnc" beside it
+        Op::Compress if input.is_dir() => {
+            let mut n = input.as_os_str().to_os_string();
+            n.push(format!(".{EXT}"));
+            PathBuf::from(n)
+        }
         Op::Compress => tn_codec::files::default_compressed_name(input),
         Op::Extract => match input.extension() {
             Some(e) if e.eq_ignore_ascii_case(EXT) && input.file_stem().is_some_and(|s| !s.is_empty()) => input.with_extension(""),
@@ -189,7 +254,7 @@ pub enum FileStatus {
     Ready,
     Waiting(Op),
     Working(Op, Option<f32>),
-    /// finished: a short result such as "Compressed to 12% → book.txt.tnc"
+    /// finished: a short result such as "Compressed to 12% to book.txt.tnc"
     Done(String),
     Cancelled,
     Failed(String),
@@ -227,6 +292,8 @@ pub struct FileEntry {
     pub size: u64,
     pub kind: FileKind,
     pub text_fraction: f32,
+    /// files inside (folders; 1 for a file)
+    pub files: u64,
     pub status: FileStatus,
     /// set when the file could not be read while adding it
     pub problem: Option<String>,
@@ -240,6 +307,10 @@ impl FileEntry {
             .map(|p| p.to_string_lossy().to_string())
             .or_else(|| path.file_name().map(|n| n.to_string_lossy().to_string()))
             .unwrap_or_else(|| path.to_string_lossy().to_string());
+        if path.is_dir() {
+            let scan = scan_folder(path);
+            return FileEntry { id, path: path.to_path_buf(), name, size: scan.bytes, kind: FileKind::Folder, text_fraction: scan.text_fraction, files: scan.files, status: FileStatus::Ready, problem: None };
+        }
         let size = std::fs::metadata(path).map(|m| m.len());
         let class = classify(path);
         let problem = size.as_ref().err().or(class.as_ref().err()).map(|e| e.to_string());
@@ -251,11 +322,27 @@ impl FileEntry {
             size: size.unwrap_or(0),
             kind: class.kind,
             text_fraction: class.text_fraction,
+            files: 1,
             status: match &problem {
                 Some(p) => FileStatus::Failed(format!("cannot read ({p})")),
                 None => FileStatus::Ready,
             },
             problem,
+        }
+    }
+    /// The "Type" column.
+    pub fn type_label(&self) -> String {
+        match self.kind {
+            FileKind::Folder => format!("Folder, {} {}", crate::fmt::commas(self.files), if self.files == 1 { "file" } else { "files" }),
+            k => k.label().to_string(),
+        }
+    }
+    /// The "Compression" column, in plain words (for a folder: by what is inside).
+    pub fn method(&self) -> &'static str {
+        match self.kind {
+            FileKind::Folder if self.files == 0 => "—",
+            FileKind::Folder => kind_for_fraction(self.text_fraction).method(),
+            k => k.method(),
         }
     }
     pub fn can_compress(&self) -> bool {
