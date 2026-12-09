@@ -1,0 +1,5 @@
+# Cross-compilation to Windows from Linux with MinGW-w64 (see docs/WINDOWS_BUILD.md).
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+# static C runtime pieces (libgcc, winpthread): the .exe needs only Windows system DLLs
+rustflags = ["-C", "target-feature=+crt-static"]
