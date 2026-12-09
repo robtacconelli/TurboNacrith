@@ -169,6 +169,9 @@ pub struct App {
     pub devices: Vec<DeviceInfo>,
     pub devices_known: bool,
     calibrating: Option<Arc<Live>>,
+    /// key of the device whose model is loaded right now (measured or used last in this
+    /// session): its estimates are not charged the loading time again
+    warm_device: Option<String>,
     pub dialog: Dialog,
     /// a short message in the status bar, and the clock value until which it stays
     pub notice: Option<(String, f64)>,
@@ -215,6 +218,7 @@ impl App {
             devices: Vec::new(),
             devices_known: false,
             calibrating: None,
+            warm_device: None,
             dialog: Dialog::None,
             notice: None,
             now: 0.0,
@@ -609,7 +613,7 @@ impl App {
         };
         if plan.text_bytes() == 0 {
             // no language model involved: quick, whatever the device
-            let cal = Calibration { device_key: dev.key(), device_label: dev.label(), compress_bps: 1.0, extract_bps: None, extract_points: Vec::new(), decode_steps: Vec::new(), decode_steps_start: Vec::new(), window: 0, tokens_per_sec: 0.0, setup_secs: 0.0, measured_unix: 0, app_version: String::new() };
+            let cal = Calibration { device_key: dev.key(), device_label: dev.label(), compress_bps: 1.0, compress_bps_start: None, extract_bps: None, extract_points: Vec::new(), decode_steps: Vec::new(), decode_steps_start: Vec::new(), window: 0, tokens_per_sec: 0.0, setup_secs: 0.0, measured_unix: 0, app_version: String::new() };
             let secs = match plan.op {
                 Op::Compress => estimate::compress_secs(&plan.loads(), &cal, false, dev.kind.is_gpu()),
                 Op::Extract => estimate::extract_secs(&plan.loads(), &cal, dev.kind.is_gpu()),
@@ -620,9 +624,11 @@ impl App {
         match self.config.speed_for(&dev.key(), crate::config::unix_now()).cloned() {
             Some(cal) => {
                 let gpu = dev.kind.is_gpu();
+                // the model stays loaded after a measurement or a job on this device
+                let timing = if self.warm_device.as_deref() == Some(cal.device_key.as_str()) { estimate::warmed(&cal) } else { cal.clone() };
                 let secs = match plan.op {
-                    Op::Compress => estimate::compress_secs(&plan.loads(), &cal, plan.verify, gpu),
-                    Op::Extract => estimate::extract_secs(&plan.loads(), &cal, gpu),
+                    Op::Compress => estimate::compress_secs(&plan.loads(), &timing, plan.verify, gpu),
+                    Op::Extract => estimate::extract_secs(&plan.loads(), &timing, gpu),
                 };
                 let up = estimate::uncertainty(&plan.loads(), &cal, plan.op == Op::Extract || plan.verify);
                 plan.estimate = PlanEstimate::Known { secs, upto: (up > 1.0).then_some(secs * up), calibration: cal };
@@ -857,6 +863,7 @@ impl App {
                 self.forget_model_status();
                 match result {
                     Ok(cal) => {
+                        self.warm_device = Some(cal.device_key.clone());
                         self.config.set_speed(cal);
                         self.save_config();
                     }
@@ -929,9 +936,11 @@ impl App {
         match self.config.speed_for(&dev.key(), crate::config::unix_now()).cloned() {
             Some(cal) => {
                 let gpu = dev.kind.is_gpu();
+                // the model stays loaded after a measurement or a job on this device
+                let timing = if self.warm_device.as_deref() == Some(cal.device_key.as_str()) { estimate::warmed(&cal) } else { cal.clone() };
                 let secs = match plan.op {
-                    Op::Compress => estimate::compress_secs(&plan.loads(), &cal, plan.verify, gpu),
-                    Op::Extract => estimate::extract_secs(&plan.loads(), &cal, gpu),
+                    Op::Compress => estimate::compress_secs(&plan.loads(), &timing, plan.verify, gpu),
+                    Op::Extract => estimate::extract_secs(&plan.loads(), &timing, gpu),
                 };
                 let up = estimate::uncertainty(&plan.loads(), &cal, plan.op == Op::Extract || plan.verify);
                 plan.estimate = PlanEstimate::Known { secs, upto: (up > 1.0).then_some(secs * up), calibration: cal };
@@ -944,6 +953,7 @@ impl App {
     fn learn(&mut self, op: Op, s: &crate::backend::JobSummary) {
         let Some(dev) = s.device.clone() else { return };
         let key = dev.key();
+        self.warm_device = Some(key.clone());
         if self.config.speed_for_mut(&key).is_none() {
             if s.text_bytes < 16_000 || s.work_secs < 1.0 {
                 return;
@@ -955,7 +965,7 @@ impl App {
                 device_key: key.clone(),
                 device_label: dev.label(),
                 compress_bps,
-                extract_bps: None, extract_points: Vec::new(), decode_steps: Vec::new(), decode_steps_start: Vec::new(), window: 0,
+                compress_bps_start: None, extract_bps: None, extract_points: Vec::new(), decode_steps: Vec::new(), decode_steps_start: Vec::new(), window: 0,
                 tokens_per_sec: s.tokens as f64 / s.work_secs,
                 setup_secs: s.setup_secs,
                 measured_unix: crate::config::unix_now(),

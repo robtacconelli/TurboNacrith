@@ -369,8 +369,12 @@ pub struct Calibration {
     /// [`DeviceInfo::key`]
     pub device_key: String,
     pub device_label: String,
-    /// bytes of text per second while compressing
+    /// bytes of text per second while compressing, with the attention window full (long texts)
     pub compress_bps: f64,
+    /// the same at the start of a stream (almost no context); `None` when not measured.
+    /// Short texts never fill the window and run nearer to this rate.
+    #[serde(default)]
+    pub compress_bps_start: Option<f64>,
     /// bytes of text per second while extracting with many streams; `None` until a job measured it
     pub extract_bps: Option<f64>,
     /// extraction speeds that jobs really had: (streams per block, bytes of text per second)

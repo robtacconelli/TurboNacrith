@@ -490,7 +490,7 @@ impl CodecBackend for MockBackend {
             device_key: dev.key(),
             device_label: dev.label(),
             compress_bps: bps,
-            extract_bps: None, extract_points: Vec::new(), decode_steps: Vec::new(), decode_steps_start: Vec::new(), window: 0,
+            compress_bps_start: None, extract_bps: None, extract_points: Vec::new(), decode_steps: Vec::new(), decode_steps_start: Vec::new(), window: 0,
             tokens_per_sec: bps / BYTES_PER_TOKEN,
             setup_secs: if dev.kind.is_gpu() { 6.0 } else { 3.0 },
             measured_unix: crate::config::unix_now(),

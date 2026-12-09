@@ -106,6 +106,15 @@ impl LocalProvider {
         self.last.as_ref()
     }
 
+    /// Whether the default model's files are already on disk (no download needed to use it).
+    pub fn model_present(&self) -> bool {
+        let Ok(spec) = model_store::by_name(model_store::DEFAULT_MODEL) else { return false };
+        match model_store::resolve_dir(self.model_dir_flag.as_deref(), spec) {
+            Ok((dir, _)) => model_store::missing_files(&dir, spec).is_empty(),
+            Err(_) => false,
+        }
+    }
+
     /// Drop the idle engines (they hold device memory) and keep the loaded model.
     pub fn release_engines(&mut self) {
         self.pool.clear();

@@ -206,14 +206,17 @@ impl RealBackend {
             device_key: dev.key(),
             device_label: dev.label(),
             compress_bps: speed.compress_tokens_per_sec * BYTES_PER_TOKEN,
+            // only when it really is faster: a noisy measurement must not slow the estimate down
+            compress_bps_start: Some(speed.compress_tokens_per_sec_start * BYTES_PER_TOKEN).filter(|s| s.is_finite() && *s > speed.compress_tokens_per_sec * BYTES_PER_TOKEN),
             extract_bps: None,
             extract_points: Vec::new(),
             decode_steps: steps(&speed.decode_step_secs),
             decode_steps_start: steps(&speed.decode_step_secs_start),
             window: speed.window as u64,
             tokens_per_sec: speed.compress_tokens_per_sec,
-            // a provider that was already warm says nothing about the loading time
-            setup_secs: if speed.load_secs > 0.5 { speed.load_secs } else { DEFAULT_SETUP_SECS },
+            // a provider that was already warm says nothing about the loading time, and neither
+            // does a load that had to download the model first
+            setup_secs: if speed.load_secs > 0.5 && !speed.load_included_download { speed.load_secs } else { DEFAULT_SETUP_SECS },
             measured_unix: crate::config::unix_now(),
             app_version: crate::APP_VERSION.to_string(),
         })

@@ -172,7 +172,7 @@ mod tests {
     use super::*;
 
     fn cal(key: &str, age: u64, version: &str) -> Calibration {
-        Calibration { device_key: key.into(), device_label: key.into(), compress_bps: 6000.0, extract_bps: None, extract_points: Vec::new(), decode_steps: Vec::new(), decode_steps_start: Vec::new(), window: 0, tokens_per_sec: 1650.0, setup_secs: 5.0, measured_unix: 100_000_000 - age, app_version: version.into() }
+        Calibration { device_key: key.into(), device_label: key.into(), compress_bps: 6000.0, compress_bps_start: None, extract_bps: None, extract_points: Vec::new(), decode_steps: Vec::new(), decode_steps_start: Vec::new(), window: 0, tokens_per_sec: 1650.0, setup_secs: 5.0, measured_unix: 100_000_000 - age, app_version: version.into() }
     }
 
     #[test]

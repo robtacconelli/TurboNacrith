@@ -15,9 +15,15 @@ pub struct Speed {
     pub engine: EngineInfo,
     /// seconds to get the model and the engine ready (near 0 when the provider had them)
     pub load_secs: f64,
+    /// `load_secs` includes downloading the model: it says nothing about later loads
+    pub load_included_download: bool,
     /// Tokens per second when compressing (the model evaluates full batches of one stream),
     /// with the attention window full, as in all but the first 2048 tokens of a stream.
     pub compress_tokens_per_sec: f64,
+    /// The same for the first batch of a stream (almost no context). Short texts never fill
+    /// the window, so they run nearer to this rate; on a slow graphics chip it can be
+    /// several times the full-window rate.
+    pub compress_tokens_per_sec_start: f64,
     /// (streams stepped together, seconds per decoding step) with the attention window
     /// full. One step decodes one token of each stream.
     pub decode_step_secs: Vec<(usize, f64)>,
@@ -74,7 +80,9 @@ mod tests {
         let s = Speed {
             engine,
             load_secs: 0.0,
+            load_included_download: false,
             compress_tokens_per_sec: 3600.0,
+            compress_tokens_per_sec_start: 5000.0,
             decode_step_secs: vec![(1, 0.0051), (8, 0.0079), (32, 0.0169)],
             decode_step_secs_start: vec![(1, 0.0037), (8, 0.0057), (32, 0.0095)],
             window: 2048,
@@ -95,6 +103,8 @@ mod tests {
 const COUNTS: [usize; 3] = [1, 8, 32];
 /// Time spent per measurement.
 const SLICE: Duration = Duration::from_millis(250);
+/// Decoding steps timed at least, however slow the device.
+const MIN_STEPS: u32 = 5;
 
 /// Measure the device of `prov` with the default settings: a few decoding steps at 1, 8 and
 /// 32 streams, at the start of a stream and with the attention window full, and one
@@ -106,6 +116,7 @@ const SLICE: Duration = Duration::from_millis(250);
 /// costs the same time. Other load on the machine changes CPU figures by a factor of two.
 pub fn benchmark(prov: &mut LocalProvider, prog: &Progress) -> Result<Speed> {
     let p = Params::default();
+    let load_included_download = !prov.model_present();
     let t0 = Instant::now();
     prog.set_phase(tn_codec::Phase::LoadingModel);
     prov.select(None)?;
@@ -117,7 +128,7 @@ pub fn benchmark(prov: &mut LocalProvider, prog: &Progress) -> Result<Speed> {
     let load_secs = t0.elapsed().as_secs_f64();
     let info = prov.last_engine().cloned().expect("an engine was just made");
     let vocab = engine.vocab as u32;
-    let run = (|| -> Result<(f64, Vec<(usize, f64)>, Vec<(usize, f64)>)> {
+    let run = (|| -> Result<(f64, f64, Vec<(usize, f64)>, Vec<(usize, f64)>)> {
         let mut answers = vec![CdfAnswer::default(); engine.max_batch.max(engine.max_seqs)];
         let (mut full, mut start) = (Vec::new(), Vec::new());
         for &n in COUNTS.iter().filter(|&&n| n <= engine.max_seqs) {
@@ -125,7 +136,7 @@ pub fn benchmark(prov: &mut LocalProvider, prog: &Progress) -> Result<Speed> {
                 engine.backend.reset();
                 let (mut steps, mut pos, mut timed) = (0u32, first_pos, Duration::ZERO);
                 // the first step of a size pays one-time costs: not timed
-                while steps < 3 || timed < SLICE {
+                while steps < MIN_STEPS || timed < SLICE {
                     prog.check()?;
                     let rows: Vec<Row> = (0..n as u32).map(|i| Row { seq: i, pos, token: (1000 + 7919 * i + 31 * pos) % vocab }).collect();
                     let queries: Vec<CdfQuery> = (0..n as u32).map(|i| CdfQuery::Decode((i * 524_287 + pos * 65_521) & 0xff_ffff)).collect();
@@ -140,26 +151,33 @@ pub fn benchmark(prov: &mut LocalProvider, prog: &Progress) -> Result<Speed> {
                 list.push((n, timed.as_secs_f64() / steps as f64));
             }
         }
-        // compression: consecutive positions of one stream, full batches; the second batch is timed
-        engine.backend.reset();
+        // compression: consecutive positions of one stream, one full batch each: an untimed
+        // one first (one-time costs of this batch size), then the first batch of a stream
+        // (almost no context) and a batch beyond the window (full context)
         let b = engine.max_batch;
-        let mut rate = 0.0;
-        for call in 0..2u32 {
+        let (mut rate_start, mut rate) = (0.0, 0.0);
+        for (call, first_pos) in [(0u32, 0u32), (1, 0), (2, far)] {
             prog.check()?;
-            let rows: Vec<Row> = (0..b as u32).map(|i| Row { seq: 0, pos: far + call * b as u32 + i, token: (2000 + 131 * i) % vocab }).collect();
+            engine.backend.reset();
+            let rows: Vec<Row> = (0..b as u32).map(|i| Row { seq: 0, pos: first_pos + i, token: (2000 + 131 * i) % vocab }).collect();
             let queries: Vec<CdfQuery> = (0..b as u32).map(|i| CdfQuery::Encode((3000 + 17 * i) % vocab)).collect();
             let t = Instant::now();
             engine.backend.forward_cdf(&rows, &queries, &mut answers[..b])?;
-            rate = b as f64 / t.elapsed().as_secs_f64().max(1e-9);
+            let r = b as f64 / t.elapsed().as_secs_f64().max(1e-9);
+            match call {
+                1 => rate_start = r,
+                2 => rate = r,
+                _ => {}
+            }
         }
-        Ok((rate, full, start))
+        Ok((rate, rate_start, full, start))
     })();
     // the engine goes back to the provider whether or not the measurement was cancelled
     if run.is_ok() || run.as_ref().is_err_and(tn_codec::is_cancelled) {
         engine.backend.reset();
         prov.recycle(engine);
     }
-    let (compress_tokens_per_sec, decode_step_secs, decode_step_secs_start) = run?;
+    let (compress_tokens_per_sec, compress_tokens_per_sec_start, decode_step_secs, decode_step_secs_start) = run?;
     prog.set_phase(tn_codec::Phase::Done);
-    Ok(Speed { engine: info, load_secs, compress_tokens_per_sec, decode_step_secs, decode_step_secs_start, window: p.window })
+    Ok(Speed { engine: info, load_secs, load_included_download, compress_tokens_per_sec, compress_tokens_per_sec_start, decode_step_secs, decode_step_secs_start, window: p.window })
 }

@@ -206,7 +206,7 @@ fn run() -> Result<()> {
                                 .zip(&s.decode_step_secs_start)
                                 .map(|((n, full), (_, start))| format!("{n} stream(s) {:.1} ms/step = {:.0} tok/s ({:.1} ms at the start of a stream)", full * 1e3, *n as f64 / full, start * 1e3))
                                 .collect();
-                            println!("    compress {:.0} tok/s; decode {}; load {:.1} s; device memory {} MB", s.compress_tokens_per_sec, steps.join(", "), s.load_secs, s.engine.device_bytes >> 20);
+                            println!("    compress {:.0} tok/s ({:.0} at the start of a stream); decode {}; load {:.1} s{}; device memory {} MB", s.compress_tokens_per_sec, s.compress_tokens_per_sec_start, steps.join(", "), s.load_secs, if s.load_included_download { " including the download" } else { "" }, s.engine.device_bytes >> 20);
                             println!("    estimate for a 150 KB text (42,000 tokens): extract {:.0} s as written by default (10 streams), {:.0} s with 1 stream", s.decode_secs(10, 4200), s.decode_secs(1, 42_000));
                         }
                         Err(e) => println!("    not usable: {e:#}"),

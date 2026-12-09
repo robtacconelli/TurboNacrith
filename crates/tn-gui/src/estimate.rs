@@ -310,23 +310,17 @@ fn step_at(list: &[(u64, f64)], n: u64) -> f64 {
     list[list.len() - 1].1
 }
 
-/// `tn_runtime::benchmark` times the decoding steps of each stream count for this long
-/// (at least three steps).
-const BENCH_SLICE_SECS: f64 = 0.25;
-
 /// Whether the measured decoding step times can carry an estimate for `streams` streams.
 ///
-/// Only on a graphics card, and only when at least ten steps fitted into the benchmark's
-/// time slice. On the CPU engine the four real comparisons so far (3 KB, one stream, a
-/// busy machine) had the step-time model at 0.35, 4.0, 1.5 and 5.8 times the real time,
-/// while the compression rate of the same benchmark with the decode table gave 0.81, 0.97,
-/// 0.62 and 1.5 times; so the CPU keeps the table until that is understood.
-pub fn steps_usable(cal: &Calibration, streams: u64, gpu: bool) -> bool {
-    if !gpu || cal.decode_steps.is_empty() {
-        return false;
-    }
-    let n = streams.max(1).min(cal.decode_steps.last().map(|x| x.0).unwrap_or(1));
-    step_at(&cal.decode_steps, n) <= BENCH_SLICE_SECS / 10.0
+/// On a graphics card: whenever they were measured (at least five steps each). Slow chips
+/// fit few steps into the benchmark's time slice, but the alternative, the decode table, is
+/// a ratio taken on one fast card and was several times off on an integrated chip.
+/// On the CPU engine the four real comparisons so far (3 KB, one stream, a busy machine) had
+/// the step-time model at 0.35, 4.0, 1.5 and 5.8 times the real time, while the compression
+/// rate of the same benchmark with the decode table gave 0.81, 0.97, 0.62 and 1.5 times; so
+/// the CPU keeps the table until that is understood.
+pub fn steps_usable(cal: &Calibration, _streams: u64, gpu: bool) -> bool {
+    gpu && !cal.decode_steps.is_empty()
 }
 
 /// Seconds to decode `text_bytes` of text stored with `streams` streams per block.
@@ -362,13 +356,51 @@ pub fn decode_text_secs(cal: &Calibration, text_bytes: f64, streams: u64, gpu: b
     blocks * block_secs(BLOCK_BYTES) + block_secs(text_bytes - blocks * BLOCK_BYTES)
 }
 
+/// Seconds of model work to compress `text_bytes` of text, `streams` streams per block.
+///
+/// The cost of a token grows with the context it attends to: from the start-of-stream rate
+/// to the full-window rate over the first `window` tokens of each stream, constant after.
+/// A text of a few kilobytes never leaves that ramp. Without a start rate: the full-window
+/// rate throughout.
+pub fn compress_text_secs(cal: &Calibration, text_bytes: f64, streams: u64) -> f64 {
+    if text_bytes <= 0.0 {
+        return 0.0;
+    }
+    let full = 1.0 / cal.compress_bps.max(1.0);
+    let start = match cal.compress_bps_start {
+        Some(s) if s > cal.compress_bps && cal.window > 0 => 1.0 / s,
+        _ => return text_bytes * full,
+    };
+    let window_bytes = cal.window as f64 * BYTES_PER_TOKEN;
+    let streams = streams.max(1) as f64;
+    let block_secs = |block_text: f64| {
+        let l = block_text / streams;
+        let ramp = l.min(window_bytes);
+        let ramp_secs = ramp * (start + (start + (full - start) * ramp / window_bytes)) / 2.0;
+        streams * (ramp_secs + (l - ramp) * full)
+    };
+    let blocks = (text_bytes / BLOCK_BYTES).floor();
+    blocks * block_secs(BLOCK_BYTES) + block_secs(text_bytes - blocks * BLOCK_BYTES)
+}
+
+/// Loading time charged when the model is still loaded on the device from the measurement
+/// or an earlier job of this session.
+pub const WARM_SETUP_SECS: f64 = 1.0;
+
+/// `cal` for an estimate on a device whose model is already loaded.
+pub fn warmed(cal: &Calibration) -> Calibration {
+    let mut c = cal.clone();
+    c.setup_secs = c.setup_secs.min(WARM_SETUP_SECS);
+    c
+}
+
 /// Seconds to compress `files` one after another (the model is loaded once).
 pub fn compress_secs(files: &[Load], cal: &Calibration, verify: bool, gpu: bool) -> f64 {
     let mut t = if files.iter().any(|f| f.text_bytes() > 0.0) { cal.setup_secs } else { 0.0 };
     for f in files {
         let text = f.text_bytes();
         let binary = f.bytes as f64 - text;
-        t += text / cal.compress_bps.max(1.0) + binary / BINARY_COMPRESS_BPS;
+        t += compress_text_secs(cal, text, f.streams) + binary / BINARY_COMPRESS_BPS;
         if verify {
             t += decode_text_secs(cal, text, f.streams, gpu) + binary / BINARY_EXTRACT_BPS;
         }
@@ -397,7 +429,14 @@ pub fn learn(cal: &mut Calibration, compress: bool, text_bytes: u64, work_secs: 
     }
     let bps = text_bytes as f64 / work_secs;
     if compress {
-        cal.compress_bps = 0.5 * cal.compress_bps + 0.5 * bps;
+        // half old, half new: both rates move by the same factor, so the shape of the
+        // context ramp is kept (without a start rate this is the plain average of the rates)
+        let predicted = compress_text_secs(cal, text_bytes as f64, streams);
+        let k = 0.5 + 0.5 * predicted / work_secs;
+        cal.compress_bps *= k;
+        if let Some(s) = &mut cal.compress_bps_start {
+            *s *= k;
+        }
     } else {
         // store as the speed at REFERENCE_STREAMS
         let at_ref = bps * extract_factor(REFERENCE_STREAMS, gpu) / extract_factor(streams, gpu);
@@ -413,7 +452,7 @@ mod range_tests {
     use super::*;
 
     fn cal() -> Calibration {
-        Calibration { device_key: "k".into(), device_label: "CPU".into(), compress_bps: 632.0, extract_bps: None, extract_points: Vec::new(), decode_steps: Vec::new(), decode_steps_start: Vec::new(), window: 0, tokens_per_sec: 175.0, setup_secs: 2.5, measured_unix: 0, app_version: String::new() }
+        Calibration { device_key: "k".into(), device_label: "CPU".into(), compress_bps: 632.0, compress_bps_start: None, extract_bps: None, extract_points: Vec::new(), decode_steps: Vec::new(), decode_steps_start: Vec::new(), window: 0, tokens_per_sec: 175.0, setup_secs: 2.5, measured_unix: 0, app_version: String::new() }
     }
 
     #[test]
@@ -464,11 +503,13 @@ mod range_tests {
         // the CPU engine keeps the decode table: its measured steps did not predict real runs
         let table = 3072.0 / (c.compress_bps * extract_factor(1, false));
         assert!((decode_text_secs(&c, 3072.0, 1, false) - table).abs() < 1e-9);
-        // steps too slow for ten of them to fit into the benchmark's slice are not trusted either
+        // slow steps (an integrated chip) are used all the same: the table is a ratio from one fast card
         let mut slow = c.clone();
         slow.decode_steps = vec![(1, 0.290), (8, 0.425), (32, 0.979)];
-        assert!(!steps_usable(&slow, 1, true));
-        assert!((decode_text_secs(&slow, 3072.0, 1, true) - 3072.0 / (c.compress_bps * extract_factor(1, true))).abs() < 1e-9);
+        slow.decode_steps_start = vec![(1, 0.100), (8, 0.200), (32, 0.400)];
+        assert!(steps_usable(&slow, 1, true));
+        let end = 0.100 + 0.190 * tokens / 2048.0;
+        assert!((decode_text_secs(&slow, 3072.0, 1, true) - tokens * (0.100 + end) / 2.0).abs() < 1e-6);
 
         // a real extraction at this stream count wins over everything
         learn_extract(&mut c, 3072, 40.6, 1);
@@ -500,7 +541,7 @@ mod tests {
     use super::*;
 
     fn cal(compress_bps: f64) -> Calibration {
-        Calibration { device_key: "k".into(), device_label: "Test GPU — Vulkan".into(), compress_bps, extract_bps: None, extract_points: Vec::new(), decode_steps: Vec::new(), decode_steps_start: Vec::new(), window: 0, tokens_per_sec: compress_bps / BYTES_PER_TOKEN, setup_secs: 4.0, measured_unix: 0, app_version: "t".into() }
+        Calibration { device_key: "k".into(), device_label: "Test GPU — Vulkan".into(), compress_bps, compress_bps_start: None, extract_bps: None, extract_points: Vec::new(), decode_steps: Vec::new(), decode_steps_start: Vec::new(), window: 0, tokens_per_sec: compress_bps / BYTES_PER_TOKEN, setup_secs: 4.0, measured_unix: 0, app_version: "t".into() }
     }
 
     fn s(t: f64, done: u64) -> Sample {
@@ -610,6 +651,51 @@ mod tests {
         assert_eq!(expected_streams(10_000_000, 32), 32);
         assert_eq!(expected_streams(10_000_000, 8), 8);
         assert_eq!(expected_streams(0, 32), 1);
+    }
+
+    #[test]
+    fn short_texts_compress_nearer_to_the_start_of_stream_rate() {
+        // an integrated chip: 566 bytes/s with the window full, 2,400 at the start of a stream
+        let mut c = cal(566.0);
+        c.compress_bps_start = Some(2400.0);
+        c.window = 2048;
+        c.setup_secs = 0.0;
+        // 4.8 KB in one stream: the context reaches 1,333 of 2,048 tokens
+        let small = [Load { bytes: 4800, text_fraction: 1.0, streams: 1 }];
+        let (s0, s1) = (1.0 / 2400.0, 1.0 / 566.0);
+        let end = s0 + (s1 - s0) * 4800.0 / (2048.0 * BYTES_PER_TOKEN);
+        let want = 4800.0 * (s0 + end) / 2.0;
+        let got = compress_secs(&small, &c, false, true);
+        assert!((got - want).abs() < 1e-9, "{got} vs {want}");
+        assert!(got < 0.6 * 4800.0 / 566.0, "well under the full-window figure: {got}");
+        // a long text in one stream: the ramp is a small part, the full-window rate rules
+        let long = [Load { bytes: 1_000_000, text_fraction: 1.0, streams: 1 }];
+        let t = compress_secs(&long, &c, false, true);
+        assert!(t > 0.99 * 1.0e6 / 566.0 - 10.0 && t < 1.0e6 / 566.0, "{t}");
+        // many streams: each one starts with an empty context again
+        let many = [Load { bytes: 1_000_000, text_fraction: 1.0, streams: 32 }];
+        assert!(compress_secs(&many, &c, false, true) < t);
+        // without a start rate, or a start rate that is not faster: the plain rate
+        c.compress_bps_start = Some(500.0);
+        assert!((compress_secs(&small, &c, false, true) - 4800.0 / 566.0).abs() < 1e-9);
+        // a real job moves both rates by the same factor
+        let mut l = cal(1000.0);
+        l.compress_bps_start = Some(3000.0);
+        l.window = 2048;
+        let predicted = compress_text_secs(&l, 100_000.0, 1);
+        learn(&mut l, true, 100_000, predicted / 2.0, 0.0, 1, true);
+        assert!((l.compress_bps - 1500.0).abs() < 1e-6 && (l.compress_bps_start.unwrap() - 4500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_loaded_model_is_not_charged_its_loading_time_again() {
+        let mut c = cal(6000.0);
+        c.setup_secs = 40.0;
+        let one = [Load { bytes: 6000, text_fraction: 1.0, streams: 1 }];
+        assert!((compress_secs(&one, &c, false, true) - 41.0).abs() < 1e-9);
+        assert!((compress_secs(&one, &warmed(&c), false, true) - (1.0 + WARM_SETUP_SECS)).abs() < 1e-9);
+        c.setup_secs = 0.3;
+        assert_eq!(warmed(&c).setup_secs, 0.3);
     }
 
     #[test]
