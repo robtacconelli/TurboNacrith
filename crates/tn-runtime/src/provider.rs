@@ -148,7 +148,9 @@ fn gpu_capacity(max_binding: u64, m: &QModel, req: &EngineReq) -> (usize, usize)
     let per_row = (c.vocab * 4).max(c.n_heads * tn_gpu::W_MAX * 4).max(2 * c.mlp * 4) as u64;
     let max_rows = (binding / per_row).max(1) as usize;
     let kw = if req.att16 { 32 } else { 16 };
-    let per_seq = |batch: usize| (c.n_layers * (req.window + batch + req.sinks) * c.n_kv * kw * 4) as u64;
+    // the KV cache is one buffer per layer (tn-gpu since 81147b3): the binding limit applies
+    // to one layer's share, not to all layers together
+    let per_seq = |batch: usize| ((req.window + batch + req.sinks) * c.n_kv * kw * 4) as u64;
     let batch = req.max_batch.min(max_rows).max(1);
     let seqs = (req.max_seqs as u64).min(binding / per_seq(batch)).min(max_rows as u64).max(1) as usize;
     (batch, seqs)
