@@ -43,8 +43,8 @@ and dark) and `docs/screenshots/real-window/` (the real binary on a virtual X di
   40 seconds"). The first extraction estimate comes from the measured compression rate
   and the engine's decode table on the CPU, and from the measured decoding step times on
   a graphics card (`estimate::steps_usable` says why: on the CPU the step times gave 0.35,
-  4.0 and 1.5 times the real time in the three comparisons made, on a busy machine, while
-  the table gave 0.81, 0.97 and 0.62 times). Real speeds of finished jobs replace the measurement
+  4.0, 1.5 and 5.8 times the real time in the four comparisons made, on a busy machine,
+  while the table gave 0.81, 0.97, 0.62 and 1.5 times). Real speeds of finished jobs replace the measurement
   (per device and graphics API, kept in the settings file).
 - **Devices**: one entry per card and graphics API ("NVIDIA GeForce RTX 5060 — Vulkan",
   "… — DirectX 12"). "Automatic" takes the best card through Vulkan when it is offered

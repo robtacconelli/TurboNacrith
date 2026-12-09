@@ -187,6 +187,13 @@ impl RateTracker {
 /// `streams` streams. From the measured decode tables of the engine (README "Speed"): the
 /// decoder steps all streams of a block together, so few streams mean slow extraction.
 /// A rough guide until a real extraction on this device has been timed.
+///
+/// The CPU row is from the README before the CPU kernel pass (315 tok/s compressing, 12.9 ms
+/// per token at one stream). The README after it (985 tok/s, 8.0 ms) would give 0.127 at one
+/// stream; the row is kept because, applied to the compression rate `tn_runtime::benchmark`
+/// measures, it gave 0.81, 0.97, 0.62 and 1.5 times the real time of four extractions through
+/// this program (0.127 would have given 1.6, 1.9, 1.2 and 2.9 times), all on a busy machine
+/// whose speed moved several-fold between the runs: to be settled on a quiet one.
 pub fn extract_factor(streams: u64, gpu: bool) -> f64 {
     // (streams, extract speed / compress speed)
     const GPU: [(f64, f64); 5] = [(1.0, 0.066), (8.0, 0.358), (16.0, 0.555), (32.0, 0.657), (64.0, 0.775)];
@@ -310,10 +317,10 @@ const BENCH_SLICE_SECS: f64 = 0.25;
 /// Whether the measured decoding step times can carry an estimate for `streams` streams.
 ///
 /// Only on a graphics card, and only when at least ten steps fitted into the benchmark's
-/// time slice. On the CPU engine the three real comparisons so far (3 KB, one stream, a
-/// busy machine) had the step-time model at 0.35, 4.0 and 1.5 times the real time, while
-/// the compression rate of the same benchmark with the decode table gave 0.81, 0.97 and
-/// 0.62 times; so the CPU keeps the table until that is understood.
+/// time slice. On the CPU engine the four real comparisons so far (3 KB, one stream, a
+/// busy machine) had the step-time model at 0.35, 4.0, 1.5 and 5.8 times the real time,
+/// while the compression rate of the same benchmark with the decode table gave 0.81, 0.97,
+/// 0.62 and 1.5 times; so the CPU keeps the table until that is understood.
 pub fn steps_usable(cal: &Calibration, streams: u64, gpu: bool) -> bool {
     if !gpu || cal.decode_steps.is_empty() {
         return false;
