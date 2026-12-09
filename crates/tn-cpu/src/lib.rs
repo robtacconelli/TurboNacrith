@@ -1,7 +1,8 @@
 //! tn-cpu: reference CPU backend of the integer SmolLM2 forward pass (numerics-1).
 //!
-//! `Kernel::Scalar` uses plain loops everywhere; `Kernel::Simd` swaps only the
-//! matrix products for the AVX2 path. Both give identical bits.
+//! `Kernel::Scalar` uses plain loops everywhere; `Kernel::Simd` swaps the matrix products
+//! (gemm.rs) and the attention kernels (simd.rs) for the AVX2 path when the CPU has it.
+//! Both give identical bits.
 
 pub mod gemm;
 pub mod simd;
@@ -174,20 +175,6 @@ pub fn attend(q: &[i16], qs: Dy, keys: &[KeyRef], sv: &[Dy], pb: u32, lut: &[u32
     }
 }
 
-/// = ints::att_prob(e, d, pb) (floor((e 2^pb + floor(d/2)) / d)) via an f64 quotient estimate
-/// and an exact integer fix-up (numerator < 2^34 and the estimate is within 1 of the quotient).
-#[inline(always)]
-fn att_prob_fast(e: u32, d: u64, inv: f64, pb: u32) -> u32 {
-    let n = ((e as u64) << pb) + d / 2;
-    let mut q = (n as f64 * inv) as u64;
-    if q * d > n {
-        q -= 1;
-    } else if (q + 1) * d <= n {
-        q += 1;
-    }
-    q as u32
-}
-
 /// = ints::cdf_query (bit-identical): the per-token division floor(e * free / sum) uses an f64
 /// estimate with an exact integer fix-up (e * free < 2^54, so q * sum stays below 2^55).
 pub fn cdf_query_fast(l: &[i32], lut: &[u32], q: ints::CdfQuery, cnt: &mut Vec<u32>) -> ints::CdfAnswer {
@@ -249,6 +236,9 @@ pub fn cdf_query_fast(l: &[i32], lut: &[u32], q: ints::CdfQuery, cnt: &mut Vec<u
 pub struct AttScratch {
     raw: Vec<i64>,
     sc: Vec<i32>,
+    /// key scales as two arrays (mantissa, exponent) for the score kernel
+    ksm: Vec<u32>,
+    kse: Vec<i32>,
     pub keys: Vec<simd::KeyPtr>,
     /// use the vector kernels (Kernel::Simd)
     pub vec: bool,
@@ -264,25 +254,15 @@ pub fn attend_group(q: &[i16], qs: &[Dy], sv: &[Dy], pb: u32, wide: bool, lut: &
     scr.raw.resize(g * nk, 0);
     scr.sc.resize(g * nk, 0);
     simd::qk_raw(q, g, &scr.keys, wide, &mut scr.raw, scr.vec);
+    scr.ksm.clear();
+    scr.ksm.extend(scr.keys.iter().map(|k| k.ks.m));
+    scr.kse.clear();
+    scr.kse.extend(scr.keys.iter().map(|k| k.ks.e));
     for h in 0..g {
-        let mut mx = i32::MIN;
-        for j in 0..nk {
-            let s = ints::apply64(scr.raw[h * nk + j], qs[h].mul(scr.keys[j].ks), FS - 3);
-            scr.sc[h * nk + j] = s;
-            mx = mx.max(s);
-        }
         let row = &mut scr.sc[h * nk..(h + 1) * nk];
-        let mut sum = 0u32;
-        for x in row.iter_mut() {
-            let e = ints::att_weight(mx.wrapping_sub(*x) as u32, lut);
-            sum += e;
-            *x = e as i32;
-        }
-        let d = sum as u64;
-        let inv = 1.0 / d as f64;
-        for x in row.iter_mut() {
-            *x = att_prob_fast(*x as u32, d, inv, pb) as i32;
-        }
+        let mx = simd::scores(&scr.raw[h * nk..(h + 1) * nk], qs[h], &scr.ksm, &scr.kse, FS - 3, wide, row, scr.vec);
+        let sum = simd::weights(row, mx, lut, scr.vec);
+        simd::probs(row, sum, pb, scr.vec);
     }
     let mut acc = vec![[0i32; 64]; g];
     simd::pv(&scr.sc, g, &scr.keys, wide, &mut acc, scr.vec);
@@ -309,12 +289,10 @@ pub fn attend_group_split(q: &[i16], qs: &[Dy], sv: &[Dy], pb: u32, wide: bool, 
             simd::qk_raw(q, g, kc, wide, &mut raw, vec);
             let mut sc = vec![0i32; g * n];
             let mut mx = vec![i32::MIN; g];
+            let ksm: Vec<u32> = kc.iter().map(|k| k.ks.m).collect();
+            let kse: Vec<i32> = kc.iter().map(|k| k.ks.e).collect();
             for h in 0..g {
-                for j in 0..n {
-                    let v = ints::apply64(raw[h * n + j], qs[h].mul(kc[j].ks), FS - 3);
-                    sc[h * n + j] = v;
-                    mx[h] = mx[h].max(v);
-                }
+                mx[h] = simd::scores(&raw[h * n..(h + 1) * n], qs[h], &ksm, &kse, FS - 3, wide, &mut sc[h * n..(h + 1) * n], vec);
             }
             (sc, mx)
         })
@@ -325,17 +303,7 @@ pub fn attend_group_split(q: &[i16], qs: &[Dy], sv: &[Dy], pb: u32, wide: bool, 
         .par_iter_mut()
         .map(|(sc, _)| {
             let n = sc.len() / g;
-            (0..g)
-                .map(|h| {
-                    let mut s = 0u32;
-                    for x in sc[h * n..(h + 1) * n].iter_mut() {
-                        let e = ints::att_weight(mx[h].wrapping_sub(*x) as u32, lut);
-                        s += e;
-                        *x = e as i32;
-                    }
-                    s
-                })
-                .collect()
+            (0..g).map(|h| simd::weights(&mut sc[h * n..(h + 1) * n], mx[h], lut, vec)).collect()
         })
         .collect();
     let sum: Vec<u32> = (0..g).map(|h| sums.iter().map(|s| s[h]).sum()).collect();
@@ -346,11 +314,7 @@ pub fn attend_group_split(q: &[i16], qs: &[Dy], sv: &[Dy], pb: u32, wide: bool, 
         .map(|((sc, _), kc)| {
             let n = kc.len();
             for h in 0..g {
-                let d = sum[h] as u64;
-                let inv = 1.0 / d as f64;
-                for x in sc[h * n..(h + 1) * n].iter_mut() {
-                    *x = att_prob_fast(*x as u32, d, inv, pb) as i32;
-                }
+                simd::probs(&mut sc[h * n..(h + 1) * n], sum[h], pb, vec);
             }
             let mut a = vec![[0i32; 64]; g];
             simd::pv(sc, g, kc, wide, &mut a, vec);
