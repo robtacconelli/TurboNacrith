@@ -25,6 +25,7 @@ setting from the environment (defaults in brackets; `common.sh` holds the shared
 | `check_all.sh [--quick]` | the full bit-exactness and regression set: primitives, GEMMs, forward passes against pinned hashes, CDFs, golden files on every device, cargo tests, fresh-clone golden check, GUI tests. One PASS/FAIL line per check |
 | `check_fresh_clone.sh` | the golden check from a fresh `git clone` (finds files that were never committed) |
 | `smoke-test.sh [TN] [DIR]` | version, CPU compression of a fixed sample that must give the Linux reference bytes, round trip; used by CI and on every release package |
+| `ci-tests.sh` | the `cargo test` step of CI; on Windows without the GUI window suites (flow, screens), which CI runs there as an informative step because the runner renders with WARP |
 | `gui-test.sh [cargo test args]` | the tn-gui tests without a display (offscreen wgpu; lavapipe when installed); rewrites `docs/screenshots/*.png` |
 
 Example (placeholders in angle brackets):

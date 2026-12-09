@@ -78,7 +78,7 @@ jobs:
           rustc --version
 
       - name: Tests without the model
-        run: cargo test --workspace --release --locked --no-fail-fast
+        run: scripts/ci-tests.sh
 
       - name: Model cache
         if: ${{ !cancelled() }}  # the cross-OS checks run even when a unit test failed
@@ -108,7 +108,16 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           TN_GOLDEN_DEVICES: cpu
-        run: cargo test --workspace --release --locked --no-fail-fast
+        run: scripts/ci-tests.sh
+
+      # The runner's only renderer is WARP, which also crashes the compute engine (see the
+      # probes); the same tests pass on Linux, macOS and, as a Windows build, under Wine.
+      - name: "Windows: GUI window tests rendered by WARP (informative)"
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          cargo test -p tn-gui --release --locked --no-fail-fast --test flow --test screens -- --test-threads=1 --nocapture 2>&1 | tee "$PROBE/gui-window-tests.log"
 
       # ---- informative GPU probes: never fail the run ----
       - name: "Probe: adapters"
