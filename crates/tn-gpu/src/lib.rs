@@ -338,7 +338,10 @@ pub struct GpuBackend {
     /// rows up to which RMSNorm is fused into the GEMV (<= 4; default 0: measured no gain, the
     /// redundant per-workgroup norm costs as much as the saved dispatch)
     pub fuse_max: usize,
-    /// dispatches per submit for calls of at most `submit_rows_max` rows (0: one submit per call)
+    /// dispatches per submit for calls of at most `submit_rows_max` rows (0: one submit per
+    /// call). Default 60 for up to 64 rows (env TN_SUBMIT_CHUNK / TN_SUBMIT_ROWS;
+    /// TN_SUBMIT_CHUNK=0 turns it off): decode steps of few streams are partly bound by the
+    /// host recording ~360 dispatches, and the device starts on the first chunk meanwhile.
     pub submit_chunk: usize,
     pub submit_rows_max: usize,
 }
@@ -489,7 +492,7 @@ impl GpuBackend {
         };
         // buffer allocation failures (out of memory) are reported here, not by a panic
         gpu.check()?;
-        Ok(GpuBackend { gpu, m, opts, k, act, embed_bg, layers, normf, head, cdf_bg, rope, prof, _keep: keep, submit_chunk: std::env::var("TN_SUBMIT_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(0), submit_rows_max: std::env::var("TN_SUBMIT_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(16), fuse_max: std::env::var("TN_FUSE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(4), gemv_max: std::env::var("TN_GEMV_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16), small_max: std::env::var("TN_SMALL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16) })
+        Ok(GpuBackend { gpu, m, opts, k, act, embed_bg, layers, normf, head, cdf_bg, rope, prof, _keep: keep, submit_chunk: std::env::var("TN_SUBMIT_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(60), submit_rows_max: std::env::var("TN_SUBMIT_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(64), fuse_max: std::env::var("TN_FUSE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(4), gemv_max: std::env::var("TN_GEMV_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16), small_max: std::env::var("TN_SMALL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16) })
     }
 
     fn gemm<'a>(&'a self, d: &mut Vec<Disp<'a>>, name: &'static str, g: &'a GemmCall, n: usize) {

@@ -178,6 +178,11 @@ What changed:
 Single-stream decode is latency-bound. Each step is about 360 dependent dispatches of about 10 us each: 12 per layer plus
 the head. WGSL has no grid-wide synchronisation, so the CUDA-style persistent kernel is not possible. Fusing RMSNorm into
 the GEMV prologue (TN_FUSE_MAX) saved the dispatches but cost the same time in redundant work, so it is off by default.
+Recording those dispatches on the host is itself a good part of a step, so calls of up to 64 rows are submitted
+in chunks of 60 dispatches and the device starts on the first layers while the rest is recorded (TN_SUBMIT_CHUNK=0
+turns this off). Indicative, one run each: N=1 4.05-4.18 -> 3.54 ms/token, N=8 0.81 -> 0.73-0.74, N=32 0.374 -> 0.353.
+A one-workgroup-per-row attention kernel (about 2x slower: one workgroup runs on one SM) and SwiGLU fused into the
+neighbouring GEMVs (no gain) were tried and removed.
 CPU (Ryzen 7 5700, AVX2), indicative numbers on a busy machine after the CPU pass:
 - prefill: 985 tok/s, up from 315;
 - decode: 8.0 ms/token at N=1, 1.9 at N=8, 1.6 at N=16, 1.5 at N=32 (the best N).
