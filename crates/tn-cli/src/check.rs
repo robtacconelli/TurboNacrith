@@ -39,6 +39,9 @@ pub enum CheckCmd {
         splits: String,
         #[arg(long, default_value_t = 2048)]
         window: usize,
+        /// attention sinks kept when the window slides
+        #[arg(long, default_value_t = 4)]
+        sinks: usize,
     },
 }
 
@@ -108,7 +111,7 @@ pub fn run(model: &Path, cmd: CheckCmd) -> Result<()> {
             }
         }
         CheckCmd::Matmul { gpus, layers } => matmul(model, &gpus, &layers)?,
-        CheckCmd::Forward { file, n, backends, splits, window } => {
+        CheckCmd::Forward { file, n, backends, splits, window, sinks } => {
             let ids = crate::tokenize(model, &file)?;
             let mut rows = crate::rows_for(&ids, 0);
             rows.truncate(n);
@@ -120,7 +123,7 @@ pub fn run(model: &Path, cmd: CheckCmd) -> Result<()> {
             let mut reference: Option<(String, Vec<i32>)> = None;
             let mut bad = 0;
             for be_name in backends.split(',') {
-                let mut be = crate::make_backend(be_name, m.clone(), BackendOpts { window, max_batch: maxb, max_seqs: 2 })?;
+                let mut be = crate::make_backend(be_name, m.clone(), BackendOpts { window, sinks, max_batch: maxb, max_seqs: 2 })?;
                 for &sp in &splits {
                     be.reset();
                     let mut out = vec![0i32; n * voc];

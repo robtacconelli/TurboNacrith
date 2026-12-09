@@ -11,7 +11,7 @@ struct P {
     window: u32,
     dy0: vec2<u32>,
     a8: u32,      // gemm: 1 = int8 activations (W8A8 test path)
-    pad1: u32,
+    sinks: u32,   // attention sinks
 }
 struct Row { seq: u32, pos: u32, token: u32 }
 @group(0) @binding(0) var<uniform> call: Call;

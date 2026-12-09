@@ -159,7 +159,8 @@ pub struct Params {
     pub dy0: [u32; 2],
     /// gemm: 1 = int8 activations (W8A8 test path), 0 = int16 as two int8 planes
     pub a8: u32,
-    pub pad: u32,
+    /// attention sinks
+    pub sinks: u32,
 }
 
 struct Act {
@@ -216,8 +217,8 @@ pub struct GpuBackend {
 
 impl GpuBackend {
     pub fn new(m: Arc<QModel>, opts: BackendOpts, filter: &str, manual_dot: bool) -> Result<GpuBackend> {
-        if opts.window > W_MAX {
-            bail!("GPU backend supports windows up to {W_MAX}");
+        if opts.window > W_MAX || opts.sinks >= opts.window {
+            bail!("GPU backend supports windows up to {W_MAX} (and sinks < window)");
         }
         let gpu = Gpu::new(filter, manual_dot)?;
         let c = &m.cfg;
@@ -229,7 +230,8 @@ impl GpuBackend {
         if lp_bytes > gpu.limits.max_storage_buffer_binding_size as u64 {
             bail!("max_batch too large for this adapter's storage binding size");
         }
-        let kv_words = (nl * opts.max_seqs * cap * kvd / 4) as u64;
+        // ring slots, then a sink region [layer][seq][sink] (K unrotated, V)
+        let kv_words = (nl * opts.max_seqs * (cap + opts.sinks) * kvd / 4) as u64;
         let act = Act {
             rows: gpu.buf("rows", (nmax * 12) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
             call: gpu.buf("call", 16, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
@@ -249,7 +251,7 @@ impl GpuBackend {
         };
         let mut keep = Vec::new();
         let uni = |p: Params| gpu.buf_init("p", &[p], wgpu::BufferUsages::UNIFORM);
-        let base = Params { seqs: opts.max_seqs as u32, cap: cap as u32, window: opts.window as u32, ..Default::default() };
+        let base = Params { seqs: opts.max_seqs as u32, cap: cap as u32, window: opts.window as u32, sinks: opts.sinks as u32, ..Default::default() };
 
         let emb_w = gpu.storage_ro("emb", &m.emb.packed());
         let emb_s = gpu.storage_ro("emb_s", &dy_words(&m.emb.s));
@@ -296,7 +298,7 @@ impl GpuBackend {
                 post: k.bg(&k.qkv_post, &[&act.call, &pl, &act.rows, &act.y, &rope, &act.qq, &act.qs, &act.kc, &act.ksc, &act.vc, &act.vsc]),
                 att: k.bg(
                     &k.attention,
-                    &[&act.call, &pl, &act.rows, &act.qq, &act.qs, &act.kc, &act.ksc, &act.vc, &act.vsc, &att_lut, &act.att],
+                    &[&act.call, &pl, &act.rows, &act.qq, &act.qs, &act.kc, &act.ksc, &act.vc, &act.vsc, &att_lut, &act.att, &rope],
                 ),
                 rq: k.bg(&k.rowquant, &[&act.call, &pl, &act.att, &act.xq, &act.xs, &act.xl]),
                 o: gemm_call(&mut keep, &mats[1].0, &mats[1].1, &mats[1].2, mats[1].3, &act.res, true, ints::FR),

@@ -12,8 +12,12 @@ pub struct Row {
 
 #[derive(Clone, Copy, Debug)]
 pub struct BackendOpts {
-    /// attention window (keys pos-window+1 ..= pos)
+    /// attention window: at most `window` keys per query. While pos < window: keys 0..=pos.
+    /// Afterwards (with sinks > 0): the `sinks` first positions (re-rotated to sit just before
+    /// the window) + the last `window - sinks` positions. With sinks == 0: plain sliding window.
     pub window: usize,
+    /// attention sinks (StreamingLLM-style); see `window`
+    pub sinks: usize,
     /// most rows of one sequence in one forward call
     pub max_batch: usize,
     /// number of sequence slots (seq ids 0..max_seqs)
@@ -22,7 +26,7 @@ pub struct BackendOpts {
 
 impl Default for BackendOpts {
     fn default() -> Self {
-        BackendOpts { window: 2048, max_batch: 1024, max_seqs: 1 }
+        BackendOpts { window: 2048, sinks: 4, max_batch: 1024, max_seqs: 1 }
     }
 }
 
@@ -34,4 +38,16 @@ pub trait Backend {
     /// attends, so a call may contain consecutive positions of a sequence).
     /// If `out` is given it receives n x vocab log2-probabilities in Q16.
     fn forward(&mut self, rows: &[Row], out: Option<&mut [i32]>) -> Result<()>;
+}
+
+/// The keys a query at `pos` attends to: (number of sink keys, first ring position).
+/// Keys are sink 0..ns-1 (effective RoPE positions lo-ns..lo-1) followed by positions lo..=pos.
+pub fn key_range(pos: usize, window: usize, sinks: usize) -> (usize, usize) {
+    if pos < window {
+        (0, 0)
+    } else if sinks > 0 {
+        (sinks, pos + 1 - (window - sinks))
+    } else {
+        (0, pos + 1 - window)
+    }
 }

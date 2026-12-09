@@ -44,7 +44,7 @@ pub fn shader_header(m: Option<&QModel>, native_dot: bool) -> String {
     if let Some(m) = m {
         let c = &m.cfg;
         s += &format!(
-            "const HIDDEN: u32 = {}u;\nconst QD: u32 = {}u;\nconst KVD: u32 = {}u;\nconst QKVD: u32 = {}u;\nconst MLP: u32 = {}u;\nconst VOCAB: u32 = {}u;\nconst NH: u32 = {}u;\nconst NKV: u32 = {}u;\nconst GROUP: u32 = {}u;\n",
+            "const HIDDEN: u32 = {}u;\nconst QD: u32 = {}u;\nconst KVD: u32 = {}u;\nconst QKVD: u32 = {}u;\nconst MLP: u32 = {}u;\nconst VOCAB: u32 = {}u;\nconst NH: u32 = {}u;\nconst NKV: u32 = {}u;\nconst GROUP: u32 = {}u;\nconst NLAYERS: u32 = {}u;\n",
             c.hidden,
             c.q_dim(),
             c.kv_dim(),
@@ -53,7 +53,8 @@ pub fn shader_header(m: Option<&QModel>, native_dot: bool) -> String {
             c.vocab,
             c.n_heads,
             c.n_kv,
-            c.n_heads / c.n_kv
+            c.n_heads / c.n_kv,
+            c.n_layers
         );
         s += &dy_const("EPS", m.consts.eps);
         s += &dy_const("INV_HIDDEN", m.consts.inv_hidden);
@@ -124,7 +125,7 @@ impl Kernels {
             rowquant: build(gpu, &h, include_str!("shaders/rowquant.wgsl"), "rowquant", &[(0, U), (1, U), (2, Ro), (4, Rw), (5, Rw), (6, Rw)]),
             swiglu: build(gpu, &h, include_str!("shaders/swiglu.wgsl"), "swiglu", &seq(&[U, U, Ro, Ro, Rw, Rw, Rw])),
             qkv_post: build(gpu, &h, include_str!("shaders/qkv_post.wgsl"), "qkv_post", &seq(&[U, U, Ro, Ro, Ro, Rw, Rw, Rw, Rw, Rw, Rw])),
-            attention: build(gpu, &h, include_str!("shaders/attention.wgsl"), "attention", &seq(&[U, U, Ro, Ro, Ro, Ro, Ro, Ro, Ro, Ro, Rw])),
+            attention: build(gpu, &h, include_str!("shaders/attention.wgsl"), "attention", &seq(&[U, U, Ro, Ro, Ro, Ro, Ro, Ro, Ro, Ro, Rw, Ro])),
             gemm_small: build(gpu, &h, include_str!("shaders/gemm_small.wgsl"), "gemm_small", &gemm_b),
             gemm_tiled: build(gpu, &h, include_str!("shaders/gemm_tiled.wgsl"), "gemm_tiled", &gemm_b),
             logsoftmax: build(gpu, &h, include_str!("shaders/logsoftmax.wgsl"), "logsoftmax", &seq(&[U, U, Rw, Ro, Ro])),

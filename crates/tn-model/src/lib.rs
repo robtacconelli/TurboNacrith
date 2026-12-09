@@ -26,4 +26,4 @@ pub const NUMERICS_VERSION: &str = "prov-0.2";
 pub fn hash_bytes(b: &[u8]) -> u64 {
     xxhash_rust::xxh3::xxh3_64(b)
 }
-pub use api::{Backend, BackendOpts, Row};
+pub use api::{key_range, Backend, BackendOpts, Row};

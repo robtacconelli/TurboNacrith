@@ -19,6 +19,11 @@ struct SeqKv {
     ks: Vec<Dy>, // [layer][slot][kv]
     v: Vec<i8>,
     vs: Vec<Dy>,
+    // attention sinks: K unrotated, V, per [layer][sink][kv]
+    sk: Vec<i8>,
+    sks: Vec<Dy>,
+    sv: Vec<i8>,
+    svs: Vec<Dy>,
 }
 
 pub struct CpuBackend {
@@ -82,50 +87,45 @@ fn epilogue_add(acc: &[i64], xs: &[Dy], ws: &[Dy], res: &mut [i32]) {
     });
 }
 
-/// Attention of one query head vector against the given ring slots of one KV head.
-#[allow(clippy::too_many_arguments)]
-pub fn attend(
-    q: &[i8],
-    qs: Dy,
-    kc: &[i8],
-    ksc: &[Dy],
-    vc: &[i8],
-    vsc: &[Dy],
-    slots: impl Iterator<Item = usize> + Clone,
-    g: usize,
-    n_kv: usize,
-    lut: &[u32],
-    out: &mut [i32],
-) {
-    let mut sc: Vec<i32> = Vec::new();
-    for s in slots.clone() {
-        let base = (s * n_kv + g) * 64;
-        let acc = gemm::dot_i8(q, &kc[base..base + 64]);
-        sc.push(ints::apply(acc, qs.mul(ksc[s * n_kv + g]), FS));
-    }
+/// One attention key: int8 K (rotated, or unrotated + `rope` row for sinks) and V with scales.
+pub struct KeyRef<'a> {
+    pub k: &'a [i8],
+    pub ks: Dy,
+    pub v: &'a [i8],
+    pub vs: Dy,
+    /// Some(cos/sin row of the effective position) for attention sinks stored unrotated
+    pub rope: Option<&'a [i32]>,
+}
+
+/// Attention of one query head vector (int8, scale qs incl. log2(e)/8) over `keys`.
+pub fn attend(q: &[i8], qs: Dy, keys: &[KeyRef], lut: &[u32], out: &mut [i32]) {
+    let mut sc: Vec<i32> = keys
+        .iter()
+        .map(|k| match k.rope {
+            None => ints::apply(gemm::dot_i8(q, k.k), qs.mul(k.ks), FS),
+            Some(cs) => ints::apply(ints::sink_score_acc(q, k.k, cs), qs.mul(k.ks).shl(-7), FS),
+        })
+        .collect();
     let mx = *sc.iter().max().unwrap();
     let mut psum: u32 = 0;
     let mut emax = i32::MIN;
-    for (i, s) in slots.clone().enumerate() {
+    for (i, k) in keys.iter().enumerate() {
         let p = ints::att_exp2(mx.wrapping_sub(sc[i]) as u32, lut);
         psum += p;
         sc[i] = p as i32;
-        let d = vsc[s * n_kv + g];
-        if d.m != 0 {
-            emax = emax.max(d.e);
+        if k.vs.m != 0 {
+            emax = emax.max(k.vs.e);
         }
     }
     let mut acc = [0i64; 64];
     if emax != i32::MIN {
-        for (i, s) in slots.enumerate() {
-            let d = vsc[s * n_kv + g];
-            if d.m == 0 {
+        for (i, k) in keys.iter().enumerate() {
+            if k.vs.m == 0 {
                 continue;
             }
-            let w = ints::rsr64(sc[i] as u64 * d.m as u64, (32 + emax - d.e) as u32) as i64;
-            let base = (s * n_kv + g) * 64;
+            let w = ints::rsr64(sc[i] as u64 * k.vs.m as u64, (32 + emax - k.vs.e) as u32) as i64;
             for c in 0..64 {
-                acc[c] += w * vc[base + c] as i64;
+                acc[c] += w * k.v[c] as i64;
             }
         }
     }
@@ -154,6 +154,7 @@ impl Backend for CpuBackend {
         let (nh, nkv, qd, kvd, mlp, voc) = (c.n_heads, c.n_kv, c.q_dim(), c.kv_dim(), c.mlp, c.vocab);
         let group = nh / nkv;
         let cap = self.cap;
+        let ns = self.opts.sinks;
         for r in rows {
             if r.seq as usize >= self.opts.max_seqs || r.pos as usize >= m.tables.rope_max_pos {
                 bail!("row out of range: {r:?}");
@@ -174,6 +175,10 @@ impl Backend for CpuBackend {
                     ks: vec![Dy::ZERO; nl * cap * nkv],
                     v: vec![0; nl * cap * kvd],
                     vs: vec![Dy::ZERO; nl * cap * nkv],
+                    sk: vec![0; nl * ns.max(1) * kvd],
+                    sks: vec![Dy::ZERO; nl * ns.max(1) * nkv],
+                    sv: vec![0; nl * ns.max(1) * kvd],
+                    svs: vec![Dy::ZERO; nl * ns.max(1) * nkv],
                 });
             }
         }
@@ -213,12 +218,23 @@ impl Backend for CpuBackend {
             epilogue(&acc, &xs, &lw.wqkv.s, FX, &mut y[..n * qkvd]);
             // rope + quant; write K/V
             {
-                let kvp: Vec<(P<i8>, P<Dy>, P<i8>, P<Dy>)> = self
+                type Ptrs = (P<i8>, P<Dy>, P<i8>, P<Dy>, P<i8>, P<Dy>, P<i8>, P<Dy>);
+                let kvp: Vec<Option<Ptrs>> = self
                     .kv
                     .iter_mut()
-                    .map(|s| match s {
-                        Some(s) => (P(s.k.as_mut_ptr()), P(s.ks.as_mut_ptr()), P(s.v.as_mut_ptr()), P(s.vs.as_mut_ptr())),
-                        None => (P(std::ptr::null_mut()), P(std::ptr::null_mut()), P(std::ptr::null_mut()), P(std::ptr::null_mut())),
+                    .map(|s| {
+                        s.as_mut().map(|s| {
+                            (
+                                P(s.k.as_mut_ptr()),
+                                P(s.ks.as_mut_ptr()),
+                                P(s.v.as_mut_ptr()),
+                                P(s.vs.as_mut_ptr()),
+                                P(s.sk.as_mut_ptr()),
+                                P(s.sks.as_mut_ptr()),
+                                P(s.sv.as_mut_ptr()),
+                                P(s.svs.as_mut_ptr()),
+                            )
+                        })
                     })
                     .collect();
                 let y = &y;
@@ -231,7 +247,8 @@ impl Backend for CpuBackend {
                         so[hh] = ints::head_quant(&yr[hh * 64..hh * 64 + 64], Some(rope), consts.inv127, &mut qo[hh * 64..hh * 64 + 64])
                             .mul(m.att_c);
                     }
-                    let (kp, ksp, vp, vsp) = kvp[row.seq as usize];
+                    let (kp, ksp, vp, vsp, skp, sksp, svp, svsp) = kvp[row.seq as usize].unwrap();
+                    let pos = row.pos as usize;
                     let slot = row.pos as usize % cap;
                     for g in 0..nkv {
                         let off = (l * cap + slot) * nkv + g;
@@ -242,6 +259,17 @@ impl Backend for CpuBackend {
                         let vo = unsafe { std::slice::from_raw_parts_mut(vp.0.add(off * 64), 64) };
                         let s = ints::head_quant(&yr[qd + kvd + g * 64..qd + kvd + g * 64 + 64], None, consts.inv127, vo);
                         unsafe { *vsp.0.add(off) = s };
+                        if pos < ns {
+                            // sinks keep their own copy (the ring slot is reused later); K unrotated
+                            let so = (l * ns + pos) * nkv + g;
+                            let sko = unsafe { std::slice::from_raw_parts_mut(skp.0.add(so * 64), 64) };
+                            let s = ints::head_quant(&yr[qd + g * 64..qd + g * 64 + 64], None, consts.inv127, sko);
+                            unsafe { *sksp.0.add(so) = s };
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(vo.as_ptr(), svp.0.add(so * 64), 64);
+                                *svsp.0.add(so) = *vsp.0.add(off);
+                            }
+                        }
                     }
                 });
             }
@@ -255,21 +283,24 @@ impl Backend for CpuBackend {
                     let row = rows[r];
                     let s = kv[row.seq as usize].as_ref().unwrap();
                     let pos = row.pos as usize;
-                    let lo = (pos + 1).saturating_sub(window);
-                    let lb = l * cap * nkv;
-                    attend(
-                        &qq[r * qd + hh * 64..r * qd + hh * 64 + 64],
-                        qs[r * nh + hh],
-                        &s.k[lb * 64..(lb + cap * nkv) * 64],
-                        &s.ks[lb..lb + cap * nkv],
-                        &s.v[lb * 64..(lb + cap * nkv) * 64],
-                        &s.vs[lb..lb + cap * nkv],
-                        (lo..=pos).map(|p| p % cap),
-                        hh / group,
-                        nkv,
-                        &m.tables.att_exp2,
-                        o,
-                    );
+                    let g = hh / group;
+                    let (nsk, lo) = tn_model::key_range(pos, window, ns);
+                    let mut keys = Vec::with_capacity(pos + 1 - lo + nsk);
+                    for i in 0..nsk {
+                        let so = (l * ns + i) * nkv + g;
+                        keys.push(KeyRef {
+                            k: &s.sk[so * 64..so * 64 + 64],
+                            ks: s.sks[so],
+                            v: &s.sv[so * 64..so * 64 + 64],
+                            vs: s.svs[so],
+                            rope: Some(m.tables.rope_row(lo - nsk + i)),
+                        });
+                    }
+                    for p in lo..=pos {
+                        let off = (l * cap + p % cap) * nkv + g;
+                        keys.push(KeyRef { k: &s.k[off * 64..off * 64 + 64], ks: s.ks[off], v: &s.v[off * 64..off * 64 + 64], vs: s.vs[off], rope: None });
+                    }
+                    attend(&qq[r * qd + hh * 64..r * qd + hh * 64 + 64], qs[r * nh + hh], &keys, &m.tables.att_exp2, o);
                 });
             }
             xq[..n * qd].par_chunks_mut(qd).zip(xs.par_iter_mut()).enumerate().for_each(|(r, (o, s))| {

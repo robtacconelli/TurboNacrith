@@ -12,6 +12,7 @@
 
 var<workgroup> sa: array<i32, 64>;
 var<workgroup> sq: array<i32, 64>;
+var<workgroup> sq0: array<i32, 64>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) c: u32) {
@@ -47,6 +48,15 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         s = quant_scale(base, tmax);
     }
     sq[c] = q;
+    // unrotated quantization (attention-sink copy of K), same rule as the V path
+    var s0 = dy_zero();
+    var q0 = 0;
+    if (amax != 0u) {
+        let k0 = sat_sub_u32(bitlen32(amax), 24u);
+        q0 = quant1(x, k0, rsr32(amax, k0));
+        s0 = quant_scale(dy_shl(dy_from_u32(1u), -FX), amax);
+    }
+    sq0[c] = q0;
     workgroupBarrier();
     if (slot < NH) {
         if (c < 16u) { qq[r * (QD / 4u) + slot * 16u + c] = pack4(sq[4u * c], sq[4u * c + 1u], sq[4u * c + 2u], sq[4u * c + 3u]); }
@@ -58,12 +68,23 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         let cslot = row.pos % p.cap;
         let idx = ((p.layer * p.seqs + row.seq) * p.cap + cslot) * NKV + g;
         let w = pack4(sq[4u * (c % 16u)], sq[4u * (c % 16u) + 1u], sq[4u * (c % 16u) + 2u], sq[4u * (c % 16u) + 3u]);
+        let sidx = NLAYERS * p.seqs * p.cap * NKV + ((p.layer * p.seqs + row.seq) * p.sinks + row.pos) * NKV + g;
+        let is_sink = row.pos < p.sinks;
         if (is_v) {
             if (c < 16u) { vc[idx * 16u + c] = w; }
             if (c == 0u) { vsc[idx] = dy_pack(s); }
+            if (is_sink) {
+                if (c < 16u) { vc[sidx * 16u + c] = w; }
+                if (c == 0u) { vsc[sidx] = dy_pack(s); }
+            }
         } else {
             if (c < 16u) { kc[idx * 16u + c] = w; }
             if (c == 0u) { ksc[idx] = dy_pack(s); }
+            if (is_sink) {
+                let w0 = pack4(sq0[4u * (c % 16u)], sq0[4u * (c % 16u) + 1u], sq0[4u * (c % 16u) + 2u], sq0[4u * (c % 16u) + 3u]);
+                if (c < 16u) { kc[sidx * 16u + c] = w0; }
+                if (c == 0u) { ksc[sidx] = dy_pack(s0); }
+            }
         }
     }
 }

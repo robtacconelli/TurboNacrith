@@ -43,6 +43,9 @@ enum Cmd {
         batch: usize,
         #[arg(long, default_value_t = 2048)]
         window: usize,
+        /// attention sinks kept when the window slides
+        #[arg(long, default_value_t = 4)]
+        sinks: usize,
         /// write the full [n, vocab] i32 rows here
         #[arg(long)]
         out: Option<PathBuf>,
@@ -132,7 +135,7 @@ fn main() -> Result<()> {
                 std::fs::write(o, bytes)?;
             }
         }
-        Cmd::Logits { file, backend, n, batch, window, out, summary } => {
+        Cmd::Logits { file, backend, n, batch, window, sinks, out, summary } => {
             let ids = tokenize(&cli.model, &file)?;
             let mut rows = rows_for(&ids, 0);
             if let Some(n) = n {
@@ -140,7 +143,7 @@ fn main() -> Result<()> {
             }
             let m = load_model(&cli.model, (rows.len() + 1).next_power_of_two().max(4096))?;
             let voc = m.cfg.vocab;
-            let mut be = make_backend(&backend, m.clone(), BackendOpts { window, max_batch: batch, max_seqs: 1 })?;
+            let mut be = make_backend(&backend, m.clone(), BackendOpts { window, sinks, max_batch: batch, max_seqs: 1 })?;
             eprintln!("backend {}", be.name());
             let mut outf = match &out {
                 Some(p) => Some(std::io::BufWriter::new(std::fs::File::create(p)?)),

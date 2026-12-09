@@ -8,12 +8,18 @@
 @group(0) @binding(8) var<storage, read> vsc: array<vec2<u32>>;
 @group(0) @binding(9) var<storage, read> lut: array<u32>;     // att_exp2 (1024)
 @group(0) @binding(10) var<storage, read_write> att: array<i32>;
+@group(0) @binding(11) var<storage, read> rope: array<i32>;   // [pos][32][cos, sin] Q15
 
 var<workgroup> sh: array<u32, W_MAX>;
 var<workgroup> pacc: array<vec2<u32>, 256>;
 var<workgroup> scale_b: vec2<u32>;
 
 const I32_MIN: i32 = -2147483647 - 1;
+
+fn key_idx(j: u32, nsk: u32, lo: u32, kbase: u32, sbase: u32, g: u32) -> u32 {
+    if (j < nsk) { return (sbase + j) * NKV + g; }
+    return (kbase + (lo + j - nsk) % p.cap) * NKV + g;
+}
 
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) t: u32) {
@@ -22,20 +28,43 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     if (r >= call.n) { return; }
     let row = rows[r];
     let g = h / GROUP;
+    // keys: nsk sinks (unrotated K, rotated here to positions lo-nsk..lo-1), then positions lo..pos
     var lo = 0u;
-    if (row.pos + 1u > p.window) { lo = row.pos + 1u - p.window; }
-    let nk = row.pos - lo + 1u;
+    var nsk = 0u;
+    if (row.pos >= p.window) {
+        if (p.sinks > 0u) { nsk = p.sinks; lo = row.pos + 1u - (p.window - p.sinks); } else { lo = row.pos + 1u - p.window; }
+    }
+    let nk = nsk + row.pos - lo + 1u;
     let kbase = (p.layer * p.seqs + row.seq) * p.cap;
+    let sbase = NLAYERS * p.seqs * p.cap + (p.layer * p.seqs + row.seq) * p.sinks;
     var q: array<u32, 16>;
     for (var i = 0u; i < 16u; i++) { q[i] = qq[r * (QD / 4u) + h * 16u + i]; }
     let qsd = dy_load(qs[r * NH + h]);
 
     var mx = I32_MIN;
     for (var j = t; j < nk; j += 64u) {
-        let idx = (kbase + (lo + j) % p.cap) * NKV + g;
-        var acc = 0;
-        for (var i = 0u; i < 16u; i++) { acc += dot4(q[i], kc[idx * 16u + i]); }
-        let sc = apply(acc, dy_mul(qsd, dy_load(ksc[idx])), FS);
+        var sc: i32;
+        if (j < nsk) {
+            // mirrors ints::sink_score_acc
+            let idx = (sbase + j) * NKV + g;
+            let e = lo - nsk + j;
+            var acc = 0;
+            for (var i = 0u; i < 32u; i++) {
+                let cs = rope[e * 64u + 2u * i];
+                let sn = rope[e * 64u + 2u * i + 1u];
+                let ka = sext8(kc[idx * 16u + i / 4u], i % 4u);
+                let kb = sext8(kc[idx * 16u + (i + 32u) / 4u], i % 4u);
+                let k0 = srs32(ka * cs - kb * sn, 8u);
+                let k1 = srs32(kb * cs + ka * sn, 8u);
+                acc += sext8(q[i / 4u], i % 4u) * k0 + sext8(q[(i + 32u) / 4u], i % 4u) * k1;
+            }
+            sc = apply(acc, dy_shl(dy_mul(qsd, dy_load(ksc[idx])), -7), FS);
+        } else {
+            let idx = (kbase + (lo + j - nsk) % p.cap) * NKV + g;
+            var acc = 0;
+            for (var i = 0u; i < 16u; i++) { acc += dot4(q[i], kc[idx * 16u + i]); }
+            sc = apply(acc, dy_mul(qsd, dy_load(ksc[idx])), FS);
+        }
         sh[j] = bitcast<u32>(sc);
         mx = max(mx, sc);
     }
@@ -44,7 +73,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     var psum = 0u;
     var emax = I32_MIN;
     for (var j = t; j < nk; j += 64u) {
-        let idx = (kbase + (lo + j) % p.cap) * NKV + g;
+        let idx = key_idx(j, nsk, lo, kbase, sbase, g);
         let d = bitcast<u32>(mx) - sh[j];
         let ip = d >> 10u;
         var pw = 0u;
@@ -59,7 +88,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 
     if (emax != I32_MIN) {
         for (var j = t; j < nk; j += 64u) {
-            let idx = (kbase + (lo + j) % p.cap) * NKV + g;
+            let idx = key_idx(j, nsk, lo, kbase, sbase, g);
             let vd = dy_load(vsc[idx]);
             var w = 0u;
             if (vd.m != 0u) { w = rsr64(mul_wide(sh[j], vd.m), bitcast<u32>(32 + emax - vd.e)).x; }
@@ -86,7 +115,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             let jend = min(nk, j + 4u * 255u);
             for (; j < jend; j += 4u) {
                 let w = bitcast<i32>(sh[j]);
-                let idx = (kbase + (lo + j) % p.cap) * NKV + g;
+                let idx = key_idx(j, nsk, lo, kbase, sbase, g);
                 let vw = vc[idx * 16u + cg];
                 s0 += w * sext8(vw, 0u);
                 s1 += w * sext8(vw, 1u);

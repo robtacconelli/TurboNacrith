@@ -430,3 +430,18 @@ mod tests {
 pub fn split16(x: i16) -> (i8, i8) {
     ((x >> 8) as i8, ((x as u16 & 255) as i32 - 128) as i8)
 }
+
+/// Score accumulator of a query against an attention-sink key stored *unrotated* (int8):
+/// the key is rotated at query time to its effective position (Q15 table row `cs`) in i32,
+/// rounded to Q7 extra bits (|k'| < 2^15), then dotted with q. Result unit: qs * ks * 2^-7.
+pub fn sink_score_acc(q: &[i8], k: &[i8], cs: &[i32]) -> i32 {
+    let mut acc = 0i32;
+    for i in 0..32 {
+        let (c, s) = (cs[2 * i], cs[2 * i + 1]);
+        let (a, b) = (k[i] as i32, k[i + 32] as i32);
+        let k0 = srs32(a * c - b * s, 8);
+        let k1 = srs32(b * c + a * s, 8);
+        acc += q[i] as i32 * k0 + q[i + 32] as i32 * k1;
+    }
+    acc
+}
