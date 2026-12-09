@@ -1,0 +1,110 @@
+//! `tn bench`: throughput measurements.
+use anyhow::Result;
+use clap::Subcommand;
+use std::path::Path;
+use std::time::Instant;
+use tn_model::{BackendOpts, Row};
+
+#[derive(Subcommand)]
+pub enum BenchCmd {
+    /// batched prefill-style evaluation of a file: tokens/s
+    Prefill {
+        file: std::path::PathBuf,
+        #[arg(long, default_value = "gpu:nvidia")]
+        backend: String,
+        #[arg(long, default_value_t = 1024)]
+        batch: usize,
+        /// positions to evaluate
+        #[arg(long, default_value_t = 8192)]
+        n: usize,
+        #[arg(long, default_value_t = 2048)]
+        window: usize,
+        /// read the full log-prob rows back to the host
+        #[arg(long)]
+        readback: bool,
+    },
+    /// decode: N sequences, one token each per step, after a prefilled context
+    Decode {
+        file: std::path::PathBuf,
+        #[arg(long, default_value = "gpu:nvidia")]
+        backend: String,
+        /// comma-separated stream counts
+        #[arg(long, default_value = "1,8,16,32")]
+        seqs: String,
+        /// context positions prefilled per sequence before timing
+        #[arg(long, default_value_t = 1024)]
+        context: usize,
+        #[arg(long, default_value_t = 64)]
+        steps: usize,
+        #[arg(long, default_value_t = 2048)]
+        window: usize,
+        /// read the log-prob rows back each step (a real decoder needs them)
+        #[arg(long, default_value_t = true)]
+        readback: bool,
+    },
+}
+
+pub fn run(model: &Path, cmd: BenchCmd) -> Result<()> {
+    match cmd {
+        BenchCmd::Prefill { file, backend, batch, n, window, readback } => {
+            let ids = crate::tokenize(model, &file)?;
+            let mut rows = crate::rows_for(&ids, 0);
+            rows.truncate(n);
+            let m = crate::load_model(model, 65536)?;
+            let voc = m.cfg.vocab;
+            let mut be = crate::make_backend(&backend, m.clone(), BackendOpts { window, max_batch: batch, max_seqs: 1 })?;
+            let mut buf = if readback { vec![0i32; batch * voc] } else { Vec::new() };
+            // warm-up (pipeline compilation, allocation)
+            be.forward(&rows[..batch.min(rows.len())], None)?;
+            be.reset();
+            let t = Instant::now();
+            for c in rows.chunks(batch) {
+                be.forward(c, if readback { Some(&mut buf) } else { None })?;
+            }
+            let dt = t.elapsed().as_secs_f64();
+            println!(
+                "prefill {}: {} positions, batch {batch}, window {window}, readback {readback}: {:.3} s, {:.0} tokens/s",
+                be.name(),
+                rows.len(),
+                dt,
+                rows.len() as f64 / dt
+            );
+        }
+        BenchCmd::Decode { file, backend, seqs, context, steps, window, readback } => {
+            let ids = crate::tokenize(model, &file)?;
+            let m = crate::load_model(model, 65536)?;
+            let voc = m.cfg.vocab;
+            for ns in seqs.split(',').map(|s| s.parse::<usize>().unwrap()) {
+                let pre = 256usize;
+                let mut be = crate::make_backend(&backend, m.clone(), BackendOpts { window, max_batch: pre.max(ns), max_seqs: ns })?;
+                // prefill each sequence with a different slice of the text
+                for s in 0..ns {
+                    let off = s * 997 % (ids.len() - context - steps - 1);
+                    let rows: Vec<Row> = (0..context).map(|p| Row { seq: s as u32, pos: p as u32, token: ids[off + p] }).collect();
+                    for c in rows.chunks(pre) {
+                        be.forward(c, None)?;
+                    }
+                }
+                let mut buf = vec![0i32; ns * voc];
+                let t = Instant::now();
+                for st in 0..steps {
+                    let rows: Vec<Row> = (0..ns)
+                        .map(|s| {
+                            let off = s * 997 % (ids.len() - context - steps - 1);
+                            Row { seq: s as u32, pos: (context + st) as u32, token: ids[off + context + st] }
+                        })
+                        .collect();
+                    be.forward(&rows, if readback { Some(&mut buf) } else { None })?;
+                }
+                let dt = t.elapsed().as_secs_f64();
+                println!(
+                    "decode {}: {ns} streams, context {context}, {steps} steps, readback {readback}: {:.3} ms/step, {:.3} ms/token",
+                    be.name(),
+                    dt * 1e3 / steps as f64,
+                    dt * 1e3 / (steps * ns) as f64
+                );
+            }
+        }
+    }
+    Ok(())
+}

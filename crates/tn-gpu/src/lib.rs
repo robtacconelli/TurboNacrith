@@ -1,0 +1,402 @@
+//! tn-gpu: wgpu (WGSL compute) backend of the integer SmolLM2 forward pass.
+//!
+//! Every kernel mirrors a function of `tn_model::ints` / `tn_cpu` and uses only
+//! integer arithmetic, so any conforming implementation (NVIDIA, AMD, Intel,
+//! Apple, lavapipe) produces the same bits.
+
+mod kernels;
+pub mod tests;
+
+use anyhow::{anyhow, bail, Context, Result};
+use std::sync::Arc;
+use tn_model::ints::{self, Dy};
+use tn_model::{Backend, BackendOpts, QModel, Row};
+use wgpu::util::DeviceExt;
+
+pub use kernels::Kernels;
+
+/// Longest attention window the GPU kernels support (workgroup score buffer).
+pub const W_MAX: usize = 2048;
+
+fn instance() -> wgpu::Instance {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    desc.backends = wgpu::Backends::PRIMARY;
+    wgpu::Instance::new(desc)
+}
+
+pub fn list_adapters() -> Vec<String> {
+    let inst = instance();
+    let ads = pollster::block_on(inst.enumerate_adapters(wgpu::Backends::PRIMARY));
+    let lf = inst.wgsl_language_features();
+    ads.iter()
+        .map(|a| {
+            let i = a.get_info();
+            let l = a.limits();
+            format!(
+                "{} | {:?} | {:?} | driver {} {} | max_buffer {} MiB, max_storage_binding {} MiB | packed_4x8_dot (instance) {}",
+                i.name,
+                i.backend,
+                i.device_type,
+                i.driver,
+                i.driver_info,
+                l.max_buffer_size >> 20,
+                l.max_storage_buffer_binding_size >> 20,
+                lf.contains(wgpu::WgslLanguageFeatures::Packed4x8IntegerDotProduct)
+            )
+        })
+        .collect()
+}
+
+pub struct Gpu {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub info: wgpu::AdapterInfo,
+    /// dot4I8Packed used (else manual unpacking)
+    pub native_dot: bool,
+    pub limits: wgpu::Limits,
+}
+
+impl Gpu {
+    /// Pick the first adapter whose name contains `filter` (case-insensitive); with an empty
+    /// filter, prefer a real GPU over a CPU implementation.
+    pub fn new(filter: &str, force_manual_dot: bool) -> Result<Gpu> {
+        let inst = instance();
+        let ads = pollster::block_on(inst.enumerate_adapters(wgpu::Backends::PRIMARY));
+        let f = filter.to_lowercase();
+        let mut cands: Vec<wgpu::Adapter> = ads.into_iter().filter(|a| a.get_info().name.to_lowercase().contains(&f)).collect();
+        cands.sort_by_key(|a| match a.get_info().device_type {
+            wgpu::DeviceType::DiscreteGpu => 0,
+            wgpu::DeviceType::IntegratedGpu => 1,
+            wgpu::DeviceType::Cpu => 3,
+            _ => 2,
+        });
+        let adapter = cands.into_iter().next().ok_or_else(|| anyhow!("no adapter matching '{filter}'"))?;
+        let info = adapter.get_info();
+        let limits = adapter.limits();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("tn"),
+            required_features: wgpu::Features::empty(),
+            required_limits: limits.clone(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+            default_queue: Default::default(),
+        }))
+        .context("request_device")?;
+        let lf = inst.wgsl_language_features();
+        let native_dot = !force_manual_dot && lf.contains(wgpu::WgslLanguageFeatures::Packed4x8IntegerDotProduct);
+        Ok(Gpu { device, queue, info, native_dot, limits })
+    }
+
+    pub fn name(&self) -> String {
+        format!("{} ({:?}{})", self.info.name, self.info.backend, if self.native_dot { ", dot4I8Packed" } else { ", manual dot4" })
+    }
+
+    pub fn buf_init<T: bytemuck::Pod>(&self, label: &str, data: &[T], usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        let bytes: &[u8] = bytemuck::cast_slice(data);
+        if bytes.is_empty() {
+            return self.buf(label, 16, usage);
+        }
+        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytes, usage })
+    }
+
+    pub fn buf(&self, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size.max(16), usage, mapped_at_creation: false })
+    }
+
+    pub fn storage_ro<T: bytemuck::Pod>(&self, label: &str, data: &[T]) -> wgpu::Buffer {
+        self.buf_init(label, data, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST)
+    }
+
+    pub fn storage_rw(&self, label: &str, size: u64) -> wgpu::Buffer {
+        self.buf(label, size, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC)
+    }
+
+    /// Copy `size` bytes of `src` to the host (blocking).
+    pub fn read(&self, src: &wgpu::Buffer, size: u64, enc: Option<wgpu::CommandEncoder>) -> Result<Vec<u8>> {
+        let st = self.buf("staging", size, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let mut enc = enc.unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
+        enc.copy_buffer_to_buffer(src, 0, &st, 0, size);
+        self.queue.submit([enc.finish()]);
+        let sl = st.slice(..size);
+        let (tx, rx) = std::sync::mpsc::channel();
+        sl.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| anyhow!("poll: {e:?}"))?;
+        rx.recv()?.map_err(|e| anyhow!("map: {e:?}"))?;
+        let v = sl.get_mapped_range().map_err(|e| anyhow!("{e:?}"))?.to_vec();
+        st.unmap();
+        Ok(v)
+    }
+
+    pub fn wait(&self) -> Result<()> {
+        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| anyhow!("poll: {e:?}"))?;
+        Ok(())
+    }
+}
+
+pub fn dy_words(d: &[Dy]) -> Vec<[u32; 2]> {
+    d.iter().map(|x| [x.m, x.e as u32]).collect()
+}
+
+pub fn pack_i8(q: &[i8]) -> Vec<u32> {
+    q.chunks_exact(4).map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8])).collect()
+}
+
+/// Static per-dispatch parameters (mirror of `struct P` in bindings.wgsl).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
+pub struct Params {
+    pub k4: u32,
+    pub ncols: u32,
+    pub f: i32,
+    pub mode: u32,
+    pub layer: u32,
+    pub seqs: u32,
+    pub cap: u32,
+    pub window: u32,
+    pub dy0: [u32; 2],
+    pub pad: [u32; 2],
+}
+
+struct Act {
+    rows: wgpu::Buffer,
+    call: wgpu::Buffer,
+    res: wgpu::Buffer,
+    xq: wgpu::Buffer,
+    xs: wgpu::Buffer,
+    y: wgpu::Buffer,
+    qq: wgpu::Buffer,
+    qs: wgpu::Buffer,
+    att: wgpu::Buffer,
+    lp: wgpu::Buffer,
+    kc: wgpu::Buffer,
+    ksc: wgpu::Buffer,
+    vc: wgpu::Buffer,
+    vsc: wgpu::Buffer,
+}
+
+struct GemmCall {
+    bg: wgpu::BindGroup,
+    ncols: usize,
+}
+
+struct LayerBgs {
+    norm1: wgpu::BindGroup,
+    qkv: GemmCall,
+    post: wgpu::BindGroup,
+    att: wgpu::BindGroup,
+    rq: wgpu::BindGroup,
+    o: GemmCall,
+    norm2: wgpu::BindGroup,
+    gu: GemmCall,
+    swiglu: wgpu::BindGroup,
+    d: GemmCall,
+}
+
+pub struct GpuBackend {
+    pub gpu: Gpu,
+    m: Arc<QModel>,
+    opts: BackendOpts,
+    k: Kernels,
+    act: Act,
+    embed_bg: wgpu::BindGroup,
+    layers: Vec<LayerBgs>,
+    normf: wgpu::BindGroup,
+    head: GemmCall,
+    lsm: wgpu::BindGroup,
+    _keep: Vec<wgpu::Buffer>,
+    /// rows up to which the small-batch GEMM is used (tiled above)
+    pub small_max: usize,
+}
+
+impl GpuBackend {
+    pub fn new(m: Arc<QModel>, opts: BackendOpts, filter: &str, manual_dot: bool) -> Result<GpuBackend> {
+        if opts.window > W_MAX {
+            bail!("GPU backend supports windows up to {W_MAX}");
+        }
+        let gpu = Gpu::new(filter, manual_dot)?;
+        let c = &m.cfg;
+        let k = Kernels::new(&gpu, &m)?;
+        let cap = opts.window + opts.max_batch;
+        let nmax = opts.max_batch.max(opts.max_seqs);
+        let (h, qd, kvd, mlp, voc, nl) = (c.hidden, c.q_dim(), c.kv_dim(), c.mlp, c.vocab, c.n_layers);
+        let lp_bytes = (nmax * voc * 4) as u64;
+        if lp_bytes > gpu.limits.max_storage_buffer_binding_size as u64 {
+            bail!("max_batch too large for this adapter's storage binding size");
+        }
+        let kv_words = (nl * opts.max_seqs * cap * kvd / 4) as u64;
+        let act = Act {
+            rows: gpu.buf("rows", (nmax * 12) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
+            call: gpu.buf("call", 16, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
+            res: gpu.storage_rw("res", (nmax * h * 4) as u64),
+            xq: gpu.storage_rw("xq", (nmax * mlp.max(h)) as u64),
+            xs: gpu.storage_rw("xs", (nmax * 8) as u64),
+            y: gpu.storage_rw("y", (nmax * (2 * mlp).max(c.qkv_dim()) * 4) as u64),
+            qq: gpu.storage_rw("qq", (nmax * qd) as u64),
+            qs: gpu.storage_rw("qs", (nmax * c.n_heads * 8) as u64),
+            att: gpu.storage_rw("att", (nmax * qd * 4) as u64),
+            lp: gpu.storage_rw("lp", lp_bytes),
+            kc: gpu.storage_rw("kc", kv_words * 4),
+            ksc: gpu.storage_rw("ksc", kv_words / 16 * 8),
+            vc: gpu.storage_rw("vc", kv_words * 4),
+            vsc: gpu.storage_rw("vsc", kv_words / 16 * 8),
+        };
+        let mut keep = Vec::new();
+        let uni = |p: Params| gpu.buf_init("p", &[p], wgpu::BufferUsages::UNIFORM);
+        let base = Params { seqs: opts.max_seqs as u32, cap: cap as u32, window: opts.window as u32, ..Default::default() };
+
+        let emb_w = gpu.storage_ro("emb", &m.emb.packed());
+        let emb_s = gpu.storage_ro("emb_s", &dy_words(&m.emb.s));
+        let head_s = gpu.storage_ro("head_s", &dy_words(&m.head_s));
+        let rope = gpu.storage_ro("rope", &m.tables.rope);
+        let silu = gpu.storage_ro("silu", &m.tables.silu);
+        let att_lut = gpu.storage_ro("att_exp2", &m.tables.att_exp2);
+        let voc_lut = gpu.storage_ro("voc_exp2", &m.tables.voc_exp2);
+        let log_lut = gpu.storage_ro("log2", &m.tables.log2);
+
+        let p0 = uni(base);
+        let embed_bg = k.bg(&k.embed, &[&act.call, &p0, &act.rows, &emb_w, &emb_s, &act.res]);
+        keep.push(p0);
+
+        #[allow(clippy::too_many_arguments)]
+        let gemm_call = |keep: &mut Vec<wgpu::Buffer>, w: &wgpu::Buffer, s: &wgpu::Buffer, n: usize, kk: usize, out: &wgpu::Buffer, add: bool, f: i32| {
+            let pb = uni(Params { k4: (kk / 4) as u32, ncols: n as u32, f, mode: add as u32, ..base });
+            let bg = k.bg(&k.gemm_small, &[&act.call, &pb, &act.xq, &act.xs, w, s, out]);
+            keep.push(pb);
+            GemmCall { bg, ncols: n }
+        };
+        let norm_bg = |keep: &mut Vec<wgpu::Buffer>, g: &tn_model::quant::QGamma| {
+            let gb = gpu.storage_ro("gamma", &g.g);
+            let pb = uni(Params { dy0: [g.s.m, g.s.e as u32], ..base });
+            let bg = k.bg(&k.rmsnorm, &[&act.call, &pb, &act.res, &gb, &act.xq, &act.xs]);
+            keep.push(gb);
+            keep.push(pb);
+            bg
+        };
+
+        let mut layers = Vec::new();
+        for (l, lw) in m.layers.iter().enumerate() {
+            let pl = uni(Params { layer: l as u32, ..base });
+            let mut mats = Vec::new();
+            for q in [&lw.wqkv, &lw.wo, &lw.wgu, &lw.wd] {
+                mats.push((gpu.storage_ro("w", &q.packed()), gpu.storage_ro("ws", &dy_words(&q.s)), q.n, q.k));
+            }
+            let lb = LayerBgs {
+                norm1: norm_bg(&mut keep, &lw.g1),
+                qkv: gemm_call(&mut keep, &mats[0].0, &mats[0].1, mats[0].2, mats[0].3, &act.y, false, ints::FX),
+                post: k.bg(&k.qkv_post, &[&act.call, &pl, &act.rows, &act.y, &rope, &act.qq, &act.qs, &act.kc, &act.ksc, &act.vc, &act.vsc]),
+                att: k.bg(
+                    &k.attention,
+                    &[&act.call, &pl, &act.rows, &act.qq, &act.qs, &act.kc, &act.ksc, &act.vc, &act.vsc, &att_lut, &act.att],
+                ),
+                rq: k.bg(&k.rowquant, &[&act.call, &pl, &act.att, &act.xq, &act.xs]),
+                o: gemm_call(&mut keep, &mats[1].0, &mats[1].1, mats[1].2, mats[1].3, &act.res, true, ints::FR),
+                norm2: norm_bg(&mut keep, &lw.g2),
+                gu: gemm_call(&mut keep, &mats[2].0, &mats[2].1, mats[2].2, mats[2].3, &act.y, false, ints::FX),
+                swiglu: k.bg(&k.swiglu, &[&act.call, &pl, &act.y, &silu, &act.xq, &act.xs]),
+                d: gemm_call(&mut keep, &mats[3].0, &mats[3].1, mats[3].2, mats[3].3, &act.res, true, ints::FR),
+            };
+            for (w, s, _, _) in mats {
+                keep.push(w);
+                keep.push(s);
+            }
+            keep.push(pl);
+            layers.push(lb);
+        }
+        let normf = norm_bg(&mut keep, &m.gf);
+        let head = gemm_call(&mut keep, &emb_w, &head_s, voc, h, &act.lp, false, ints::FL);
+        let pl = uni(base);
+        let lsm = k.bg(&k.logsoftmax, &[&act.call, &pl, &act.lp, &voc_lut, &log_lut]);
+        keep.extend([pl, emb_w, emb_s, head_s, rope, silu, att_lut, voc_lut, log_lut]);
+        Ok(GpuBackend { gpu, m, opts, k, act, embed_bg, layers, normf, head, lsm, _keep: keep, small_max: 16 })
+    }
+
+    fn gemm(&self, pass: &mut wgpu::ComputePass, g: &GemmCall, n: usize) {
+        if n <= self.small_max {
+            pass.set_pipeline(&self.k.gemm_small.pipeline);
+            pass.set_bind_group(0, &g.bg, &[]);
+            pass.dispatch_workgroups((g.ncols / 4) as u32, n.div_ceil(8) as u32, 1);
+        } else {
+            pass.set_pipeline(&self.k.gemm_tiled.pipeline);
+            pass.set_bind_group(0, &g.bg, &[]);
+            pass.dispatch_workgroups((g.ncols / 64) as u32, n.div_ceil(64) as u32, 1);
+        }
+    }
+
+    /// Record, submit and wait for one forward pass; optionally read back the log-probs.
+    fn run(&mut self, rows: &[Row], read: bool) -> Result<Option<Vec<u8>>> {
+        let n = rows.len();
+        let c = &self.m.cfg;
+        let words: Vec<u32> = rows.iter().flat_map(|r| [r.seq, r.pos, r.token]).collect();
+        self.gpu.queue.write_buffer(&self.act.rows, 0, bytemuck::cast_slice(&words));
+        self.gpu.queue.write_buffer(&self.act.call, 0, bytemuck::cast_slice(&[n as u32, 0, 0, 0]));
+        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+            let k = &self.k;
+            let nn = n as u32;
+            let row_kernel = |pass: &mut wgpu::ComputePass, kk: &kernels::Kernel, bg: &wgpu::BindGroup, y: u32| {
+                pass.set_pipeline(&kk.pipeline);
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(nn, y, 1);
+            };
+            row_kernel(&mut pass, &k.embed, &self.embed_bg, 1);
+            for lb in &self.layers {
+                row_kernel(&mut pass, &k.rmsnorm, &lb.norm1, 1);
+                self.gemm(&mut pass, &lb.qkv, n);
+                row_kernel(&mut pass, &k.qkv_post, &lb.post, (c.n_heads + 2 * c.n_kv) as u32);
+                row_kernel(&mut pass, &k.attention, &lb.att, c.n_heads as u32);
+                row_kernel(&mut pass, &k.rowquant, &lb.rq, 1);
+                self.gemm(&mut pass, &lb.o, n);
+                row_kernel(&mut pass, &k.rmsnorm, &lb.norm2, 1);
+                self.gemm(&mut pass, &lb.gu, n);
+                row_kernel(&mut pass, &k.swiglu, &lb.swiglu, 1);
+                self.gemm(&mut pass, &lb.d, n);
+            }
+            row_kernel(&mut pass, &k.rmsnorm, &self.normf, 1);
+            self.gemm(&mut pass, &self.head, n);
+            row_kernel(&mut pass, &k.logsoftmax, &self.lsm, 1);
+        }
+        if read {
+            let bytes = self.gpu.read(&self.act.lp, (n * c.vocab * 4) as u64, Some(enc))?;
+            Ok(Some(bytes))
+        } else {
+            self.gpu.queue.submit([enc.finish()]);
+            self.gpu.wait()?;
+            Ok(None)
+        }
+    }
+}
+
+impl Backend for GpuBackend {
+    fn name(&self) -> String {
+        format!("gpu: {}", self.gpu.name())
+    }
+
+    fn reset(&mut self) {
+        // Stale K/V entries are never read: a row only attends to positions of its own
+        // sequence written since the last reset (callers feed positions in order).
+    }
+
+    fn forward(&mut self, rows: &[Row], out: Option<&mut [i32]>) -> Result<()> {
+        let n = rows.len();
+        if n == 0 {
+            return Ok(());
+        }
+        if n > self.opts.max_batch.max(self.opts.max_seqs) {
+            bail!("too many rows");
+        }
+        for r in rows {
+            if r.seq as usize >= self.opts.max_seqs || r.pos as usize >= self.m.tables.rope_max_pos {
+                bail!("row out of range: {r:?}");
+            }
+        }
+        let bytes = self.run(rows, out.is_some())?;
+        if let (Some(o), Some(b)) = (out, bytes) {
+            o[..n * self.m.cfg.vocab].copy_from_slice(bytemuck::cast_slice(&b));
+        }
+        Ok(())
+    }
+}

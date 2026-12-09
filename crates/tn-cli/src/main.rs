@@ -1,0 +1,214 @@
+//! tn: prototype CLI for the portable integer SmolLM2 engine.
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+use tn_model::{Backend, BackendOpts, QModel, Row};
+
+mod bench;
+mod check;
+
+#[derive(Parser)]
+#[command(name = "tn", about = "TurboNacrith-rs prototype: integer SmolLM2-135M on CPU and wgpu")]
+struct Cli {
+    /// model folder (config.json, model.safetensors, tokenizer.json)
+    #[arg(long, global = true, env = "TN_MODEL_DIR", default_value = "/work/basalt-models/smollm2-135m")]
+    model: PathBuf,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Tokenize a file (bytes, CRLF kept) and print the token count / hash
+    Tokens {
+        file: PathBuf,
+        /// write the ids as little-endian u32
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Log2-probabilities (Q16) for every position of a file: BOS + tokens
+    Logits {
+        file: PathBuf,
+        /// backend: cpu-scalar | cpu-simd | gpu[:adapter-substring][:manual]
+        #[arg(long, default_value = "cpu-simd")]
+        backend: String,
+        /// only the first n positions
+        #[arg(long)]
+        n: Option<usize>,
+        /// tokens per forward call
+        #[arg(long, default_value_t = 512)]
+        batch: usize,
+        #[arg(long, default_value_t = 2048)]
+        window: usize,
+        /// write the full [n, vocab] i32 rows here
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// write per-position (target lp, argmax) as i32 pairs here
+        #[arg(long)]
+        summary: Option<PathBuf>,
+    },
+    /// Compare backends bitwise
+    Check {
+        #[command(subcommand)]
+        what: check::CheckCmd,
+    },
+    /// Speed measurements
+    Bench {
+        #[command(subcommand)]
+        what: bench::BenchCmd,
+    },
+    /// List wgpu adapters
+    Adapters,
+    /// Print model / table hashes (numerics fingerprint)
+    Info {
+        #[arg(long, default_value_t = 65536)]
+        rope_max_pos: usize,
+    },
+}
+
+pub fn tokenize(model: &Path, file: &Path) -> Result<Vec<u32>> {
+    let tok = tokenizers::Tokenizer::from_file(model.join("tokenizer.json")).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let bytes = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
+    let text = String::from_utf8(bytes).context("file is not UTF-8")?;
+    let enc = tok.encode(text, false).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(enc.get_ids().to_vec())
+}
+
+pub fn load_model(dir: &Path, rope_max_pos: usize) -> Result<Arc<QModel>> {
+    let t = Instant::now();
+    let m = QModel::load(dir, rope_max_pos)?;
+    eprintln!("model loaded + quantized in {:.2} s", t.elapsed().as_secs_f64());
+    Ok(Arc::new(m))
+}
+
+pub fn make_backend(spec: &str, m: Arc<QModel>, opts: BackendOpts) -> Result<Box<dyn Backend>> {
+    if spec == "cpu-scalar" {
+        return Ok(Box::new(tn_cpu::CpuBackend::new(m, tn_cpu::gemm::Kernel::Scalar, opts)));
+    }
+    if spec == "cpu-simd" || spec == "cpu" {
+        return Ok(Box::new(tn_cpu::CpuBackend::new(m, tn_cpu::gemm::Kernel::Simd, opts)));
+    }
+    if let Some(rest) = spec.strip_prefix("gpu") {
+        let mut parts = rest.split(':').filter(|s| !s.is_empty());
+        let name = parts.next().unwrap_or("");
+        let manual = parts.any(|p| p == "manual");
+        let g = tn_gpu::GpuBackend::new(m, opts, name, manual)?;
+        return Ok(Box::new(g));
+    }
+    bail!("unknown backend {spec}")
+}
+
+/// BOS + tokens -> rows of sequence `seq`, positions 0..
+pub fn rows_for(tokens: &[u32], seq: u32) -> Vec<Row> {
+    std::iter::once(0u32).chain(tokens.iter().copied()).enumerate().map(|(p, t)| Row { seq, pos: p as u32, token: t }).collect()
+}
+
+pub fn hash_i32(h: u64, x: &[i32]) -> u64 {
+    let mut b = Vec::with_capacity(8 + x.len() * 4);
+    b.extend_from_slice(&h.to_le_bytes());
+    for v in x {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    tn_model::hash_bytes(&b)
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Tokens { file, out } => {
+            let ids = tokenize(&cli.model, &file)?;
+            let bytes: Vec<u8> = ids.iter().flat_map(|x| x.to_le_bytes()).collect();
+            println!(
+                "{} tokens, first {:?}, sum {}, hash {:016x}",
+                ids.len(),
+                &ids[..ids.len().min(10)],
+                ids.iter().map(|&x| x as u64).sum::<u64>(),
+                tn_model::hash_bytes(&bytes)
+            );
+            if let Some(o) = out {
+                std::fs::write(o, bytes)?;
+            }
+        }
+        Cmd::Logits { file, backend, n, batch, window, out, summary } => {
+            let ids = tokenize(&cli.model, &file)?;
+            let mut rows = rows_for(&ids, 0);
+            if let Some(n) = n {
+                rows.truncate(n);
+            }
+            let m = load_model(&cli.model, (rows.len() + 1).next_power_of_two().max(4096))?;
+            let voc = m.cfg.vocab;
+            let mut be = make_backend(&backend, m.clone(), BackendOpts { window, max_batch: batch, max_seqs: 1 })?;
+            eprintln!("backend {}", be.name());
+            let mut outf = match &out {
+                Some(p) => Some(std::io::BufWriter::new(std::fs::File::create(p)?)),
+                None => None,
+            };
+            let mut sum = Vec::new();
+            let mut buf = vec![0i32; batch * voc];
+            let mut h = 0u64;
+            let mut ce = 0f64;
+            let mut cnt = 0usize;
+            let t = Instant::now();
+            for (ci, chunk) in rows.chunks(batch).enumerate() {
+                be.forward(chunk, Some(&mut buf))?;
+                for i in 0..chunk.len() {
+                    let row = &buf[i * voc..(i + 1) * voc];
+                    let p = ci * batch + i;
+                    // first maximum
+                    let mut am = 0usize;
+                    for j in 1..voc {
+                        if row[j] > row[am] {
+                            am = j;
+                        }
+                    }
+                    let tgt = rows.get(p + 1).map(|x| x.token as usize);
+                    let tlp = tgt.map(|t| row[t]).unwrap_or(0);
+                    if tgt.is_some() {
+                        ce -= tlp as f64 / 65536.0;
+                        cnt += 1;
+                    }
+                    sum.push(tlp);
+                    sum.push(am as i32);
+                }
+                h = hash_i32(h, &buf[..chunk.len() * voc]);
+                if let Some(f) = outf.as_mut() {
+                    use std::io::Write;
+                    let bytes: Vec<u8> = buf[..chunk.len() * voc].iter().flat_map(|x| x.to_le_bytes()).collect();
+                    f.write_all(&bytes)?;
+                }
+            }
+            let dt = t.elapsed().as_secs_f64();
+            println!(
+                "{} positions, {:.1} tok/s, CE {:.4} bits/token over {} targets, output hash {:016x}",
+                rows.len(),
+                rows.len() as f64 / dt,
+                ce / cnt.max(1) as f64,
+                cnt,
+                h
+            );
+            if let Some(p) = summary {
+                std::fs::write(p, sum.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+            }
+        }
+        Cmd::Check { what } => check::run(&cli.model, what)?,
+        Cmd::Bench { what } => bench::run(&cli.model, what)?,
+        Cmd::Adapters => {
+            for a in tn_gpu::list_adapters() {
+                println!("{a}");
+            }
+        }
+        Cmd::Info { rope_max_pos } => {
+            let m = load_model(&cli.model, rope_max_pos)?;
+            println!(
+                "numerics {}  model+tables hash {:016x}  tables hash {:016x}",
+                tn_model::NUMERICS_VERSION,
+                m.hash(),
+                m.tables.hash()
+            );
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,17 @@
+[package]
+name = "tn-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tn"
+path = "src/main.rs"
+
+[dependencies]
+tn-model.workspace = true
+tn-cpu.workspace = true
+tn-gpu.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tokenizers.workspace = true

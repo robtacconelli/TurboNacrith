@@ -1,0 +1,132 @@
+//! GPU-side test harnesses: integer primitives and stand-alone matrix products.
+use crate::kernels::{self, build, shader_header, Kernel, B};
+use crate::{dy_words, pack_i8, Gpu, Params};
+use anyhow::Result;
+use tn_model::ints::{self, Dy};
+
+pub const PRIM_OUTS: usize = 24;
+
+fn mk_dy(m: u32, e: u32) -> Dy {
+    if e & 0x3f == 0 {
+        return Dy::ZERO;
+    }
+    Dy { m: m | 0x8000_0000, e: (e & 0x7f) as i32 - 100 }
+}
+
+fn dot4_ref(a: u32, b: u32) -> i32 {
+    (0..4).map(|i| ((a >> (8 * i)) as u8 as i8 as i32) * ((b >> (8 * i)) as u8 as i8 as i32)).sum()
+}
+
+/// CPU reference of prims.wgsl (uses tn_model::ints).
+pub fn prims_ref(v: [u32; 4]) -> [u32; PRIM_OUTS] {
+    let [a, b, c, d] = v;
+    let d1 = mk_dy(b, c);
+    let d2 = mk_dy(d, c >> 8);
+    let f = ((c >> 16) % 48) as i32 - 8;
+    let mut o = [0u32; PRIM_OUTS];
+    o[0] = ints::apply(a as i32, d1, f) as u32;
+    let m = d1.mul(d2);
+    o[1] = m.m;
+    o[2] = m.e as u32;
+    let r = if d1.m != 0 { d1.rsqrt() } else { Dy::ZERO };
+    o[3] = r.m;
+    o[4] = r.e as u32;
+    let q = if d1.m != 0 { d1.recip() } else { Dy::ZERO };
+    o[5] = q.m;
+    o[6] = q.e as u32;
+    let s = d1.add(d2);
+    o[7] = s.m;
+    o[8] = s.e as u32;
+    o[9] = ints::apply64(((d as u64) << 32 | a as u64) as i64, d1, f) as u32;
+    let w = ints::rsr64(a as u64 * b as u64, c % 70);
+    o[10] = w as u32;
+    o[11] = (w >> 32) as u32;
+    let u = Dy::from_u64(if c & 1 != 0 { (d as u64) << 32 | a as u64 } else { a as u64 });
+    o[12] = u.m;
+    o[13] = u.e as u32;
+    o[14] = ints::srs32(a as i32, (c >> 4) % 34) as u32;
+    o[15] = ints::rsr32(b, (c >> 4) % 34);
+    o[16] = ints::sat_add(a as i32, d as i32) as u32;
+    o[17] = dot4_ref(a, b) as u32;
+    // quant1 mirror
+    {
+        let x = (a as i32) >> 8;
+        let k = (c >> 8) % 9;
+        let am = (d >> 7) | 1;
+        let aa = ints::rsr32(x.unsigned_abs(), k);
+        let qv = (254u32.wrapping_mul(aa).wrapping_add(am) / (2 * am)) as i32;
+        o[18] = (if x < 0 { -qv } else { qv }) as u32;
+    }
+    let mw = a as u64 * b as u64;
+    o[19] = mw as u32;
+    o[20] = (mw >> 32) as u32;
+    o[21] = ints::apply((a as i32) >> (c % 32), d1, f) as u32;
+    o[22] = ints::bitlen32(a >> (b % 32));
+    let hi = if c & 2 != 0 { d >> (c % 32) } else { 0 };
+    o[23] = (((hi as u64) << 32) | (a >> (b % 32)) as u64).leading_zeros();
+    o
+}
+
+pub fn prims_gpu(gpu: &Gpu, inputs: &[[u32; 4]]) -> Result<Vec<u32>> {
+    let h = shader_header(None, gpu.native_dot);
+    let k = build(gpu, &h, include_str!("shaders/prims.wgsl"), "prims", &[(0, B::U), (1, B::U), (2, B::Ro), (3, B::Rw)]);
+    let n = inputs.len();
+    let call = gpu.buf_init("call", &[n as u32, 0, 0, 0], wgpu::BufferUsages::UNIFORM);
+    let p = gpu.buf_init("p", &[Params::default()], wgpu::BufferUsages::UNIFORM);
+    let inp = gpu.storage_ro("inp", inputs);
+    let out = gpu.storage_rw("out", (n * PRIM_OUTS * 4) as u64);
+    let bg = kernels::bg(&gpu.device, &k, &[&call, &p, &inp, &out]);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&k.pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups(n.div_ceil(64) as u32, 1, 1);
+    }
+    let b = gpu.read(&out, (n * PRIM_OUTS * 4) as u64, Some(enc))?;
+    Ok(bytemuck::cast_slice(&b).to_vec())
+}
+
+/// Stand-alone int8 GEMM with the production kernels (epilogue mode 0).
+pub struct MatmulTester {
+    small: Kernel,
+    tiled: Kernel,
+}
+
+impl MatmulTester {
+    pub fn new(gpu: &Gpu) -> MatmulTester {
+        let h = shader_header(None, gpu.native_dot);
+        let b = [(0, B::U), (1, B::U), (2, B::Ro), (3, B::Ro), (4, B::Ro), (5, B::Ro), (6, B::Rw)];
+        MatmulTester {
+            small: build(gpu, &h, include_str!("shaders/gemm_small.wgsl"), "gemm_small", &b),
+            tiled: build(gpu, &h, include_str!("shaders/gemm_tiled.wgsl"), "gemm_tiled", &b),
+        }
+    }
+
+    /// out[r][j] = apply(sum_k x[r][k] w[j][k], xs[r] * ws[j], f). m % 64 == 0, k % 64 == 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(&self, gpu: &Gpu, x: &[i8], xs: &[Dy], w: &[i8], ws: &[Dy], n: usize, m: usize, k: usize, f: i32, tiled: bool) -> Result<Vec<i32>> {
+        let call = gpu.buf_init("call", &[n as u32, 0, 0, 0], wgpu::BufferUsages::UNIFORM);
+        let p = gpu.buf_init("p", &[Params { k4: (k / 4) as u32, ncols: m as u32, f, ..Default::default() }], wgpu::BufferUsages::UNIFORM);
+        let xb = gpu.storage_ro("x", &pack_i8(x));
+        let xsb = gpu.storage_ro("xs", &dy_words(xs));
+        let wb = gpu.storage_ro("w", &pack_i8(w));
+        let wsb = gpu.storage_ro("ws", &dy_words(ws));
+        let out = gpu.storage_rw("out", (n * m * 4) as u64);
+        let kk = if tiled { &self.tiled } else { &self.small };
+        let bg = kernels::bg(&gpu.device, kk, &[&call, &p, &xb, &xsb, &wb, &wsb, &out]);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&kk.pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            if tiled {
+                pass.dispatch_workgroups((m / 64) as u32, n.div_ceil(64) as u32, 1);
+            } else {
+                pass.dispatch_workgroups((m / 4) as u32, n.div_ceil(8) as u32, 1);
+            }
+        }
+        let b = gpu.read(&out, (n * m * 4) as u64, Some(enc))?;
+        Ok(bytemuck::cast_slice(&b).to_vec())
+    }
+}
