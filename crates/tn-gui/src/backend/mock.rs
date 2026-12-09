@@ -35,11 +35,13 @@ pub struct MockOptions {
     /// jobs wait for [`MockHandle`] instead of the clock
     pub manual: bool,
     pub model_installed: bool,
+    /// graphics cards step at most this many streams together (as when memory is short)
+    pub streams_limit: Option<u64>,
 }
 
 impl Default for MockOptions {
     fn default() -> Self {
-        MockOptions { text_bps: 6000.0, setup: Duration::from_millis(1500), tick: Duration::from_millis(50), ratio: 0.116, devices: demo_devices(), manual: false, model_installed: true }
+        MockOptions { text_bps: 6000.0, setup: Duration::from_millis(1500), tick: Duration::from_millis(50), ratio: 0.116, devices: demo_devices(), manual: false, model_installed: true, streams_limit: None }
     }
 }
 
@@ -220,9 +222,9 @@ impl MockBackend {
                     let md = std::fs::metadata(input).map_err(|e| open_err(e, input))?;
                     let top = input.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                     if md.is_dir() {
-                        let scan = crate::files::scan_folder(input);
-                        bytes += scan.bytes;
-                        text += scan.bytes as f64 * scan.text_fraction as f64;
+                        let scan = crate::files::scan(input);
+                        bytes += scan.size;
+                        text += scan.size as f64 * scan.text_fraction as f64;
                         entries.push(EntryInfo { kind: EntryType::Folder, path: top.clone(), size: 0, modified_unix: mtime(&md) });
                         for f in crate::files::expand(std::slice::from_ref(input)).0.iter().take(2000) {
                             let rel = f.strip_prefix(input).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
@@ -238,7 +240,7 @@ impl MockBackend {
                             entries.push(EntryInfo { kind: EntryType::File, path: format!("{top}/{rel}"), size: fmd.as_ref().map(|m| m.len()).unwrap_or(0), modified_unix: fmd.as_ref().and_then(mtime) });
                         }
                     } else {
-                        let tf = crate::files::classify(input).map(|c| c.text_fraction).unwrap_or(1.0) as f64;
+                        let tf = crate::files::scan(input).text_fraction as f64;
                         bytes += md.len();
                         text += md.len() as f64 * tf;
                         entries.push(EntryInfo { kind: EntryType::File, path: top, size: md.len(), modified_unix: mtime(&md) });
@@ -278,7 +280,13 @@ impl MockBackend {
         live.set_phase(Phase::LoadingModel);
         self.wait(self.opts.setup, live)?;
         live.set_engine(&format!("simulated {}", dev.label()));
-        live.set_streams(streams);
+        match self.opts.streams_limit {
+            Some(limit) if dev.kind.is_gpu() && streams > limit => live.set_streams_reduced(streams, limit),
+            _ => live.set_streams(streams),
+        }
+        if archive {
+            live.set_entries(entries.iter().filter(|e| e.kind == EntryType::File).map(|e| (e.size, e.path.clone())).collect());
+        }
         live.set_device_mem(if dev.kind.is_gpu() { 130_000_000 + streams * 25_100_000 + 300_000_000 } else { 0 });
         let setup_secs = t_setup.elapsed().as_secs_f64();
 
@@ -482,7 +490,7 @@ impl CodecBackend for MockBackend {
             device_key: dev.key(),
             device_label: dev.label(),
             compress_bps: bps,
-            extract_bps: None, extract_points: Vec::new(),
+            extract_bps: None, extract_points: Vec::new(), decode_steps: Vec::new(), decode_steps_start: Vec::new(), window: 0,
             tokens_per_sec: bps / BYTES_PER_TOKEN,
             setup_secs: if dev.kind.is_gpu() { 6.0 } else { 3.0 },
             measured_unix: crate::config::unix_now(),

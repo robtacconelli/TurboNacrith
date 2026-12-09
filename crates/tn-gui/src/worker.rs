@@ -21,6 +21,8 @@ pub enum Event {
     Calibrated { device: DeviceChoice, result: Result<Calibration, UserError> },
     JobFinished { id: u64, result: Result<JobSummary, UserError> },
     Inspected { path: PathBuf, result: Result<TncInfo, UserError> },
+    /// a list entry has been looked at (see [`crate::files::scan`])
+    Scanned { id: u64, path: PathBuf, scan: crate::files::Scan },
 }
 
 /// Called after every event so that the UI wakes up and collects it.
@@ -97,6 +99,20 @@ impl Worker {
         std::thread::spawn(move || {
             let result = inspect(&path);
             let _ = tx.send(Event::Inspected { path, result });
+            let w = waker.lock().unwrap().clone();
+            if let Some(w) = w {
+                w();
+            }
+        });
+    }
+
+    /// Look at a file or folder on a short-lived thread (a big folder takes a while to
+    /// read); the answer arrives as [`Event::Scanned`].
+    pub fn scan(&self, id: u64, path: &Path) {
+        let (tx, waker, path) = (self.event_tx.clone(), self.waker.clone(), path.to_path_buf());
+        std::thread::spawn(move || {
+            let scan = crate::files::scan(&path);
+            let _ = tx.send(Event::Scanned { id, path, scan });
             let w = waker.lock().unwrap().clone();
             if let Some(w) = w {
                 w();

@@ -1,13 +1,11 @@
 //! The file list: what each entry is, how it will be compressed, and where its output goes.
 
 use crate::backend::Op;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// The extension of compressed files, without the dot.
 pub const EXT: &str = tn_codec::files::EXTENSION;
-/// How much of a file is read to tell text from other data: three pieces of this size.
-const SAMPLE: usize = 64 << 10;
 /// Most files listed when a folder is added (each becomes one row).
 pub const MAX_FOLDER_FILES: usize = 5000;
 
@@ -62,53 +60,6 @@ impl FileKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Classified {
-    pub kind: FileKind,
-    /// share of the bytes that the language model will code, 0..=1
-    pub text_fraction: f32,
-}
-
-/// Look at the start, the middle and the end of a file. Uses the compressor's own rule for
-/// what counts as text (`tn_codec::segment`), so the answer matches what compressing will do
-/// (up to the final check that the tokens reproduce the bytes exactly).
-pub fn classify(path: &Path) -> std::io::Result<Classified> {
-    let mut f = std::fs::File::open(path)?;
-    let len = f.metadata()?.len();
-    if len == 0 {
-        return Ok(Classified { kind: FileKind::Empty, text_fraction: 0.0 });
-    }
-    let mut head = vec![0u8; SAMPLE.min(len as usize)];
-    f.read_exact(&mut head)?;
-    if head.starts_with(tn_codec::container::MAGIC) || head.starts_with(crate::backend::mock::MOCK_MAGIC) {
-        return Ok(Classified { kind: FileKind::Tnc, text_fraction: 0.0 });
-    }
-    let (mut text, mut total) = sample_text_bytes(&head);
-    if len > (3 * SAMPLE) as u64 {
-        let mut buf = vec![0u8; SAMPLE];
-        for start in [len / 2 - (SAMPLE / 2) as u64, len - SAMPLE as u64] {
-            f.seek(SeekFrom::Start(start))?;
-            f.read_exact(&mut buf)?;
-            let (t, n) = sample_text_bytes(&buf);
-            text += t;
-            total += n;
-        }
-    } else if len > SAMPLE as u64 {
-        let mut rest = Vec::new();
-        f.read_to_end(&mut rest)?;
-        let (t, n) = sample_text_bytes(&rest);
-        text += t;
-        total += n;
-    }
-    let frac = if total == 0 { 0.0 } else { text as f32 / total as f32 };
-    Ok(Classified { kind: kind_for_fraction(frac), text_fraction: frac })
-}
-
-fn sample_text_bytes(data: &[u8]) -> (usize, usize) {
-    let text: usize = tn_codec::segment::segment(data).iter().filter(|r| !r.binary).map(|r| r.len).sum();
-    (text, data.len())
-}
-
 /// What kind of content a share of text means.
 pub fn kind_for_fraction(frac: f32) -> FileKind {
     if frac >= 0.9 {
@@ -120,56 +71,51 @@ pub fn kind_for_fraction(frac: f32) -> FileKind {
     }
 }
 
-/// What a folder holds: files, bytes and (from a sample of the files) the share of text.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
-pub struct FolderScan {
+/// What a file or folder holds, as measured by the compressor's own `tn_codec::files::probe`
+/// (samples of every file, classified by the rule compressing uses). No extension lists.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scan {
+    pub kind: FileKind,
+    /// bytes of all files
+    pub size: u64,
+    /// files inside (1 for a file)
     pub files: u64,
-    pub bytes: u64,
+    /// share of the bytes that the language model will code, 0..=1
     pub text_fraction: f32,
-    /// bytes in files that are already compressed (see [`is_packed`])
+    /// bytes that general compression cannot shrink (already compressed or encrypted)
     pub packed_bytes: u64,
-    /// the folder has more than [`MAX_FOLDER_FILES`] files; the numbers cover the first ones
-    pub cut: bool,
+    /// why it could not be read
+    pub problem: Option<String>,
 }
 
-/// File types whose contents are already compressed: compressing them again gains next to
-/// nothing, whatever the program.
-const PACKED_EXTENSIONS: [&str; 44] = [
-    "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "jxl", // pictures
-    "mp3", "aac", "m4a", "ogg", "opus", "flac", "wma", // sound
-    "mp4", "m4v", "mkv", "mov", "avi", "webm", "wmv", "mpg", "mpeg", // video
-    "zip", "7z", "rar", "gz", "tgz", "bz2", "xz", "zst", "lz4", "br", "tnc", // archives
-    "docx", "xlsx", "pptx", "odt", "ods", "epub", "apk", "jar", // zip inside
-];
-
-/// Whether a file is already-compressed data, by its name or its first bytes.
-pub fn is_packed(path: &Path) -> bool {
-    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| PACKED_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str())) {
-        return true;
-    }
-    let mut head = [0u8; 8];
-    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
-    let h = &head[..n];
-    h.starts_with(b"\xFF\xD8\xFF") || h.starts_with(b"\x89PNG") || h.starts_with(b"PK\x03\x04") || h.starts_with(b"\x1F\x8B") || h.starts_with(b"7z\xBC\xAF") || h.starts_with(b"\xFD7zXZ") || h.starts_with(b"\x28\xB5\x2F\xFD") || h.starts_with(b"Rar!")
-}
-
-/// Most files of a folder that are opened to tell text from other data.
-const FOLDER_SAMPLES: usize = 160;
-
-pub fn scan_folder(dir: &Path) -> FolderScan {
-    let (list, cut) = expand(&[dir.to_path_buf()]);
-    let sizes: Vec<u64> = list.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).collect();
-    let bytes: u64 = sizes.iter().sum();
-    let packed_bytes: u64 = list.iter().zip(&sizes).filter(|(p, _)| p.extension().and_then(|e| e.to_str()).is_some_and(|e| PACKED_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))).map(|(_, s)| *s).sum();
-    let step = list.len().div_ceil(FOLDER_SAMPLES).max(1);
-    let (mut text, mut seen) = (0.0f64, 0.0f64);
-    for (p, &len) in list.iter().zip(&sizes).step_by(step) {
-        if let Ok(c) = classify(p) {
-            text += len as f64 * c.text_fraction as f64;
-            seen += len as f64;
+/// Look at a list entry. Reads up to three 64 KB pieces of every file: call it off the UI
+/// thread for folders.
+pub fn scan(path: &Path) -> Scan {
+    let failed = |e: String| Scan { kind: FileKind::Binary, size: 0, files: 0, text_fraction: 0.0, packed_bytes: 0, problem: Some(e) };
+    let md = match std::fs::metadata(path) {
+        Ok(md) => md,
+        Err(e) => return failed(e.to_string()),
+    };
+    if md.is_file() {
+        let mut head = [0u8; 8];
+        let n = match std::fs::File::open(path).and_then(|mut f| f.read(&mut head)) {
+            Ok(n) => n,
+            Err(e) => return failed(e.to_string()),
+        };
+        if head[..n].starts_with(tn_codec::container::MAGIC) || head[..n].starts_with(crate::backend::mock::MOCK_MAGIC) {
+            return Scan { kind: FileKind::Tnc, size: md.len(), files: 1, text_fraction: 0.0, packed_bytes: 0, problem: None };
+        }
+        if md.len() == 0 {
+            return Scan { kind: FileKind::Empty, size: 0, files: 1, text_fraction: 0.0, packed_bytes: 0, problem: None };
         }
     }
-    FolderScan { files: list.len() as u64, bytes, text_fraction: if seen > 0.0 { (text / seen) as f32 } else { 0.0 }, packed_bytes, cut }
+    let p = match tn_codec::files::probe(&[path.to_path_buf()]) {
+        Ok(p) => p,
+        Err(e) => return failed(format!("{e:#}")),
+    };
+    let frac = if p.total_bytes > 0 { p.text_bytes as f32 / p.total_bytes as f32 } else { 0.0 };
+    let problem = (md.is_file() && p.unreadable > 0).then(|| "cannot be read".to_string());
+    Scan { kind: if md.is_dir() { FileKind::Folder } else { kind_for_fraction(frac) }, size: p.total_bytes, files: if md.is_dir() { p.files } else { 1 }, text_fraction: frac, packed_bytes: p.dense_bytes, problem }
 }
 
 /// The name of the one `.tnc` file that several list entries go into, called after the
@@ -306,6 +252,15 @@ impl FileStatus {
             FileStatus::Failed(s) => format!("Failed: {s}"),
         }
     }
+    /// What fits into the list's Status column; the whole text is the tooltip, and a failed
+    /// job explains itself in its card.
+    pub fn short(&self) -> String {
+        match self {
+            FileStatus::Failed(s) if s.starts_with("cannot read") => "Cannot be read".into(),
+            FileStatus::Failed(_) => "Failed".into(),
+            other => other.text(),
+        }
+    }
     pub fn is_busy(&self) -> bool {
         matches!(self, FileStatus::Waiting(_) | FileStatus::Working(..))
     }
@@ -325,46 +280,58 @@ pub struct FileEntry {
     pub files: u64,
     /// bytes of already-compressed data (photos, videos, zip files) that will not shrink
     pub packed_bytes: u64,
+    /// its contents are still being looked at (in the background)
+    pub scanning: bool,
     pub status: FileStatus,
     /// set when the file could not be read while adding it
     pub problem: Option<String>,
 }
 
 impl FileEntry {
-    pub fn new(id: u64, path: &Path, display_root: Option<&Path>) -> FileEntry {
-        let name = display_root
-            .and_then(|root| root.parent())
-            .and_then(|parent| path.strip_prefix(parent).ok())
-            .map(|p| p.to_string_lossy().to_string())
-            .or_else(|| path.file_name().map(|n| n.to_string_lossy().to_string()))
-            .unwrap_or_else(|| path.to_string_lossy().to_string());
-        if path.is_dir() {
-            let scan = scan_folder(path);
-            return FileEntry { id, path: path.to_path_buf(), name, size: scan.bytes, kind: FileKind::Folder, text_fraction: scan.text_fraction, files: scan.files, packed_bytes: scan.packed_bytes, status: FileStatus::Ready, problem: None };
-        }
-        let size = std::fs::metadata(path).map(|m| m.len());
-        let class = classify(path);
-        let problem = size.as_ref().err().or(class.as_ref().err()).map(|e| e.to_string());
-        let class = class.unwrap_or(Classified { kind: FileKind::Binary, text_fraction: 0.0 });
+    /// A row for `path`, looked at right away (reads the files: see [`scan`]).
+    pub fn new(id: u64, path: &Path, _display_root: Option<&Path>) -> FileEntry {
+        let mut e = FileEntry::pending(id, path);
+        e.apply(scan(path));
+        e
+    }
+
+    /// A row that is shown at once while its contents are still being looked at.
+    pub fn pending(id: u64, path: &Path) -> FileEntry {
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string_lossy().to_string());
+        let dir = path.is_dir();
         FileEntry {
             id,
             path: path.to_path_buf(),
             name,
-            size: *size.as_ref().unwrap_or(&0),
-            kind: class.kind,
-            text_fraction: class.text_fraction,
-            files: 1,
-            packed_bytes: if class.kind == FileKind::Binary && is_packed(path) { *size.as_ref().unwrap_or(&0) } else { 0 },
-            status: match &problem {
-                Some(p) => FileStatus::Failed(format!("cannot read ({p})")),
-                None => FileStatus::Ready,
-            },
-            problem,
+            size: if dir { 0 } else { std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) },
+            kind: if dir { FileKind::Folder } else { FileKind::Binary },
+            text_fraction: 0.0,
+            files: if dir { 0 } else { 1 },
+            packed_bytes: 0,
+            scanning: true,
+            status: FileStatus::Ready,
+            problem: None,
         }
     }
+
+    /// Fill in what [`scan`] found.
+    pub fn apply(&mut self, s: Scan) {
+        self.scanning = false;
+        self.kind = s.kind;
+        self.size = s.size;
+        self.files = s.files;
+        self.text_fraction = s.text_fraction;
+        self.packed_bytes = s.packed_bytes;
+        if let Some(p) = &s.problem {
+            self.status = FileStatus::Failed(format!("cannot read ({p})"));
+        }
+        self.problem = s.problem;
+    }
+
     /// The "Type" column.
     pub fn type_label(&self) -> String {
         match self.kind {
+            _ if self.scanning => "Looking…".to_string(),
             FileKind::Folder => format!("Folder, {} {}", crate::fmt::commas(self.files), if self.files == 1 { "file" } else { "files" }),
             k => k.label().to_string(),
         }
@@ -372,17 +339,23 @@ impl FileEntry {
     /// The "Compression" column, in plain words (for a folder: by what is inside).
     pub fn method(&self) -> &'static str {
         match self.kind {
+            _ if self.scanning => "—",
             FileKind::Folder if self.files == 0 => "—",
+            FileKind::Folder if self.mostly_packed() => "Stored (cannot shrink)",
             FileKind::Folder => kind_for_fraction(self.text_fraction).method(),
-            FileKind::Binary if self.packed_bytes > 0 => "Stored (cannot shrink)",
+            FileKind::Binary if self.mostly_packed() => "Stored (cannot shrink)",
             k => k.method(),
         }
     }
+    /// Nearly all of it is data that no compressor can shrink.
+    pub fn mostly_packed(&self) -> bool {
+        self.size > 0 && self.packed_bytes as f64 >= 0.9 * self.size as f64
+    }
     pub fn can_compress(&self) -> bool {
-        self.kind != FileKind::Tnc && self.problem.is_none() && !self.status.is_busy()
+        !self.scanning && self.kind != FileKind::Tnc && self.problem.is_none() && !self.status.is_busy()
     }
     pub fn can_extract(&self) -> bool {
-        self.kind == FileKind::Tnc && self.problem.is_none() && !self.status.is_busy()
+        !self.scanning && self.kind == FileKind::Tnc && self.problem.is_none() && !self.status.is_busy()
     }
 }
 
@@ -392,40 +365,56 @@ mod tests {
     use crate::testutil::{sample_text, temp_dir};
 
     #[test]
-    fn classifies_text_binary_mixed_tnc_empty() {
-        let d = temp_dir("files-classify");
+    fn scans_text_binary_mixed_tnc_empty_and_folders() {
+        let d = temp_dir("files-scan");
         let w = |name: &str, data: &[u8]| {
             let p = d.join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, data).unwrap();
             p
         };
         let text = w("a.txt", sample_text(300_000).as_bytes());
-        let c = classify(&text).unwrap();
-        assert_eq!(c.kind, FileKind::Text);
-        assert!(c.text_fraction > 0.99);
+        let c = scan(&text);
+        assert_eq!((c.kind, c.size, c.files), (FileKind::Text, 300_000, 1));
+        assert!(c.text_fraction > 0.99 && c.packed_bytes == 0);
 
-        let noise: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
-        let c = classify(&w("a.bin", &noise)).unwrap();
+        // noise cannot be shrunk: the probe measures that, whatever the file is called
+        let noise: Vec<u8> = {
+            let mut x = 0x9E37_79B9_7F4A_7C15u64;
+            (0..300_000).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 24) as u8 }).collect()
+        };
+        let c = scan(&w("holiday.txt", &noise));
         assert_eq!(c.kind, FileKind::Binary);
-        assert!(c.text_fraction < 0.05, "{}", c.text_fraction);
+        assert!(c.text_fraction < 0.05 && c.packed_bytes as f64 > 0.9 * 300_000.0, "{c:?}");
+        // other data that does shrink is not "packed"
+        let c = scan(&w("table.dat", &vec![7u8; 100_000]));
+        assert!(c.packed_bytes == 0, "{c:?}");
 
         let mut mixed = sample_text(20_000).into_bytes();
         mixed.extend_from_slice(&noise[..20_000]);
-        let c = classify(&w("a.mix", &mixed)).unwrap();
+        let c = scan(&w("a.mix", &mixed));
         assert_eq!(c.kind, FileKind::Mixed);
         assert!((c.text_fraction - 0.5).abs() < 0.1, "{}", c.text_fraction);
 
         let mut tnc = tn_codec::container::MAGIC.to_vec();
         tnc.extend_from_slice(&[0; 40]);
-        assert_eq!(classify(&w("a.tnc", &tnc)).unwrap().kind, FileKind::Tnc);
+        assert_eq!(scan(&w("a.tnc", &tnc)).kind, FileKind::Tnc);
         // the contents decide, not the name
-        assert_eq!(classify(&w("text-named.tnc", b"just some words, long enough to count as a little text file for the test")).unwrap().kind, FileKind::Text);
-        assert_eq!(classify(&w("empty", b"")).unwrap().kind, FileKind::Empty);
-        assert!(classify(&d.join("missing")).is_err());
+        assert_eq!(scan(&w("text-named.tnc", b"just some words, long enough to count as a little text file for the test")).kind, FileKind::Text);
+        assert_eq!(scan(&w("empty", b"")).kind, FileKind::Empty);
+        assert!(scan(&d.join("missing")).problem.is_some());
+
+        w("Folder/one.txt", sample_text(30_000).as_bytes());
+        w("Folder/sub/two.bin", &noise[..10_000]);
+        let c = scan(&d.join("Folder"));
+        assert_eq!((c.kind, c.size, c.files), (FileKind::Folder, 40_000, 2));
+        assert!((c.text_fraction - 0.75).abs() < 0.05 && c.packed_bytes > 9_000, "{c:?}");
 
         let e = FileEntry::new(1, &text, None);
-        assert_eq!((e.name.as_str(), e.size, e.kind), ("a.txt", 300_000, FileKind::Text));
+        assert_eq!((e.name.as_str(), e.size, e.kind, e.scanning), ("a.txt", 300_000, FileKind::Text, false));
         assert!(e.can_compress() && !e.can_extract());
+        let waiting = FileEntry::pending(3, &text);
+        assert!(waiting.scanning && !waiting.can_compress(), "nothing starts before the look is done");
         let gone = FileEntry::new(2, &d.join("missing"), None);
         assert!(gone.problem.is_some() && !gone.can_compress());
     }
@@ -470,9 +459,6 @@ mod tests {
         assert!(!cut);
         let names: Vec<String> = files.iter().map(|p| p.strip_prefix(&d).unwrap().to_string_lossy().to_string()).collect();
         assert_eq!(names, ["docs/a.txt", "docs/b.txt", "docs/sub/c.txt", "single.txt"]);
-        // rows of a folder show where they are inside it
-        let e = FileEntry::new(1, &files[2], Some(&d.join("docs")));
-        assert_eq!(e.name.replace('\\', "/"), "docs/sub/c.txt");
     }
 
     #[test]
@@ -481,6 +467,9 @@ mod tests {
         assert_eq!(FileStatus::Working(Op::Compress, Some(0.379)).text(), "Compressing 37%");
         assert_eq!(FileStatus::Working(Op::Extract, None).text(), "Extracting…");
         assert_eq!(FileStatus::Failed("the file is damaged".into()).text(), "Failed: the file is damaged");
+        assert_eq!(FileStatus::Failed("the file is damaged".into()).short(), "Failed");
+        assert_eq!(FileStatus::Failed("cannot read (permission denied)".into()).short(), "Cannot be read");
+        assert_eq!(FileStatus::Ready.short(), "Ready");
         assert!(FileStatus::Waiting(Op::Compress).is_busy() && !FileStatus::Cancelled.is_busy());
     }
 }

@@ -282,9 +282,77 @@ pub fn uncertainty(files: &[Load], cal: &Calibration, decodes: bool) -> f64 {
         up = 1.5;
     }
     if decodes && files.iter().any(|f| f.text_bytes() > 0.0 && !extract_is_learned(cal, f.streams)) {
+        // not yet confirmed by a real extraction on this device
         up = 2.0;
     }
     up
+}
+
+/// Step time for `n` streams from measurements at a few counts (linear in between).
+fn step_at(list: &[(u64, f64)], n: u64) -> f64 {
+    let Some(&(n0, t0)) = list.first() else { return 0.0 };
+    if n <= n0 {
+        return t0;
+    }
+    for w in list.windows(2) {
+        let ((a, ta), (b, tb)) = (w[0], w[1]);
+        if n <= b {
+            return ta + (tb - ta) * (n - a) as f64 / (b - a).max(1) as f64;
+        }
+    }
+    list[list.len() - 1].1
+}
+
+/// `tn_runtime::benchmark` times the decoding steps of each stream count for this long
+/// (at least three steps).
+const BENCH_SLICE_SECS: f64 = 0.25;
+
+/// Whether the measured decoding step times can carry an estimate for `streams` streams.
+///
+/// Only on a graphics card, and only when at least ten steps fitted into the benchmark's
+/// time slice. On the CPU engine the three real comparisons so far (3 KB, one stream, a
+/// busy machine) had the step-time model at 0.35, 4.0 and 1.5 times the real time, while
+/// the compression rate of the same benchmark with the decode table gave 0.81, 0.97 and
+/// 0.62 times; so the CPU keeps the table until that is understood.
+pub fn steps_usable(cal: &Calibration, streams: u64, gpu: bool) -> bool {
+    if !gpu || cal.decode_steps.is_empty() {
+        return false;
+    }
+    let n = streams.max(1).min(cal.decode_steps.last().map(|x| x.0).unwrap_or(1));
+    step_at(&cal.decode_steps, n) <= BENCH_SLICE_SECS / 10.0
+}
+
+/// Seconds to decode `text_bytes` of text stored with `streams` streams per block.
+///
+/// 1. If an extraction at about this stream count has been timed on this device: its speed.
+/// 2. Else, where they can be trusted ([`steps_usable`]), from the measured step times: a
+///    block takes as many steps as its longest stream has tokens, each step as long as
+///    stepping `streams` streams together takes (the rule of
+///    `tn_runtime::Speed::decode_secs`).
+/// 3. Else from the compression speed and the engine's published decode table.
+pub fn decode_text_secs(cal: &Calibration, text_bytes: f64, streams: u64, gpu: bool) -> f64 {
+    if text_bytes <= 0.0 {
+        return 0.0;
+    }
+    let streams = streams.max(1);
+    if extract_is_learned(cal, streams) || !steps_usable(cal, streams, gpu) {
+        return text_bytes / extract_bps(cal, streams, gpu).max(1.0);
+    }
+    let largest = cal.decode_steps.last().map(|x| x.0).unwrap_or(1).max(1);
+    let groups = streams.div_ceil(largest) as f64;
+    let n = streams.min(largest);
+    let full = step_at(&cal.decode_steps, n);
+    let start = if cal.decode_steps_start.is_empty() { full } else { step_at(&cal.decode_steps_start, n) };
+    let window = cal.window.max(1) as f64;
+    let block_secs = |block_text: f64| {
+        // tokens of the longest stream: the text of a block is cut into equal streams
+        let l = block_text / BYTES_PER_TOKEN / streams as f64;
+        let ramp = l.min(window);
+        let ramp_secs = ramp * (start + (start + (full - start) * ramp / window)) / 2.0;
+        groups * (ramp_secs + (l - ramp) * full)
+    };
+    let blocks = (text_bytes / BLOCK_BYTES).floor();
+    blocks * block_secs(BLOCK_BYTES) + block_secs(text_bytes - blocks * BLOCK_BYTES)
 }
 
 /// Seconds to compress `files` one after another (the model is loaded once).
@@ -295,7 +363,7 @@ pub fn compress_secs(files: &[Load], cal: &Calibration, verify: bool, gpu: bool)
         let binary = f.bytes as f64 - text;
         t += text / cal.compress_bps.max(1.0) + binary / BINARY_COMPRESS_BPS;
         if verify {
-            t += text / extract_bps(cal, f.streams, gpu).max(1.0) + binary / BINARY_EXTRACT_BPS;
+            t += decode_text_secs(cal, text, f.streams, gpu) + binary / BINARY_EXTRACT_BPS;
         }
     }
     t
@@ -306,7 +374,7 @@ pub fn extract_secs(files: &[Load], cal: &Calibration, gpu: bool) -> f64 {
     let mut t = if files.iter().any(|f| f.text_bytes() > 0.0) { cal.setup_secs } else { 0.0 };
     for f in files {
         let text = f.text_bytes();
-        t += text / extract_bps(cal, f.streams, gpu).max(1.0) + (f.bytes as f64 - text) / BINARY_EXTRACT_BPS;
+        t += decode_text_secs(cal, text, f.streams, gpu) + (f.bytes as f64 - text) / BINARY_EXTRACT_BPS;
     }
     t
 }
@@ -338,7 +406,7 @@ mod range_tests {
     use super::*;
 
     fn cal() -> Calibration {
-        Calibration { device_key: "k".into(), device_label: "CPU".into(), compress_bps: 632.0, extract_bps: None, extract_points: Vec::new(), tokens_per_sec: 175.0, setup_secs: 2.5, measured_unix: 0, app_version: String::new() }
+        Calibration { device_key: "k".into(), device_label: "CPU".into(), compress_bps: 632.0, extract_bps: None, extract_points: Vec::new(), decode_steps: Vec::new(), decode_steps_start: Vec::new(), window: 0, tokens_per_sec: 175.0, setup_secs: 2.5, measured_unix: 0, app_version: String::new() }
     }
 
     #[test]
@@ -361,6 +429,43 @@ mod range_tests {
         let big = [Load { bytes: 2_000_000, text_fraction: 1.0, streams: 32 }];
         assert_eq!(uncertainty(&big, &c, true), 1.0);
         assert_eq!(uncertainty(&[Load { bytes: 2_000_000, text_fraction: 0.0, streams: 1 }], &c, true), 1.0, "no text, no doubt");
+    }
+
+    #[test]
+    fn measured_step_times_drive_the_first_extraction_estimate_on_a_graphics_card() {
+        let mut c = cal();
+        // one stream: 6 ms per step with the window full, 3 ms at the start; 32 streams: 20 ms / 10 ms
+        c.decode_steps = vec![(1, 0.006), (8, 0.009), (32, 0.020)];
+        c.decode_steps_start = vec![(1, 0.003), (8, 0.005), (32, 0.010)];
+        c.window = 2048;
+        // 853 tokens in one stream: the step time rises from 3 ms towards 6 ms
+        let tokens = 3072.0 / BYTES_PER_TOKEN;
+        let end = 0.003 + 0.003 * tokens / 2048.0;
+        let want = tokens * (0.003 + end) / 2.0;
+        let got = decode_text_secs(&c, 3072.0, 1, true);
+        assert!((got - want).abs() < 0.001, "{got} vs {want}");
+        // 32 streams on 1 MB: each stream is 1e6 / 3.6 / 32 = 8681 tokens long
+        let l = 1.0e6 / BYTES_PER_TOKEN / 32.0;
+        let want = 2048.0 * (0.010 + 0.020) / 2.0 + (l - 2048.0) * 0.020;
+        let got = decode_text_secs(&c, 1.0e6, 32, true);
+        assert!((got - want).abs() < 0.05, "{got} vs {want}");
+        // 64 streams are stepped in two groups of 32
+        assert!((decode_text_secs(&c, 1.0e6, 64, true) / decode_text_secs(&c, 0.5e6, 32, true) - 2.0).abs() < 0.01);
+        let tiny = [Load { bytes: 3072, text_fraction: 1.0, streams: 1 }];
+        assert_eq!(uncertainty(&tiny, &c, true), 2.0, "measured, not yet confirmed by a real extraction");
+
+        // the CPU engine keeps the decode table: its measured steps did not predict real runs
+        let table = 3072.0 / (c.compress_bps * extract_factor(1, false));
+        assert!((decode_text_secs(&c, 3072.0, 1, false) - table).abs() < 1e-9);
+        // steps too slow for ten of them to fit into the benchmark's slice are not trusted either
+        let mut slow = c.clone();
+        slow.decode_steps = vec![(1, 0.290), (8, 0.425), (32, 0.979)];
+        assert!(!steps_usable(&slow, 1, true));
+        assert!((decode_text_secs(&slow, 3072.0, 1, true) - 3072.0 / (c.compress_bps * extract_factor(1, true))).abs() < 1e-9);
+
+        // a real extraction at this stream count wins over everything
+        learn_extract(&mut c, 3072, 40.6, 1);
+        assert!((decode_text_secs(&c, 3072.0, 1, true) - 40.6).abs() < 0.1);
     }
 
     #[test]
@@ -388,7 +493,7 @@ mod tests {
     use super::*;
 
     fn cal(compress_bps: f64) -> Calibration {
-        Calibration { device_key: "k".into(), device_label: "Test GPU — Vulkan".into(), compress_bps, extract_bps: None, extract_points: Vec::new(), tokens_per_sec: compress_bps / BYTES_PER_TOKEN, setup_secs: 4.0, measured_unix: 0, app_version: "t".into() }
+        Calibration { device_key: "k".into(), device_label: "Test GPU — Vulkan".into(), compress_bps, extract_bps: None, extract_points: Vec::new(), decode_steps: Vec::new(), decode_steps_start: Vec::new(), window: 0, tokens_per_sec: compress_bps / BYTES_PER_TOKEN, setup_secs: 4.0, measured_unix: 0, app_version: "t".into() }
     }
 
     fn s(t: f64, done: u64) -> Sample {

@@ -44,6 +44,9 @@ pub struct DeviceInfo {
     pub kind: DeviceKind,
     /// driver and other technical details (for the details view)
     pub detail: String,
+    /// the id the runtime selects this device by (`cpu`, `gpu:<name>`, `gpu#<n>`)
+    #[serde(default)]
+    pub runtime_id: String,
 }
 
 impl DeviceInfo {
@@ -54,6 +57,7 @@ impl DeviceInfo {
             backend: if threads == 1 { "1 thread".to_string() } else { format!("{threads} threads") },
             kind: DeviceKind::Cpu,
             detail: "This computer's processor".to_string(),
+            runtime_id: "cpu".to_string(),
         }
     }
 
@@ -88,17 +92,25 @@ pub fn cpu_threads() -> usize {
 /// then any other real GPU, then the CPU (a software rasterizer is slower than the CPU
 /// backend, so `Auto` never picks one). A GPU that is no longer present falls back to `Auto`.
 pub fn resolve<'a>(choice: &DeviceChoice, devices: &'a [DeviceInfo]) -> Option<&'a DeviceInfo> {
+    // Vulkan first: it is the backend the engine is verified on (DirectX 12 is not yet)
+    let best = |want: &dyn Fn(&DeviceInfo) -> bool| devices.iter().filter(|d| want(d)).min_by_key(|d| d.backend != "Vulkan");
     let auto = || {
-        devices
-            .iter()
-            .find(|d| d.kind == DeviceKind::DiscreteGpu)
-            .or_else(|| devices.iter().find(|d| d.kind.is_real_gpu()))
+        best(&|d| d.kind == DeviceKind::DiscreteGpu)
+            .or_else(|| best(&|d| d.kind.is_real_gpu()))
             .or_else(|| devices.iter().find(|d| d.kind == DeviceKind::Cpu))
             .or_else(|| devices.first())
     };
     match choice {
         DeviceChoice::Auto => auto(),
-        other => devices.iter().find(|d| d.choice == *other).or_else(auto),
+        other => devices
+            .iter()
+            .find(|d| d.choice == *other)
+            // a choice saved by name only (before backends were listed separately)
+            .or_else(|| match other {
+                DeviceChoice::Gpu(name) => best(&|d| d.name == *name),
+                _ => None,
+            })
+            .or_else(auto),
     }
 }
 
@@ -111,7 +123,9 @@ impl DeviceInfo {
             "Gl" => "OpenGL",
             other => other,
         };
-        DeviceInfo { choice: DeviceChoice::Gpu(name.to_string()), name: name.to_string(), backend: backend.to_string(), kind, detail: detail.to_string() }
+        // the same card can be listed once per graphics API (Vulkan and DirectX 12 on
+        // Windows): the backend is part of what is chosen
+        DeviceInfo { choice: DeviceChoice::Gpu(format!("{name} — {backend}")), name: name.to_string(), backend: backend.to_string(), kind, detail: detail.to_string(), runtime_id: format!("gpu:{name}") }
     }
 }
 
@@ -121,16 +135,19 @@ impl DeviceInfo {
 pub fn order_devices(gpus: Vec<DeviceInfo>, cpu: DeviceInfo) -> Vec<DeviceInfo> {
     let mut out: Vec<DeviceInfo> = Vec::new();
     for d in gpus {
-        if d.kind != DeviceKind::Cpu && !out.iter().any(|o| o.name == d.name) {
+        if d.kind != DeviceKind::Cpu && !out.iter().any(|o| o.name == d.name && o.backend == d.backend) {
             out.push(d);
         }
     }
-    out.sort_by_key(|d| match d.kind {
-        DeviceKind::DiscreteGpu => 0,
-        DeviceKind::IntegratedGpu => 1,
-        DeviceKind::OtherGpu => 2,
-        DeviceKind::Cpu => 3,
-        DeviceKind::SoftwareGpu => 4,
+    out.sort_by_key(|d| {
+        let kind = match d.kind {
+            DeviceKind::DiscreteGpu => 0,
+            DeviceKind::IntegratedGpu => 1,
+            DeviceKind::OtherGpu => 2,
+            DeviceKind::Cpu => 3,
+            DeviceKind::SoftwareGpu => 4,
+        };
+        (kind, d.backend != "Vulkan")
     });
     let at = out.iter().position(|d| d.kind == DeviceKind::SoftwareGpu).unwrap_or(out.len());
     out.insert(at, cpu);
@@ -195,25 +212,39 @@ mod tests {
     fn orders_and_labels_devices() {
         let d = order_devices(gpus(), DeviceInfo::cpu(16));
         let labels: Vec<String> = d.iter().map(|x| x.label()).collect();
-        assert_eq!(labels, ["NVIDIA GeForce RTX 5060 — Vulkan", "CPU — 16 threads", "llvmpipe (LLVM 20.1.2, 256 bits) — Vulkan"]);
+        // one card under two graphics APIs is two choices, Vulkan first
+        assert_eq!(labels, ["NVIDIA GeForce RTX 5060 — Vulkan", "NVIDIA GeForce RTX 5060 — DirectX 12", "CPU — 16 threads", "llvmpipe (LLVM 20.1.2, 256 bits) — Vulkan"]);
         assert_eq!(d[0].kind, DeviceKind::DiscreteGpu);
-        assert_eq!(d[2].kind, DeviceKind::SoftwareGpu);
+        assert_eq!(d[3].kind, DeviceKind::SoftwareGpu);
+        assert_ne!(d[0].choice, d[1].choice);
+        assert_ne!(d[0].key(), d[1].key(), "speed is remembered per backend");
         assert!(d[0].detail.contains("NVIDIA"));
         assert_eq!(d[0].key(), "gpu|NVIDIA GeForce RTX 5060|Vulkan");
-        assert_eq!(d[1].key(), "cpu|16 threads");
+        assert_eq!(d[2].key(), "cpu|16 threads");
         assert_eq!(DeviceInfo::gpu("X", "Dx12", DeviceKind::IntegratedGpu, "").backend, "DirectX 12");
     }
 
     #[test]
     fn auto_prefers_real_gpu_then_cpu() {
         let d = order_devices(gpus(), DeviceInfo::cpu(8));
-        assert_eq!(resolve(&DeviceChoice::Auto, &d).unwrap().name, "NVIDIA GeForce RTX 5060");
+        assert_eq!(resolve(&DeviceChoice::Auto, &d).unwrap().label(), "NVIDIA GeForce RTX 5060 — Vulkan");
         assert_eq!(resolve(&DeviceChoice::Cpu, &d).unwrap().name, "CPU");
+        // DirectX 12 listed first (as Windows may): automatic still means Vulkan, and
+        // DirectX 12 is used only when chosen, or when it is all there is
+        let mut win = gpus();
+        win.swap(1, 2);
+        let d12_first = order_devices(win.clone(), DeviceInfo::cpu(8));
+        assert_eq!(resolve(&DeviceChoice::Auto, &d12_first).unwrap().backend, "Vulkan");
+        assert_eq!(resolve(&d12_first[1].choice.clone(), &d12_first).unwrap().backend, "DirectX 12");
+        let only_d12 = order_devices(vec![win[1].clone()], DeviceInfo::cpu(8));
+        assert_eq!(resolve(&DeviceChoice::Auto, &only_d12).unwrap().backend, "DirectX 12");
+        // a choice saved by the card's name alone still finds the card
+        assert_eq!(resolve(&DeviceChoice::Gpu("NVIDIA GeForce RTX 5060".into()), &d).unwrap().backend, "Vulkan");
         // only a software rasterizer: auto means the CPU
         let d = order_devices(gpus()[..1].to_vec(), DeviceInfo::cpu(8));
         assert_eq!(resolve(&DeviceChoice::Auto, &d).unwrap().kind, DeviceKind::Cpu);
         // explicit choice of the software adapter is respected
-        let sw = DeviceChoice::Gpu("llvmpipe (LLVM 20.1.2, 256 bits)".into());
+        let sw = DeviceChoice::Gpu("llvmpipe (LLVM 20.1.2, 256 bits) — Vulkan".into());
         assert_eq!(resolve(&sw, &d).unwrap().kind, DeviceKind::SoftwareGpu);
         // a card that is gone falls back to auto
         assert_eq!(resolve(&DeviceChoice::Gpu("Old Card".into()), &d).unwrap().kind, DeviceKind::Cpu);

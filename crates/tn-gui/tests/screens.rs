@@ -3,6 +3,7 @@
 
 mod common;
 use common::Rig;
+use egui_kittest::kittest::Queryable as _;
 use std::path::PathBuf;
 use tn_gui::app::Dialog;
 use tn_gui::backend::mock::{ManualState, MockOptions};
@@ -21,6 +22,8 @@ fn fill(rig: &mut Rig) -> Vec<PathBuf> {
     let old = rig.mock_tnc("old-diary.txt.tnc", 412_000, 47_800, &[]);
     let all = vec![book, notes, photo, letters, old];
     rig.app().add_paths(&all);
+    // the folder is read in the background
+    rig.until("looked at", |app| app.files.iter().all(|f| !f.scanning));
     rig.app().notice = None;
     all
 }
@@ -77,7 +80,7 @@ fn screens(dark: bool) {
     rig.app().request(Op::Compress);
     rig.app().confirm_start();
     rig.until("job running", |app| app.queue.running().is_some());
-    rig.mock.fail_next(UserError::from_text("wgpu error: Out of Memory while creating buffer 'kv cache' (3276800000 bytes)", true));
+    rig.mock.fail_next(UserError::gpu_out_of_memory("cannot create the engine on NVIDIA GeForce RTX 5060: not enough device memory (3276800000 bytes for 'kv cache')"));
     rig.until("job failed", |app| !app.queue.has_active());
     rig.app().notice = None;
     // the last job of a run failing opens the explanation by itself
@@ -135,8 +138,61 @@ fn screens(dark: bool) {
     rig.app().clear_selection();
     rig.app().click_row(id, false, false);
     rig.app().request(Op::Extract);
+    rig.until("confirmation", |app| matches!(app.dialog, Dialog::Confirm(_)));
     assert!(matches!(&rig.app().dialog, Dialog::Confirm(p) if matches!(p.estimate, tn_gui::app::PlanEstimate::Known { upto: Some(_), .. })));
     rig.shot(&format!("13-confirm-extract-{tag}"));
+}
+
+/// An archive job on a card whose memory is short, and the device list of a Windows machine
+/// (every card once per graphics API).
+fn more_screens(dark: bool) {
+    use tn_gui::device::{order_devices, DeviceInfo, DeviceKind};
+    let tag = if dark { "dark" } else { "light" };
+    let devices = order_devices(
+        vec![
+            DeviceInfo::gpu("NVIDIA GeForce RTX 5060", "Dx12", DeviceKind::DiscreteGpu, "NVIDIA 32.0.15.8097"),
+            DeviceInfo::gpu("NVIDIA GeForce RTX 5060", "Vulkan", DeviceKind::DiscreteGpu, "NVIDIA 580.97"),
+            DeviceInfo::gpu("Intel(R) UHD Graphics 770", "Dx12", DeviceKind::IntegratedGpu, "Intel 32.0.101.6078"),
+            DeviceInfo::gpu("Intel(R) UHD Graphics 770", "Vulkan", DeviceKind::IntegratedGpu, "Intel 101.6078"),
+        ],
+        DeviceInfo::cpu(16),
+    );
+    let mut rig = Rig::new(&format!("more-screens-{tag}"), dark, MockOptions { devices, streams_limit: Some(8), ..MockOptions::manual() }).with_known_speed();
+    let all = fill(&mut rig);
+    let (book, letters) = (rig.id_of(&all[0]), rig.id_of(&all[3]));
+    rig.app().click_row(letters, false, false);
+    rig.app().click_row(book, true, false);
+    rig.app().request(Op::Compress);
+    rig.app().set_together(true);
+    rig.app().confirm_start();
+    rig.until("job running", |app| app.queue.running().is_some());
+    rig.tick(40.0);
+    work(&mut rig, 0.02, 0.31, 60);
+    let snap = rig.app().queue.running().unwrap().snap.clone();
+    assert!(matches!(&snap.entry, Some((_, 5, path)) if path == "Moby Dick.txt"), "{:?}", snap.entry);
+    assert_eq!((snap.streams, snap.streams_wanted), (8, 32));
+    rig.app().notice = None;
+    rig.shot(&format!("14-archive-progress-{tag}"));
+    rig.mock.finish();
+    rig.until("done", |app| !app.queue.has_active());
+
+    // "Automatic" means the Vulkan entry of the best card, wherever the system lists it
+    assert_eq!(rig.app().current_device().unwrap().label(), "NVIDIA GeForce RTX 5060 — Vulkan");
+    rig.app().notice = None;
+    rig.frames(2);
+    rig.harness.get_by_role(egui::accesskit::Role::ComboBox).click();
+    rig.frames(4);
+    rig.shot(&format!("15-devices-two-backends-{tag}"));
+}
+
+#[test]
+fn more_screens_dark() {
+    more_screens(true);
+}
+
+#[test]
+fn more_screens_light() {
+    more_screens(false);
 }
 
 #[test]

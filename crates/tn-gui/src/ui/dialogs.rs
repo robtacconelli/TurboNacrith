@@ -23,11 +23,13 @@ enum Act {
 }
 
 pub fn show(app: &mut App, ctx: &Context) {
+    let open_key = Id::unique("tn_dialog_open");
     if app.dialog == Dialog::None {
+        ctx.data_mut(|d| d.remove::<&'static str>(open_key));
         return;
     }
     let dialog = app.dialog.clone();
-    let id = Id::unique(match &dialog {
+    let kind = match &dialog {
         Dialog::None => "none",
         Dialog::Settings => "dlg_settings",
         Dialog::About => "dlg_about",
@@ -35,7 +37,19 @@ pub fn show(app: &mut App, ctx: &Context) {
         Dialog::Confirm(_) => "dlg_confirm",
         Dialog::Conflict(_) => "dlg_conflict",
         Dialog::Error(_) => "dlg_error",
-    });
+    };
+    // A dialog that has just opened: a button reached with Tab and pressed with the keyboard
+    // to open it (now behind the dialog) must not keep the keyboard, or Enter would not
+    // reach the dialog's own button.
+    if ctx.data(|d| d.get_temp::<&'static str>(open_key)) != Some(kind) {
+        ctx.data_mut(|d| d.insert_temp(open_key, kind));
+        ctx.memory_mut(|m| {
+            if let Some(f) = m.focused() {
+                m.surrender_focus(f);
+            }
+        });
+    }
+    let id = Id::unique(kind);
     let resp = Modal::new(id).show(ctx, |ui| {
         Frame::new()
             .inner_margin(Margin::symmetric(10, 6))
@@ -82,12 +96,17 @@ fn buttons(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.with_layout(Layout::right_to_left(Align::Min), add);
 }
 
-fn primary(ui: &mut Ui, text: &str, enabled: bool) -> egui::Response {
+/// The button Enter stands for. Escape (and a click outside) closes a dialog without doing
+/// anything: that is the `Modal`'s own rule.
+fn primary(ui: &mut Ui, text: &str, enabled: bool) -> bool {
     let accent = pal(ui).accent;
     let fg = if ui.visuals().dark_mode { egui::Color32::from_rgb(10, 20, 40) } else { egui::Color32::WHITE };
     let b = egui::Button::new(RichText::new(text).strong().color(if enabled { fg } else { ui.visuals().weak_text_color() })).min_size(egui::vec2(96.0, 30.0));
     let b = if enabled { b.fill(accent) } else { b };
-    ui.add_enabled(enabled, b)
+    let clicked = ui.add_enabled(enabled, b).clicked();
+    // not while a button or a text field has the keyboard: Enter belongs to that one then
+    let enter = enabled && ui.memory(|m| m.focused().is_none()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    clicked || enter
 }
 
 fn secondary(ui: &mut Ui, text: &str) -> egui::Response {
@@ -230,7 +249,7 @@ fn confirm(app: &mut App, ui: &mut Ui, plan: &Plan) -> Act {
         boxed(ui, p.warn, |ui| {
             ui.label(RichText::new("Most of this will not get smaller").strong());
             ui.label(format!(
-                "{} of the {} are photos, videos, music or zip files. Those are already compressed, and no program can shrink them noticeably. They will be stored safely, at about their present size.",
+                "{} of the {} is data that is already compressed (as photos, videos, music and zip files are), and no program can shrink it noticeably. It will be stored safely, at about its present size.",
                 fmt::size(plan.packed_bytes()),
                 fmt::size(plan.total_bytes())
             ));
@@ -277,7 +296,7 @@ fn confirm(app: &mut App, ui: &mut Ui, plan: &Plan) -> Act {
     }
 
     buttons(ui, |ui| {
-        if primary(ui, "Start", can_start).clicked() {
+        if primary(ui, "Start", can_start) {
             act = Act::Start;
         }
         if secondary(ui, "Cancel").clicked() {
@@ -306,7 +325,7 @@ fn conflict(app: &App, ui: &mut Ui, plan: &Plan) -> Act {
         ui.label(RichText::new(format!("\"Keep both\" saves the new file under a new name, such as \"{example}\".")).weak());
     }
     buttons(ui, |ui| {
-        if primary(ui, "Keep both", true).clicked() {
+        if primary(ui, "Keep both", true) {
             act = Act::Conflict(OnConflict::KeepBoth);
         }
         if secondary(ui, "Replace").on_hover_text("The existing file is replaced once the new one is complete.").clicked() {
@@ -365,7 +384,7 @@ fn info(app: &App, ui: &mut Ui, path: &std::path::Path, state: &InfoState) -> Ac
         }
     }
     buttons(ui, |ui| {
-        if primary(ui, "Close", true).clicked() {
+        if primary(ui, "Close", true) {
             act = Act::Close;
         }
         if can_extract && secondary(ui, "Extract…").clicked() {
@@ -504,9 +523,12 @@ fn settings(app: &mut App, ui: &mut Ui) -> Act {
             {
                 let ui = &mut cols[0];
                 ui.label(RichText::new("Streams for new files").strong());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     for n in STREAM_CHOICES {
-                        if ui.selectable_label(app.config.streams == n, RichText::new(format!("  {n}  "))).clicked() {
+                        // the codec's own measured default, not a claim of this window
+                        let text = if n == tn_codec::RECOMMENDED_STREAMS { format!("{n} (recommended)") } else { format!(" {n} ") };
+                        if ui.selectable_label(app.config.streams == n, RichText::new(text)).clicked() {
                             app.set_streams(n);
                         }
                     }
@@ -514,7 +536,7 @@ fn settings(app: &mut App, ui: &mut Ui) -> Act {
                         ui.label(RichText::new(format!("(now: {})", app.config.streams)).weak());
                     }
                 });
-                ui.label(RichText::new("A file is cut into this many streams that are extracted side by side. More streams = faster extracting, and a slightly larger file (about 30 bytes per stream). 32 suits almost everything; 1 gives the very smallest file but extracts many times slower.").weak());
+                ui.label(RichText::new(format!("A file is cut into this many streams that are extracted side by side. More streams = faster extracting, and a slightly larger file (about 30 bytes per stream). {} suits almost everything; 1 gives the very smallest file but extracts many times slower.", tn_codec::RECOMMENDED_STREAMS)).weak());
                 ui.add_space(10.0);
 
                 ui.label(RichText::new("Device").strong());
@@ -588,7 +610,7 @@ fn settings(app: &mut App, ui: &mut Ui) -> Act {
         }
     });
     buttons(ui, |ui| {
-        if primary(ui, "Done", true).clicked() {
+        if primary(ui, "Done", true) {
             act = Act::Close;
         }
     });
@@ -616,7 +638,7 @@ fn about(app: &mut App, ui: &mut Ui) -> Act {
         row(ui, "License", "Apache-2.0");
     });
     buttons(ui, |ui| {
-        if primary(ui, "Close", true).clicked() {
+        if primary(ui, "Close", true) {
             act = Act::Close;
         }
     });
@@ -644,7 +666,7 @@ fn error(ui: &mut Ui, e: &UserError) -> Act {
         });
     });
     buttons(ui, |ui| {
-        if primary(ui, "OK", true).clicked() {
+        if primary(ui, "OK", true) {
             act = Act::Close;
         }
     });

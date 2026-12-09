@@ -1,28 +1,22 @@
 //! The real compressor: `tn-codec` driven through `tn-runtime` (model store, device
 //! selection, engine reuse) on the CPU or a wgpu adapter.
 
-use super::{Calibration, CancelHook, CodecBackend, EntryInfo, EntryType, JobSpec, JobSummary, Live, ModelStatus, Op, PartFile, Phase, ProgressSource, Reading, TncBody, TncInfo, Tools};
+use super::{Calibration, CancelHook, CodecBackend, EntryInfo, EntryType, JobSpec, JobSummary, Live, ModelStatus, Op, Phase, ProgressSource, Reading, TncBody, TncInfo, Tools};
 use crate::device::{self, DeviceChoice, DeviceInfo, DeviceKind};
-use crate::errors::{ErrorKind, UserError};
+use crate::errors::UserError;
 use crate::estimate::BYTES_PER_TOKEN;
 use anyhow::Context;
-use std::io::{BufReader, Write};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tn_codec::container::{self, hex, Header};
-use tn_codec::pipeline::{self, DecodeOptions, Engine, EngineReq, ModelInfo, ModelProvider, Params};
+use tn_codec::files::WriteOptions;
+use tn_codec::pipeline::{DecodeOptions, Engine, EngineReq, ModelInfo, ModelProvider, Params};
 use tn_codec::tokens::TextTokenizer;
 use tn_codec::{Progress, Snapshot};
-use tn_model::ModelConfig;
 use tn_runtime::model_store::{self, DirSource, Hooks};
 use tn_runtime::LocalProvider;
-
-/// Calibration works for at least this long after its first model step...
-const CALIBRATION_SECS: f64 = 1.0;
-/// ...and gives up waiting for a second step after this long (very slow devices).
-const CALIBRATION_MAX_SECS: f64 = 20.0;
 
 struct Slot {
     device_id: String,
@@ -57,7 +51,9 @@ impl RealBackend {
                     tn_runtime::DeviceKind::Software => DeviceKind::SoftwareGpu,
                     tn_runtime::DeviceKind::VirtualGpu | tn_runtime::DeviceKind::Other => DeviceKind::OtherGpu,
                 };
-                gpus.push(DeviceInfo::gpu(&d.name, &d.backend, kind, &d.detail));
+                let mut g = DeviceInfo::gpu(&d.name, &d.backend, kind, &d.detail);
+                g.runtime_id = d.id.clone();
+                gpus.push(g);
             }
             self.devices = Some(device::order_devices(gpus, DeviceInfo::cpu(device::cpu_threads())));
         }
@@ -68,87 +64,52 @@ impl RealBackend {
     fn resolve(&mut self, choice: &DeviceChoice) -> (Option<DeviceInfo>, String) {
         let dev = device::resolve(choice, self.device_list()).cloned();
         let id = match &dev {
-            Some(d) => runtime_id(d),
+            Some(d) => d.runtime_id.clone(),
             None => "auto".to_string(),
         };
         (dev, id)
     }
 
-    /// The provider for (device, model folder); a new one when either changed. Returns
-    /// whether it is new (the model is not loaded yet).
-    fn provider(&mut self, device_id: &str, model_dir: Option<&Path>) -> (&mut LocalProvider, bool) {
+    /// The provider for (device, model folder); a new one when either changed.
+    fn provider(&mut self, device_id: &str, model_dir: Option<&Path>) -> &mut LocalProvider {
         let same = self.slot.as_ref().is_some_and(|s| s.device_id == device_id && s.model_dir.as_deref() == model_dir);
         if !same {
             // drop the old engines first: they hold device memory
             self.slot = None;
             self.slot = Some(Slot { device_id: device_id.to_string(), model_dir: model_dir.map(|p| p.to_path_buf()), provider: LocalProvider::with_hooks(model_dir.map(|p| p.to_path_buf()), device_id, Hooks::quiet()) });
         }
-        (&mut self.slot.as_mut().unwrap().provider, !same)
+        &mut self.slot.as_mut().unwrap().provider
     }
 
     fn compress(&mut self, spec: &JobSpec, live: &Live, dev: Option<DeviceInfo>, device_id: &str) -> Result<JobSummary, UserError> {
         let on_gpu = dev.as_ref().is_some_and(|d| d.kind.is_gpu());
-        let err = |e: anyhow::Error| to_user_error(&e, on_gpu);
+        let err = |e: anyhow::Error| UserError::from_anyhow(&e, on_gpu);
         let prog = Arc::new(Progress::new());
-        follow(live, &prog, false);
+        follow(live, &prog);
         live.set_streams(spec.streams as u64);
-        ensure_model(spec.model_dir.as_deref(), &prog).map_err(err)?;
-
-        let archive = spec.archive || tn_codec::files::needs_archive(&spec.inputs);
-        let mut out = PartFile::create(&spec.output, spec.overwrite)?;
-        let params = Params { max_streams: spec.streams.max(1), creator: Some(format!("TurboNacrith {}", crate::APP_VERSION)), ..Default::default() };
-        let cfg_dir = model_folder(spec.model_dir.as_deref());
-        let (provider, _) = self.provider(device_id, spec.model_dir.as_deref());
-        let mut tap = Tap { inner: provider, live, on_gpu, cfg_dir, report_streams: false };
-        let mut skipped = Vec::new();
-        let st = if archive {
-            // the same steps as tn_codec::files::compress_paths, but with our own part file
-            // so that the result can be double-checked before it gets its final name
-            let mut found = tn_codec::archive::collect(&spec.inputs).map_err(err)?;
-            let own: Vec<PathBuf> = [spec.output.as_path(), out.part_path()].iter().filter_map(|p| std::path::absolute(p).ok()).collect();
-            found.items.retain(|it| match std::path::absolute(&it.source) {
-                Ok(a) if own.contains(&a) => {
-                    found.total_bytes = found.total_bytes.saturating_sub(it.entry.size);
-                    false
+        // the counters start again for the double-check pass: keep the first pass's times
+        let first_pass: Arc<Mutex<Snapshot>> = Arc::new(Mutex::new(Snapshot::default()));
+        {
+            let keep = first_pass.clone();
+            prog.set_callback(move |s: &Snapshot| {
+                if s.pass == 0 {
+                    *keep.lock().unwrap() = s.clone();
                 }
-                _ => true,
             });
-            prog.set_total(found.total_bytes);
-            skipped = std::mem::take(&mut found.skipped);
-            let mut src = tn_codec::archive::ArchiveSource::new(found.items);
-            pipeline::compress_content(&mut src, None, out.writer(), &params, &mut tap, &prog).map_err(err)?
-        } else {
-            let input = spec.input();
-            let f = std::fs::File::open(input).with_context(|| format!("cannot open {}", input.display())).map_err(err)?;
-            let len = f.metadata().with_context(|| format!("cannot read {}", input.display())).map_err(err)?.len();
-            let mut reader = BufReader::with_capacity(1 << 20, f);
-            pipeline::compress(&mut reader, Some(len), out.writer(), &params, &mut tap, &prog).map_err(err)?
-        };
-        let s = prog.snapshot();
-
-        let mut verify_secs = 0.0;
-        if spec.verify {
-            // read the finished file back before it gets its final name
-            out.close().context("writing the output").map_err(err)?;
-            let t = Instant::now();
-            let prog2 = Arc::new(Progress::new());
-            follow(live, &prog2, true);
-            let part = std::fs::File::open(out.part_path()).context("reading the compressed file back").map_err(err)?;
-            let mut sink = HashSink { hasher: blake3::Hasher::new(), bytes: 0 };
-            pipeline::decompress(&mut BufReader::with_capacity(1 << 20, part), &mut sink, &mut tap, &DecodeOptions::default(), &prog2).map_err(err)?;
-            if sink.bytes != st.original || sink.hasher.finalize().as_bytes()[..] != st.blake3[..] {
-                return Err(UserError::new(
-                    ErrorKind::Other,
-                    "The double-check failed",
-                    "Extracting the new file did not give back exactly the original, so the new file was thrown away. Your original file is untouched.",
-                    Some("Please report this: it should never happen. Switching the device to CPU may work around it."),
-                    format!("verify after compress: {} bytes back, {} expected, or BLAKE3 differs", sink.bytes, st.original),
-                ));
-            }
-            verify_secs = t.elapsed().as_secs_f64();
         }
+        let archive = spec.archive || tn_codec::files::needs_archive(&spec.inputs);
+        // no settings of our own beyond the stream count: a file made here is byte-identical
+        // to one made by the command-line tool with the same input and settings
+        let params = Params { max_streams: spec.streams.max(1), ..Default::default() };
+        let write = WriteOptions { overwrite: spec.overwrite, verify: spec.verify, ..Default::default() };
+        let provider = self.provider(device_id, spec.model_dir.as_deref());
+        provider.set_progress(Some(prog.clone()));
+        let mut tap = Tap { inner: provider, live, decoding: false };
+        let (st, skipped) = tn_codec::files::compress_paths_with(&spec.inputs, &spec.output, write, &params, &mut tap, &prog).map_err(err)?;
+        let last = prog.snapshot();
+        let first = if spec.verify { first_pass.lock().unwrap().clone() } else { last.clone() };
+        let secs = |s: &Snapshot| (s.model_ns + s.coder_ns + s.host_ns) as f64 * 1e-9;
         live.set_phase(Phase::Finishing);
-        out.commit().context("writing the output").map_err(err)?;
         Ok(JobSummary {
             output: spec.result.clone(),
             original_bytes: st.original,
@@ -158,11 +119,11 @@ impl RealBackend {
             binary_bytes: st.binary_bytes,
             blocks: st.blocks,
             streams: st.max_streams,
-            setup_secs: s.load_ns as f64 * 1e-9,
-            work_secs: (s.model_ns + s.coder_ns + s.host_ns) as f64 * 1e-9,
-            verify_secs,
-            model_secs: s.model_ns as f64 * 1e-9,
-            coder_secs: s.coder_ns as f64 * 1e-9,
+            setup_secs: first.load_ns as f64 * 1e-9,
+            work_secs: secs(&first),
+            verify_secs: if spec.verify { secs(&last) } else { 0.0 },
+            model_secs: first.model_ns as f64 * 1e-9,
+            coder_secs: first.coder_ns as f64 * 1e-9,
             engine: st.engine.unwrap_or_default(),
             verified: spec.verify,
             device: dev,
@@ -174,20 +135,17 @@ impl RealBackend {
 
     fn extract(&mut self, spec: &JobSpec, live: &Live, dev: Option<DeviceInfo>, device_id: &str) -> Result<JobSummary, UserError> {
         let on_gpu = dev.as_ref().is_some_and(|d| d.kind.is_gpu());
-        let err = |e: anyhow::Error| to_user_error(&e, on_gpu);
+        let err = |e: anyhow::Error| UserError::from_anyhow(&e, on_gpu);
         let prog = Arc::new(Progress::new());
-        follow(live, &prog, false);
+        follow(live, &prog);
         // look at the file before touching the model or the output path
         let input = spec.input();
         let idx = tn_codec::inspect_file(input, false).map_err(err)?;
         let archive = idx.trailer.entries.is_some();
         let text_bytes: u64 = idx.blocks.iter().map(|b| b.meta.text_len()).sum();
-        if idx.tokens() > 0 {
-            ensure_model(spec.model_dir.as_deref(), &prog).map_err(err)?;
-        }
-        let cfg_dir = model_folder(spec.model_dir.as_deref());
-        let (provider, _) = self.provider(device_id, spec.model_dir.as_deref());
-        let mut tap = Tap { inner: provider, live, on_gpu, cfg_dir, report_streams: true };
+        let provider = self.provider(device_id, spec.model_dir.as_deref());
+        provider.set_progress(Some(prog.clone()));
+        let mut tap = Tap { inner: provider, live, decoding: true };
         let (mut files, mut skipped) = (1u64, Vec::new());
         let st = if archive {
             // into a folder; on an error or a cancel the codec removes whatever it created
@@ -198,12 +156,9 @@ impl RealBackend {
             live.set_phase(Phase::Finishing);
             st
         } else {
-            let f = std::fs::File::open(input).with_context(|| format!("cannot open {}", input.display())).map_err(err)?;
-            let mut reader = BufReader::with_capacity(1 << 20, f);
-            let mut out = PartFile::create(&spec.output, spec.overwrite)?;
-            let st = pipeline::decompress(&mut reader, out.writer(), &mut tap, &DecodeOptions::default(), &prog).map_err(err)?;
+            // written as `<name>.part` and renamed when complete, by the codec
+            let st = tn_codec::decompress_file(input, &spec.output, spec.overwrite, &DecodeOptions::default(), &mut tap, &prog).map_err(err)?;
             live.set_phase(Phase::Finishing);
-            out.commit().context("writing the output").map_err(err)?;
             st
         };
         let s = prog.snapshot();
@@ -232,64 +187,33 @@ impl RealBackend {
 
     fn calibrate_inner(&mut self, live: &Live, dev: Option<DeviceInfo>, device_id: &str, model_dir: Option<&Path>) -> Result<Calibration, UserError> {
         let on_gpu = dev.as_ref().is_some_and(|d| d.kind.is_gpu());
-        let err = |e: anyhow::Error| to_user_error(&e, on_gpu);
+        let err = |e: anyhow::Error| UserError::from_anyhow(&e, on_gpu);
         let prog = Arc::new(Progress::new());
-        follow(live, &prog, false);
-        ensure_model(model_dir, &prog).map_err(err)?;
-
-        // (time, tokens) after every model step; stop once enough has been seen
-        let marks: Arc<Mutex<Vec<(Instant, u64)>>> = Arc::new(Mutex::new(Vec::new()));
-        let enough = Arc::new(AtomicBool::new(false));
-        {
-            let (marks, enough, weak) = (marks.clone(), enough.clone(), Arc::downgrade(&prog));
-            prog.set_callback(move |s: &Snapshot| {
-                if s.phase != tn_codec::Phase::Compressing || s.steps == 0 {
-                    return;
-                }
-                let mut m = marks.lock().unwrap();
-                if m.last().is_some_and(|l| l.1 == s.tokens) {
-                    return;
-                }
-                m.push((Instant::now(), s.tokens));
-                let since_first = m[0].0.elapsed().as_secs_f64();
-                if (m.len() >= 3 && since_first >= CALIBRATION_SECS) || since_first >= CALIBRATION_MAX_SECS {
-                    enough.store(true, Ordering::SeqCst);
-                    if let Some(p) = weak.upgrade() {
-                        p.cancel();
-                    }
-                }
-            });
-        }
-        let sample = calibration_text(1 << 20);
-        let params = Params { max_streams: 1, creator: None, ..Default::default() };
-        let cfg_dir = model_folder(model_dir);
-        let (provider, fresh) = self.provider(device_id, model_dir);
-        let mut tap = Tap { inner: provider, live, on_gpu, cfg_dir, report_streams: false };
-        let res = pipeline::compress(&mut sample.as_bytes(), Some(sample.len() as u64), &mut std::io::sink(), &params, &mut tap, &prog);
-        match res {
-            Ok(_) => {}
-            Err(e) if tn_codec::is_cancelled(&e) && enough.load(Ordering::SeqCst) && !live.is_cancelled() => {}
-            Err(e) => return Err(err(e)),
-        }
-        let s = prog.snapshot();
-        let m = marks.lock().unwrap();
-        // the first step includes warm-up (pipeline creation, caches): measure from its end
-        let tokens_per_sec = match (m.first(), m.last()) {
-            (Some(a), Some(b)) if b.1 > a.1 && b.0 > a.0 => (b.1 - a.1) as f64 / (b.0 - a.0).as_secs_f64(),
-            _ => s.tokens as f64 / ((s.model_ns + s.coder_ns) as f64 * 1e-9).max(1e-3),
-        };
-        if !(tokens_per_sec.is_finite() && tokens_per_sec > 0.0) {
+        follow(live, &prog);
+        let provider = self.provider(device_id, model_dir);
+        provider.set_progress(Some(prog.clone()));
+        // the runtime's own measurement: one compression batch and a few decoding steps at
+        // 1, 8 and 32 streams (about a second on a GPU, several on a CPU, plus the model load)
+        let speed = tn_runtime::benchmark(provider, &prog).map_err(err)?;
+        if !(speed.compress_tokens_per_sec.is_finite() && speed.compress_tokens_per_sec > 0.0) {
             return Err(UserError::other("the speed measurement produced no result"));
         }
+        live.set_engine(&speed.engine.name);
+        live.set_device_mem(speed.engine.device_bytes);
         let dev = dev.unwrap_or_else(|| DeviceInfo::cpu(device::cpu_threads()));
+        let steps = |v: &[(usize, f64)]| v.iter().map(|&(n, t)| (n as u64, t)).collect::<Vec<_>>();
         Ok(Calibration {
             device_key: dev.key(),
             device_label: dev.label(),
-            compress_bps: tokens_per_sec * BYTES_PER_TOKEN,
-            extract_bps: None, extract_points: Vec::new(),
-            tokens_per_sec,
+            compress_bps: speed.compress_tokens_per_sec * BYTES_PER_TOKEN,
+            extract_bps: None,
+            extract_points: Vec::new(),
+            decode_steps: steps(&speed.decode_step_secs),
+            decode_steps_start: steps(&speed.decode_step_secs_start),
+            window: speed.window as u64,
+            tokens_per_sec: speed.compress_tokens_per_sec,
             // a provider that was already warm says nothing about the loading time
-            setup_secs: if fresh { s.load_ns as f64 * 1e-9 } else { DEFAULT_SETUP_SECS },
+            setup_secs: if speed.load_secs > 0.5 { speed.load_secs } else { DEFAULT_SETUP_SECS },
             measured_unix: crate::config::unix_now(),
             app_version: crate::APP_VERSION.to_string(),
         })
@@ -299,34 +223,17 @@ impl RealBackend {
 /// Loading time assumed until one has been measured.
 const DEFAULT_SETUP_SECS: f64 = 5.0;
 
-/// The id `tn-runtime` selects a device by.
-fn runtime_id(d: &DeviceInfo) -> String {
-    match &d.choice {
-        DeviceChoice::Cpu | DeviceChoice::Auto if d.kind == DeviceKind::Cpu => "cpu".to_string(),
-        // the runtime splits the id at ':' and matches the adapter name by substring
-        DeviceChoice::Gpu(name) => format!("gpu:{}", name.split(':').next().unwrap_or("")),
-        _ => "auto".to_string(),
-    }
-}
-
-fn to_user_error(e: &anyhow::Error, on_gpu: bool) -> UserError {
-    if tn_codec::is_cancelled(e) {
-        return UserError::cancelled();
-    }
-    UserError::from_anyhow(e, on_gpu)
-}
-
 /// Make `live` show what `prog` reports, and forward the user's cancel request to it.
-/// `verifying`: this run is the double-check after compressing.
-fn follow(live: &Live, prog: &Arc<Progress>, verifying: bool) {
+fn follow(live: &Live, prog: &Arc<Progress>) {
     let p = prog.clone();
     let source: ProgressSource = Arc::new(move || {
         let s = p.snapshot();
         let phase = match s.phase {
-            _ if verifying => Phase::Verifying,
             tn_codec::Phase::Idle | tn_codec::Phase::Scanning => Phase::Preparing,
             tn_codec::Phase::DownloadingModel => Phase::Downloading,
             tn_codec::Phase::LoadingModel => Phase::LoadingModel,
+            // the read-back check that "Double-check" adds after compressing
+            tn_codec::Phase::Compressing | tn_codec::Phase::Decoding | tn_codec::Phase::Verifying if s.pass == 1 => Phase::Verifying,
             tn_codec::Phase::Compressing | tn_codec::Phase::Decoding => Phase::Working,
             tn_codec::Phase::Verifying | tn_codec::Phase::Done => Phase::Finishing,
         };
@@ -341,6 +248,7 @@ fn follow(live: &Live, prog: &Arc<Progress>, verifying: bool) {
             download_done: s.aux_done,
             download_total: s.aux_total,
             engine: s.engine,
+            entry: (s.entry_count > 0).then(|| (s.entry_index, s.entry_count, s.entry_path)),
         }
     });
     let p = prog.clone();
@@ -348,29 +256,14 @@ fn follow(live: &Live, prog: &Arc<Progress>, verifying: bool) {
     live.attach(Some(source), Some(cancel));
 }
 
-/// Download the model into the app's cache folder if it is not on this computer yet, with
-/// progress and cancellation through `prog`. A folder chosen by the user is never filled
-/// behind their back: a missing file there is reported by the run itself.
-fn ensure_model(model_dir: Option<&Path>, prog: &Arc<Progress>) -> anyhow::Result<()> {
-    let st = model_store::status(model_dir)?;
-    if !st.missing.is_empty() && st.auto_download {
-        model_store::install(model_dir, &Hooks { print: false, log: None, progress: Some(prog.clone()) })?;
-    }
-    Ok(())
-}
-
-fn model_folder(model_dir: Option<&Path>) -> Option<PathBuf> {
-    model_store::status(model_dir).ok().map(|s| s.dir)
-}
-
-/// Watches the engines the runtime hands to the pipeline: their name, how many streams they
-/// decode together, and how much device memory their buffers take.
+/// Tells the window about each engine the runtime hands to the pipeline: its name, the
+/// device memory it really takes, and how many streams it steps together (fewer than asked
+/// for when the device's memory is short).
 struct Tap<'a> {
     inner: &'a mut LocalProvider,
     live: &'a Live,
-    on_gpu: bool,
-    cfg_dir: Option<PathBuf>,
-    report_streams: bool,
+    /// extracting: the streams of a block are stepped together
+    decoding: bool,
 }
 
 impl ModelProvider for Tap<'_> {
@@ -383,69 +276,19 @@ impl ModelProvider for Tap<'_> {
     fn engine(&mut self, req: &EngineReq) -> anyhow::Result<Engine> {
         let e = self.inner.engine(req)?;
         self.live.set_engine(&e.name);
-        if self.report_streams {
-            self.live.set_streams(req.max_seqs.min(e.max_seqs).max(1) as u64);
+        self.live.set_device_mem(self.inner.last_engine().map(|i| i.device_bytes).unwrap_or(0));
+        if e.max_seqs < req.max_seqs {
+            // the device's memory does not hold this many: the runtime steps the streams in
+            // several groups (same result, slower)
+            self.live.set_streams_reduced(req.max_seqs as u64, e.max_seqs.max(1) as u64);
+        } else if self.decoding {
+            self.live.set_streams(req.max_seqs.max(1) as u64);
         }
-        let mem = match (&self.cfg_dir, self.on_gpu) {
-            (Some(dir), true) => ModelConfig::load(dir).map(|c| gpu_memory_estimate(&c, req.window, req.sinks, req.att16, e.max_batch, e.max_seqs)).unwrap_or(0),
-            _ => 0,
-        };
-        self.live.set_device_mem(mem);
         Ok(e)
     }
     fn recycle(&mut self, engine: Engine) {
         self.inner.recycle(engine)
     }
-}
-
-/// Bytes of device memory the wgpu backend allocates for one engine: the int8 weights plus
-/// the buffers of `tn_gpu::GpuBackend::new` (activations for `max_batch` rows, key/value
-/// cache for `max_seqs` sequences). An estimate that mirrors that code; the driver's own
-/// overhead is not included.
-pub fn gpu_memory_estimate(c: &ModelConfig, window: usize, sinks: usize, att16: bool, max_batch: usize, max_seqs: usize) -> u64 {
-    let (h, mlp, voc, nl, nh, nkv) = (c.hidden as u64, c.mlp as u64, c.vocab as u64, c.n_layers as u64, c.n_heads as u64, c.n_kv as u64);
-    let (qd, kvd) = (c.q_dim() as u64, c.kv_dim() as u64);
-    let (window, sinks, max_batch, max_seqs) = (window as u64, sinks as u64, max_batch as u64, max_seqs as u64);
-    // weights: one byte per parameter, embedding shared with the output head
-    let per_layer = h * (qd + 2 * kvd) + qd * h + h * 2 * mlp + mlp * h;
-    let weights = voc * h + nl * per_layer;
-    // activations for nmax rows
-    let nmax = max_batch.max(max_seqs);
-    let w_max = tn_gpu::W_MAX as u64;
-    let chunks = w_max / 128; // attention chunks per row (default chunk of 128 keys)
-    let per_row = 12 + h * 4 + 2 * mlp.max(h) + 8 + (2 * mlp).max(qd + 2 * kvd) * 4 + qd * if att16 { 2 } else { 1 } + nh * 8 + 8 + 16 + nh * w_max * 4 + 2 * nh * chunks * 4 + nh * chunks * 64 * 4 + voc * 4 + (1 + sinks) * 64 * 4;
-    // key/value cache: ring of window + max_batch positions plus the sinks, per layer and sequence
-    let kw = if att16 { 32 } else { 16 };
-    let heads = nl * max_seqs * (window + max_batch + sinks) * nkv;
-    let kv = heads * kw * 4 * 2 + heads * 8 + nl * max_seqs * sinks.max(1) * kvd * 4;
-    weights + nmax * per_row + kv
-}
-
-struct HashSink {
-    hasher: blake3::Hasher,
-    bytes: u64,
-}
-
-impl Write for HashSink {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.hasher.update(buf);
-        self.bytes += buf.len() as u64;
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// English text for the speed measurement. The model costs the same per token whatever the
-/// text is, so a repeated passage measures speed as well as a book would.
-fn calibration_text(bytes: usize) -> String {
-    const PASSAGE: &str = "It was the kind of morning that made the whole town move slowly. The baker had opened his shop before sunrise, as he did every day, and the smell of warm bread drifted down the narrow street toward the harbour. A few fishing boats were already coming back, low in the water, followed by a patient cloud of gulls. Nobody hurried. The post office would open at nine, the school bell would ring a little after, and until then there was nothing to do but watch the light change on the water and wonder whether the weather would hold until the weekend.\n\nAnna had lived here all her life and still noticed these things. She kept a small notebook in her coat pocket, and on most mornings she wrote a line or two in it: the colour of the sky, the name of a boat she had not seen before, something a neighbour had said. \"You could write a book with all that,\" her brother told her once. \"Perhaps I will,\" she answered, \"when I have understood what it is about.\"\n\n";
-    let mut s = String::with_capacity(bytes + PASSAGE.len());
-    while s.len() < bytes {
-        s.push_str(PASSAGE);
-    }
-    s
 }
 
 /// Read the header and the structure of a `.tnc` file.
@@ -531,6 +374,21 @@ fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
     p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "the compressor stopped unexpectedly".to_string())
 }
 
+impl RealBackend {
+    /// Out-of-memory and lost devices arrive as typed errors. This only keeps a bug (a
+    /// panic) in the libraries from taking the worker thread, and with it the window, down:
+    /// it is reported as it is, and the next job starts with a fresh provider.
+    fn guarded<T>(&mut self, f: impl FnOnce(&mut RealBackend) -> Result<T, UserError>) -> Result<T, UserError> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
+            Ok(r) => r,
+            Err(p) => {
+                self.slot = None;
+                Err(UserError::other(format!("internal error: {}", panic_text(p))))
+            }
+        }
+    }
+}
+
 impl CodecBackend for RealBackend {
     fn name(&self) -> &'static str {
         "tn-codec"
@@ -544,39 +402,17 @@ impl CodecBackend for RealBackend {
         let (dev, id) = self.resolve(device);
         live.set_device(dev.clone());
         live.set_phase(Phase::Preparing);
-        let on_gpu = dev.as_ref().is_some_and(|d| d.kind.is_gpu());
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.calibrate_inner(live, dev, &id, model_dir))) {
-            Ok(r) => r,
-            Err(p) => {
-                self.slot = None;
-                Err(UserError::from_text(&panic_text(p), on_gpu))
-            }
-        }
+        self.guarded(|me| me.calibrate_inner(live, dev, &id, model_dir))
     }
 
     fn run(&mut self, spec: &JobSpec, live: &Live) -> Result<JobSummary, UserError> {
         let (dev, id) = self.resolve(&spec.device);
         live.set_device(dev.clone());
         live.set_phase(Phase::Preparing);
-        let on_gpu = dev.as_ref().is_some_and(|d| d.kind.is_gpu());
-        // The GPU layer reports some failures (out of memory, lost device) by panicking:
-        // turn those into an error message and start with a fresh provider next time.
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match spec.op {
-            Op::Compress => self.compress(spec, live, dev, &id),
-            Op::Extract => self.extract(spec, live, dev, &id),
-        }));
-        match res {
-            Ok(r) => r,
-            Err(p) => {
-                self.slot = None;
-                let text = panic_text(p);
-                let mut e = UserError::from_text(&text, on_gpu);
-                if e.kind == ErrorKind::Other && on_gpu {
-                    e = UserError::from_text(&format!("gpu: {text}"), true);
-                }
-                Err(e)
-            }
-        }
+        self.guarded(|me| match spec.op {
+            Op::Compress => me.compress(spec, live, dev, &id),
+            Op::Extract => me.extract(spec, live, dev, &id),
+        })
     }
 
     fn tools(&self) -> Tools {
@@ -621,41 +457,7 @@ pub fn wait_until(mut done: impl FnMut() -> bool, timeout: Duration) -> bool {
 mod tests {
     use super::*;
 
-    fn smollm2() -> ModelConfig {
-        ModelConfig { n_layers: 30, hidden: 576, mlp: 1536, n_heads: 9, n_kv: 3, head_dim: 64, vocab: 49152, rope_theta: 10000.0, rms_eps: 1e-5 }
-    }
-
-    #[test]
-    fn memory_estimate_matches_the_engine_notes() {
-        let c = smollm2();
-        // README: "KV cache per stream (window 2048): att8 25.1 MB, att16 48.7 MB"
-        let per_stream = |att16| (gpu_memory_estimate(&c, 2048, 4, att16, 1, 33) - gpu_memory_estimate(&c, 2048, 4, att16, 1, 1)) as f64 / 32.0;
-        let mb8 = per_stream(false) / 1e6;
-        let mb16 = per_stream(true) / 1e6;
-        assert!((mb8 - 25.1).abs() < 0.9, "{mb8}");
-        assert!((mb16 - 48.7).abs() < 1.2, "{mb16}");
-        // the weights are about one byte per parameter of a 135M-parameter model
-        let small = gpu_memory_estimate(&c, 2048, 4, false, 1, 1) as f64 / 1e6;
-        assert!(small > 130.0 && small < 200.0, "{small}");
-        // compressing (1024 rows per call) needs a few hundred MB, extracting 32 streams about 1 GB
-        let enc = gpu_memory_estimate(&c, 2048, 4, false, 1024, 1) as f64 / 1e6;
-        let dec = gpu_memory_estimate(&c, 2048, 4, false, 1, 32) as f64 / 1e6;
-        assert!(enc > 350.0 && enc < 700.0, "{enc}");
-        assert!(dec > 800.0 && dec < 1100.0, "{dec}");
-    }
-
-    #[test]
-    fn runtime_ids() {
-        assert_eq!(runtime_id(&DeviceInfo::cpu(8)), "cpu");
-        assert_eq!(runtime_id(&DeviceInfo::gpu("NVIDIA GeForce RTX 5060", "Vulkan", DeviceKind::DiscreteGpu, "")), "gpu:NVIDIA GeForce RTX 5060");
-        assert_eq!(runtime_id(&DeviceInfo::gpu("Odd: Name", "Vulkan", DeviceKind::OtherGpu, "")), "gpu:Odd");
-    }
-
-    #[test]
-    fn calibration_text_is_long_enough() {
-        let t = calibration_text(100_000);
-        assert!(t.len() >= 100_000 && t.is_ascii());
-    }
+    use crate::errors::ErrorKind;
 
     #[test]
     fn not_a_tnc_file_is_reported_plainly() {

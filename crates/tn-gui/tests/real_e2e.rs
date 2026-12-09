@@ -16,6 +16,8 @@ const SAMPLE: &str = "/work/TurboNacrith/benchmark/sample_3k.txt";
 struct Run {
     app: App,
     start: Instant,
+    /// the files the last job's progress passed (archives)
+    entries: Vec<(u64, u64, String)>,
 }
 
 impl Run {
@@ -42,6 +44,8 @@ impl Run {
             self.app.click_row(id, i > 0, false);
         }
         self.app.request(op);
+        // folders and .tnc files are looked at in the background first
+        self.until("the confirmation", 30, |app| !matches!(app.dialog, Dialog::None));
         assert!(matches!(self.app.dialog, Dialog::Confirm(_)), "{:?}", self.app.dialog);
         // the first time, the device's speed is measured (model load + about a second)
         self.until("the time estimate", 180, |app| matches!(&app.dialog, Dialog::Confirm(p) if !matches!(p.estimate, PlanEstimate::Measuring)));
@@ -52,6 +56,7 @@ impl Run {
         self.app.confirm_start();
         assert_eq!(self.app.dialog, Dialog::None, "no name clash expected");
         let mut seen_phases = Vec::new();
+        self.entries.clear();
         let t = Instant::now();
         while self.app.queue.has_active() {
             self.tick();
@@ -59,11 +64,17 @@ impl Run {
                 if seen_phases.last() != Some(&j.snap.phase) {
                     seen_phases.push(j.snap.phase);
                 }
+                if let Some(e) = &j.snap.entry {
+                    if self.entries.last() != Some(e) {
+                        self.entries.push(e.clone());
+                    }
+                }
             }
             assert!(t.elapsed() < Duration::from_secs(300), "job too slow");
             std::thread::sleep(Duration::from_millis(20));
         }
         println!("phases seen: {seen_phases:?}");
+        println!("files seen: {:?}", self.entries);
         let mut outs = Vec::new();
         for j in &self.app.queue.jobs {
             match &j.state {
@@ -90,7 +101,7 @@ fn real_compress_and_extract_on_cpu() {
     assert!(!app.is_simulated());
     app.set_device(DeviceChoice::Cpu);
     app.set_streams(4);
-    let mut run = Run { app, start: Instant::now() };
+    let mut run = Run { app, start: Instant::now(), entries: Vec::new() };
     run.until("devices", 60, |app| app.devices_known);
     println!("devices: {:?}", run.app.devices.iter().map(|d| d.label()).collect::<Vec<_>>());
     assert!(run.app.devices.iter().any(|d| d.choice == DeviceChoice::Cpu));
@@ -111,6 +122,17 @@ fn real_compress_and_extract_on_cpu() {
     // the speed was measured and saved for next time
     let dev = run.app.current_device().cloned().unwrap();
     assert!(run.app.config.speed_for(&dev.key(), tn_gui::config::unix_now()).is_some_and(|c| c.compress_bps > 50.0), "{:?}", run.app.config.speeds);
+
+    // A file made by the window is the file the command-line tool makes: the same bytes as
+    // tn-codec's own defaults give for the same input and stream count.
+    let reference = |inputs: &[PathBuf], name: &str| {
+        let out = dir.join(name);
+        let params = tn_codec::pipeline::Params { max_streams: 4, ..Default::default() };
+        let mut prov = tn_runtime::LocalProvider::new(None, "cpu", true);
+        tn_codec::files::compress_paths_with(inputs, &out, tn_codec::files::WriteOptions::default(), &params, &mut prov, &tn_codec::Progress::new()).unwrap();
+        std::fs::read(&out).unwrap()
+    };
+    assert!(std::fs::read(&tnc).unwrap() == reference(std::slice::from_ref(&book), "reference.tnc"), "GUI-made and library-made files differ");
 
     // what the double-click shows
     let info = (run.app.model_status().installed).then(|| tn_gui::backend::real::inspect_tnc(&tnc).unwrap()).unwrap();
@@ -140,6 +162,9 @@ fn real_compress_and_extract_on_cpu() {
     let outs = run.run(Op::Compress, &[&folder]);
     let archive = dir.join("Papers.tnc");
     assert_eq!(outs, vec![archive.clone()]);
+    // the job card names the file being worked on
+    assert!(run.entries.iter().any(|(_, count, path)| *count == 3 && path.ends_with("letter.txt")), "{:?}", run.entries);
+    assert!(std::fs::read(&archive).unwrap() == reference(std::slice::from_ref(&folder), "reference-archive.tnc"), "GUI-made and library-made archives differ");
     let info = tn_gui::backend::real::inspect_tnc(&archive).unwrap();
     assert!(info.archive);
     let mut names: Vec<&str> = info.entries.iter().map(|e| e.path.as_str()).collect();
@@ -164,6 +189,7 @@ fn real_compress_and_extract_on_cpu() {
     let id = run.app.files.iter().find(|f| f.path == bad).unwrap().id;
     run.app.click_row(id, false, false);
     run.app.request(Op::Extract);
+    run.until("the damaged file has been read", 30, |app| !matches!(app.dialog, Dialog::None));
     match &run.app.dialog {
         Dialog::Error(e) => {
             println!("damaged file: {} / {}", e.title, e.message);

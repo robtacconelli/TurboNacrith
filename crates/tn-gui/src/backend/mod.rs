@@ -105,6 +105,8 @@ pub struct Reading {
     pub download_done: u64,
     pub download_total: u64,
     pub engine: String,
+    /// archives: the file the progress is passing (index from 0, count, path inside)
+    pub entry: Option<(u64, u64, String)>,
 }
 
 /// Reads the pipeline's own counters when the UI asks.
@@ -126,11 +128,17 @@ pub struct Live {
     host_nanos: AtomicU64,
     /// streams in use (compress: the upper bound of the file layout; extract: decoded together)
     streams: AtomicU64,
-    /// memory held by our own buffers on the device (estimate), 0 = unknown
+    /// memory held by the engine's buffers on the device, 0 = unknown or none (CPU)
     device_mem_bytes: AtomicU64,
+    /// streams the job asked to step together; more than `streams` when the device's
+    /// memory made the runtime use fewer
+    streams_wanted: AtomicU64,
     download_done: AtomicU64,
     download_total: AtomicU64,
     engine: Mutex<String>,
+    /// the files of an archive job in order, with their sizes (a backend without a
+    /// progress source of its own: the simulated one)
+    entries: Mutex<Vec<(u64, String)>>,
     device: Mutex<Option<DeviceInfo>>,
     source: Mutex<Option<ProgressSource>>,
     on_cancel: Mutex<Option<CancelHook>>,
@@ -150,6 +158,10 @@ pub struct LiveSnapshot {
     pub host_secs: f64,
     pub streams: u64,
     pub device_mem_bytes: u64,
+    /// streams the job wanted to step together (0 = as many as `streams`)
+    pub streams_wanted: u64,
+    /// archives: the file the progress is passing (index from 0, count, path inside)
+    pub entry: Option<(u64, u64, String)>,
     pub download_done: u64,
     pub download_total: u64,
     /// technical name of the engine, empty until the model is ready
@@ -171,6 +183,8 @@ impl Default for LiveSnapshot {
             host_secs: 0.0,
             streams: 0,
             device_mem_bytes: 0,
+            streams_wanted: 0,
+            entry: None,
             download_done: 0,
             download_total: 0,
             engine: String::new(),
@@ -215,11 +229,25 @@ impl Live {
             host_secs: self.host_nanos.load(Ordering::Relaxed) as f64 * 1e-9,
             streams: self.streams.load(Ordering::Relaxed),
             device_mem_bytes: self.device_mem_bytes.load(Ordering::Relaxed),
+            streams_wanted: self.streams_wanted.load(Ordering::Relaxed),
+            entry: None,
             download_done: self.download_done.load(Ordering::Relaxed),
             download_total: self.download_total.load(Ordering::Relaxed),
             engine: self.engine.lock().unwrap().clone(),
             device: self.device.lock().unwrap().clone(),
         };
+        {
+            // which file the bytes done so far are in
+            let entries = self.entries.lock().unwrap();
+            let mut end = 0;
+            for (i, (size, path)) in entries.iter().enumerate() {
+                end += size;
+                if s.done_bytes < end || i + 1 == entries.len() {
+                    s.entry = Some((i as u64, entries.len() as u64, path.clone()));
+                    break;
+                }
+            }
+        }
         if let Some(f) = source {
             let r = f();
             if let Some(p) = r.phase {
@@ -236,11 +264,17 @@ impl Live {
             if !r.engine.is_empty() {
                 s.engine = r.engine;
             }
+            s.entry = r.entry;
         }
         s
     }
 
     // ---- worker side ----
+    /// The device could not step `wanted` streams together and uses `used`.
+    pub fn set_streams_reduced(&self, wanted: u64, used: u64) {
+        self.streams_wanted.store(wanted, Ordering::Relaxed);
+        self.streams.store(used, Ordering::Relaxed);
+    }
     pub fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
@@ -275,6 +309,10 @@ impl Live {
         self.model_nanos.store(model_nanos, Ordering::Relaxed);
         self.coder_nanos.store(coder_nanos, Ordering::Relaxed);
         self.host_nanos.store(host_nanos, Ordering::Relaxed);
+    }
+    /// The files an archive job goes through, in order, with their sizes.
+    pub fn set_entries(&self, entries: Vec<(u64, String)>) {
+        *self.entries.lock().unwrap() = entries;
     }
     pub fn set_streams(&self, n: u64) {
         self.streams.store(n, Ordering::Relaxed);
@@ -338,6 +376,15 @@ pub struct Calibration {
     /// extraction speeds that jobs really had: (streams per block, bytes of text per second)
     #[serde(default)]
     pub extract_points: Vec<(u64, f64)>,
+    /// measured by `tn_runtime::benchmark`: (streams stepped together, seconds per decoding
+    /// step) with the attention window full, and at the start of a stream
+    #[serde(default)]
+    pub decode_steps: Vec<(u64, f64)>,
+    #[serde(default)]
+    pub decode_steps_start: Vec<(u64, f64)>,
+    /// the window length those figures refer to
+    #[serde(default)]
+    pub window: u64,
     pub tokens_per_sec: f64,
     /// seconds to get the model ready on this device
     pub setup_secs: f64,

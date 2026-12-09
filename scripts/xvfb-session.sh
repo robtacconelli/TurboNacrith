@@ -31,6 +31,8 @@ start)
     ;;
 do)
     shift
+    # there is no window manager: give the window the keyboard, or key presses go nowhere
+    "$XTOOLS/usr/bin/xdotool" search --name TurboNacrith windowfocus >/dev/null 2>&1 || true
     "$XTOOLS/usr/bin/xdotool" "$@"
     ;;
 shot)

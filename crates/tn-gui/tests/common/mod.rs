@@ -50,7 +50,7 @@ impl Rig {
     /// The device's speed is already known (as after the first run): 6 KB/s.
     pub fn with_known_speed(mut self) -> Rig {
         let dev = self.app().current_device().cloned().expect("a device");
-        self.app().config.set_speed(Calibration { device_key: dev.key(), device_label: dev.label(), compress_bps: 6000.0, extract_bps: None, extract_points: Vec::new(), tokens_per_sec: 1654.0, setup_secs: 3.0, measured_unix: tn_gui::config::unix_now(), app_version: tn_gui::APP_VERSION.to_string() });
+        self.app().config.set_speed(Calibration { device_key: dev.key(), device_label: dev.label(), compress_bps: 6000.0, extract_bps: None, extract_points: Vec::new(), decode_steps: Vec::new(), decode_steps_start: Vec::new(), window: 0, tokens_per_sec: 1654.0, setup_secs: 3.0, measured_unix: tn_gui::config::unix_now(), app_version: tn_gui::APP_VERSION.to_string() });
         self
     }
 

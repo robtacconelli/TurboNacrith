@@ -16,24 +16,44 @@ and dark) and `docs/screenshots/real-window/` (the real binary on a virtual X di
   - `backend/mod.rs`: the adapter trait `CodecBackend` (`devices`, `calibrate`, `run`,
     `tools`) and the shared `Live` state a job writes and the window reads (phase, bytes,
     time split, device memory, cancel flag).
-  - `backend/real.rs`: the real thing over `tn-codec` + `tn-runtime`.
+  - `backend/real.rs`: the real thing over `tn-codec` + `tn-runtime`, with no settings of
+    its own beyond the stream count: a file made by the window has the same bytes as one
+    made by the command-line tool (checked in `tests/real_e2e.rs`).
     `backend/mock.rs`: a simulation with the same behaviour (phases, progress, cancel,
     errors, stand-in output files) for `--demo`, tests and screenshots.
-  - `worker.rs`: one worker thread owns the backend; commands in, events out.
+  - `worker.rs`: one worker thread owns the backend; commands in, events out. Folders
+    added to the list and `.tnc` files are read on short-lived threads, so a big folder
+    or a slow disk never freezes the window (the row says "Looking…"; Compress or Extract
+    chosen meanwhile goes on by itself when the look is over).
   - `jobs.rs`: queue and state machine (waiting, running, done, failed, cancelled), one job
     at a time. `estimate.rs`: speed, time left, time estimate before the start, learning
     from finished jobs. `files.rs`: what a list entry is (text / other data / mixed /
-    folder / `.tnc`), output names, never-overwrite names. `errors.rs`: every failure as
-    title + what happened + what to do. `config.rs`: settings file.
+    folder / `.tnc`, measured by `tn_codec::files::probe`, no extension lists), output
+    names, never-overwrite names. `errors.rs`: every failure as title + what happened +
+    what to do, chosen by the error's type (`tn_runtime::error_kind`), never by its text. `config.rs`: settings file.
   - `app.rs`: everything a button does, without drawing. `ui/`: drawing only.
 - **Words**: the main view says KB per second, time left, "smart text compression" and
   "standard compression". Tokens per second, engine and stream details appear only with
   "Show technical details". Tooltips carry the technical names (neural, Brotli).
 - **Honesty about time**: the first Compress on a device loads the model and measures the
-  device for about a second; the confirmation then says "This will take about 4 minutes"
-  with the device's speed in plain words and the comparison with zip. Small inputs and
-  the first extraction on a device show a range ("20 to 40 seconds"). Real speeds of
-  finished jobs replace the measurement (per device, kept in the settings file).
+  device (`tn_runtime::benchmark`: one compression batch and a few decoding steps at 1, 8
+  and 32 streams); the confirmation then says "This will take about 4 minutes" with the
+  device's speed in plain words and the comparison with zip. Small inputs show a range,
+  and so does extraction until one real extraction has been timed on the device ("20 to
+  40 seconds"). The first extraction estimate comes from the measured compression rate
+  and the engine's decode table on the CPU, and from the measured decoding step times on
+  a graphics card (`estimate::steps_usable` says why: on the CPU the step times gave 0.35,
+  4.0 and 1.5 times the real time in the three comparisons made, on a busy machine, while
+  the table gave 0.81, 0.97 and 0.62 times). Real speeds of finished jobs replace the measurement
+  (per device and graphics API, kept in the settings file).
+- **Devices**: one entry per card and graphics API ("NVIDIA GeForce RTX 5060 — Vulkan",
+  "… — DirectX 12"). "Automatic" takes the best card through Vulkan when it is offered
+  that way (DirectX 12 is not verified yet and is used only when chosen or when it is all
+  there is). When a card's memory is short the runtime steps fewer streams together; the
+  job card then says "Running with fewer streams at a time (8 instead of 32) … A little
+  slower, same result."
+- **Keyboard**: Enter presses a dialog's highlighted button (Start, Keep both, Close,
+  Done, OK); Escape or a click outside closes the dialog without doing anything.
 - **Never overwrite silently**: an existing result opens "This file already exists" with
   Keep both (a new name such as `book (2).txt.tnc`, or a new folder for an archive),
   Replace, Cancel. Outputs are written as `<name>.part` and renamed when complete;
@@ -55,18 +75,26 @@ and dark) and `docs/screenshots/real-window/` (the real binary on a virtual X di
 | `11-info-archive` | the file table of an archive |
 | `12-already-exists` | the Keep both / Replace question |
 | `13-confirm-extract` | extracting an archive: where it goes, time as a range |
+| `14-archive-progress` | an archive job: "File 1 of 5: Moby Dick.txt", and the note shown when the card steps fewer streams than asked |
+| `15-devices-two-backends` | the device list of a machine that offers each card through Vulkan and DirectX 12 |
+| `real-window/y*.png` | the real binary under Xvfb on the CPU engine: start, device list, confirmation, archive made, extract confirmation, after Escape, extracting ("File 2 of 4: Letters/a.txt"), done |
 
 ## Real and simulated
 
 Real (`RealBackend`): device list (`tn_runtime::devices`), model status and download with
-progress (`model_store`), compress and extract of single files and of archives (folders,
-several items), the double-check pass before a new file is kept, progress, phase, time
-split and cancel from `tn_codec::Progress`, `.tnc` information without the model
-(`inspect_file`, `read_ends`), the device measurement.
+progress (`LocalProvider::set_progress`), compress and extract of single files and of
+archives (`files::compress_paths_with`, `decompress_file`, `extract_archive`), the
+double-check pass before a new file is kept (`WriteOptions::verify`), progress, phase,
+current file, time split and cancel from `tn_codec::Progress`, `.tnc` information without
+the model (`inspect_file`, `read_ends`), the device measurement (`tn_runtime::benchmark`),
+graphics memory held by the engine (`EngineInfo::device_bytes`), what a list entry holds
+(`files::probe`), errors by type (`tn_runtime::error_kind`).
 
-Estimated, not measured: "Graphics memory used" (computed from the model's shapes, as
-`tn-gpu` allocates them). Extraction time before the first extraction on a device (from the
-engine's published decode table).
+Still a wrapper of the GUI's own: `Tap` in `backend/real.rs` stands between the pipeline
+and the provider to see each engine as it is handed out (its device memory, and whether it
+steps fewer streams than asked); `RealBackend::guarded` keeps a panic in the libraries
+from taking the window down (out-of-memory and lost devices no longer panic: they arrive
+as `GpuError` and get their own explanation).
 
 Simulated only: the `--demo` mode and the test suite's backend. Not built: system-wide GPU
 utilisation (`device::SystemGpuStats` is a trait with a no-op default; NVML and sysfs are
@@ -99,30 +127,49 @@ turbonacrith-gui FILES...         # start with these files and folders in the li
 `scripts/gui-test.sh` (no display needed; the window is drawn by the software Vulkan
 driver through `egui_kittest`):
 
-- `--lib`: 46 unit tests (job state machine, estimate and time-left maths, config, file
-  kinds and names, error wording, devices, GPU memory estimate).
-- `--test flow`: 5 click-through tests in the drawn window on the simulated backend.
+- `--lib`: 44 unit tests (job state machine, estimate and time-left maths, config, file
+  kinds and names through `probe`, error explanations by type, devices and backends).
+- `--test flow`: 5 click-through tests in the drawn window on the simulated backend
+  (including the background folder look, Enter and Escape in dialogs).
 - `--test real_e2e`: the app's logic on the real CPU engine with the real model: text
-  file and folder archive compressed, listed, extracted, compared byte for byte; a
-  damaged file refused.
-- `--test screens`: renders the screenshots.
+  file and folder archive compressed, compared byte for byte with what `tn-codec` writes
+  on its own for the same input, listed, extracted, compared byte for byte; the current
+  file reported during the archive job; a damaged file refused.
+- `--test screens`: renders the 30 screenshots.
 
 `scripts/xvfb-session.sh` runs the real binary on a local virtual X display (Xvfb and
 xdotool unpacked without root under `/work/rust/xtools`) for clicks and
-screenshots; `stop` ends it.
+screenshots; `stop` ends it. (`do` gives the window the keyboard focus first: without a
+window manager key presses go nowhere otherwise.)
 
 ## Not verified
 
 - Windows and macOS builds; a release build; the native file dialogs; drag and drop in a
   real window (the code path is exercised only through `App::add_paths`).
+- The DirectX 12 entries: the list, the labels and the Vulkan preference are tested with
+  a made-up device list; no machine with two graphics APIs has run it.
+- The "fewer streams" note with a real card (tested with the simulated backend; the real
+  path reads `Engine::max_seqs` against the request).
 - Which graphics adapter draws the window under Xvfb (the window appears and the engine
-  lists and uses the NVIDIA card; the process held 158 MiB on that card before any job).
+  lists the NVIDIA card; this round's real-window run used the CPU engine because the
+  card was in use by a benchmark).
 - A real model download and a real out-of-memory on the graphics card.
-- File names outside the built-in font (CJK, emoji) show as boxes.
+
+## Fonts
+
+No font is bundled beyond egui's own (Ubuntu Light, 1,194 code points: Latin, Greek and
+Cyrillic, checked with fontTools; no Arabic, Hebrew, CJK, Thai or Devanagari; plus its
+symbol and emoji subsets). File names in other scripts show as boxes. A fallback with wide
+coverage means CJK, and a CJK font is of the order of 10 to 20 MB (figure from memory, no
+such font is on the build machine), which is not small; the small
+candidates (DejaVu Sans, 0.76 MB on this machine) add Arabic, Hebrew, Armenian and Georgian
+but not CJK. So nothing was bundled. The next step is to load one of the system's own
+fonts as a fallback at start (no size cost); it needs a Windows and a macOS machine to
+test, because a font file egui cannot parse stops the program.
 
 ## Later phases
 
-- Per-file progress inside an archive, picking single entries to extract.
+- Picking single entries of an archive to extract.
 - File association for `.tnc` and "Open with"; right-click "Compress with TurboNacrith"
   in Explorer / Finder / file managers.
 - Installers, `.app` / MSIX / AppImage packaging, code signing and notarisation.
@@ -130,4 +177,4 @@ screenshots; `stop` ends it.
   font fallback for non-Latin file names, screen-reader pass (AccessKit is enabled).
 - System GPU utilisation and memory (NVML by `dlopen`, sysfs on Linux, no shelling out).
 - Pause / resume, a queue that survives restarts, "shut down when done".
-- Keyboard: Enter / Escape defaults in dialogs, full tab order.
+- Keyboard: full tab order, shortcuts for the toolbar.

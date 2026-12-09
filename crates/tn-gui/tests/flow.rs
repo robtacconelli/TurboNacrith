@@ -5,7 +5,7 @@ use common::Rig;
 use egui_kittest::kittest::Queryable as _;
 use tn_gui::app::Dialog;
 use tn_gui::backend::mock::{ManualState, MockOptions};
-use tn_gui::backend::Phase;
+use tn_gui::backend::{Op, Phase};
 use tn_gui::files::FileStatus;
 use tn_gui::jobs::JobState;
 use tn_gui::picker::ScriptedPicker;
@@ -14,6 +14,9 @@ fn click(rig: &mut Rig, label: &str) {
     rig.frames(2);
     rig.harness.get_by_label(label).click();
     rig.frames(3);
+    // files are looked at in the background: a request made meanwhile goes on by itself
+    rig.until("looked at", |app| app.waiting_request.is_none());
+    rig.frames(2);
 }
 
 #[test]
@@ -34,7 +37,7 @@ fn add_compress_finish_then_extract() {
     let out = rig.dir.join("book.txt.tnc");
     assert!(out.exists());
     assert!(!rig.dir.join("book.txt.tnc.part").exists());
-    assert!(matches!(&rig.app().files[0].status, FileStatus::Done(s) if s.contains("of the size")), "{:?}", rig.app().files[0].status);
+    assert!(matches!(&rig.app().files[0].status, FileStatus::Done(s) if s.contains("of original")), "{:?}", rig.app().files[0].status);
     // the result joins the list, ready to be extracted
     assert_eq!(rig.app().files.len(), 2);
     assert!(rig.app().files[1].can_extract());
@@ -42,10 +45,23 @@ fn add_compress_finish_then_extract() {
     // extract it: "book.txt" exists, so the app asks and "Keep both" picks a new name
     let id = rig.id_of(&out);
     rig.app().click_row(id, false, false);
+    // (a button reached with Tab keeps the keyboard: the dialog must take it over)
+    rig.harness.get_by_label("Extract").focus();
     click(&mut rig, "Extract");
-    click(&mut rig, "Start");
+    // Enter stands for the highlighted button: Start here, then the safe "Keep both"
+    assert!(matches!(rig.app().dialog, Dialog::Confirm(_)));
+    rig.harness.key_press(egui::Key::Enter);
+    rig.frames(3);
     assert!(matches!(rig.app().dialog, Dialog::Conflict(_)), "existing files are never replaced silently");
-    click(&mut rig, "Keep both");
+    // Escape closes a dialog without doing anything
+    rig.harness.key_press(egui::Key::Escape);
+    rig.frames(3);
+    assert!(matches!(rig.app().dialog, Dialog::None) && !rig.app().queue.has_active());
+    click(&mut rig, "Extract");
+    rig.harness.key_press(egui::Key::Enter);
+    rig.frames(3);
+    rig.harness.key_press(egui::Key::Enter);
+    rig.frames(3);
     rig.until("extracted", |app| !app.queue.has_active());
     assert!(rig.dir.join("book (2).txt").exists());
     assert_eq!(std::fs::read(&book).unwrap().len(), 20_000, "the original is untouched");
@@ -88,6 +104,15 @@ fn folder_and_file_go_into_one_archive_and_come_back() {
     let letters = rig.dir.join("in/Letters");
     rig.app().add_paths(&[letters.clone(), photo.clone()]);
     assert_eq!(rig.app().files.len(), 2, "a folder is one row");
+    // the folder is read in the background: the row is there at once, and Compress chosen
+    // before the look is over goes on by itself when it is
+    assert!(rig.app().files[0].scanning && !rig.app().files[0].can_compress());
+    rig.app().request(Op::Compress);
+    assert_eq!(rig.app().waiting_request, Some(Op::Compress));
+    assert!(matches!(rig.app().dialog, Dialog::None));
+    rig.until("looked at", |app| matches!(app.dialog, Dialog::Confirm(_)));
+    assert!(!rig.app().files[0].scanning && rig.app().waiting_request.is_none());
+    rig.app().close_dialog();
     assert_eq!(rig.app().files[0].files, 2);
     assert_eq!(rig.app().files[0].size, 10_000);
 
@@ -138,7 +163,7 @@ fn a_failed_job_explains_itself() {
     click(&mut rig, "Compress");
     click(&mut rig, "Start");
     rig.until("running", |app| app.queue.running().is_some());
-    rig.mock.fail_next(tn_gui::errors::UserError::from_text("wgpu error: Out of Memory", true));
+    rig.mock.fail_next(tn_gui::errors::UserError::gpu_out_of_memory("not enough device memory for the engine"));
     rig.until("failed", |app| !app.queue.has_active());
     let Dialog::Error(e) = rig.app().dialog.clone() else { panic!("the explanation opens by itself") };
     assert_eq!(e.kind, tn_gui::errors::ErrorKind::OutOfGpuMemory);
@@ -159,7 +184,7 @@ fn settings_change_and_persist() {
         rig.until("devices", |app| app.devices_known);
         click(&mut rig, "Settings");
         assert_eq!(rig.app().dialog, Dialog::Settings);
-        click(&mut rig, "  8  ");
+        click(&mut rig, " 8 ");
         click(&mut rig, "Double-check every file after compressing");
         click(&mut rig, "Done");
         assert_eq!(rig.app().dialog, Dialog::None);

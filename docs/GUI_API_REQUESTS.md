@@ -1,59 +1,58 @@
 # What the GUI still needs from tn-codec / tn-runtime / tn-gpu
 
-State: branch `gui` with `codec` merged up to 3069cb2 (archives). The GUI uses the real API
-for everything it covers (`tn_runtime::devices`, `LocalProvider::with_hooks`,
-`model_store::{status, install}`, `tn_codec::Progress`, `pipeline::{compress,
-compress_content, decompress}`, `files::{inspect_file, read_ends, extract_archive}`,
-`archive::{collect, ArchiveSource}`). Each item below names the workaround now in
-`crates/tn-gui/src/backend/real.rs` and the API that would replace it. Ordered by how much
-the user notices.
+State: branch `gui` with `codec` merged up to aa076b2. Of the 13 requests of the first
+round, these are adopted and their workarounds are gone from `crates/tn-gui`: typed errors
+(`tn_runtime::error_kind`; no text is matched any more), GPU errors as `Err(GpuError)`
+with the provider reducing the streams it steps together, the current archive entry in
+`Snapshot`, the device measurement (`tn_runtime::benchmark`), device memory
+(`EngineInfo::device_bytes`), `LocalProvider::set_progress`, `WriteOptions { verify }`
+with `compress_paths_with` (the GUI's copy of `compress_paths`, its own part file and its
+own verify pass are deleted), `files::probe` (the extension list is deleted),
+`RECOMMENDED_STREAMS`, device ids that tell two APIs of one card apart (`gpu#<n>`). The
+GUI no longer sets a creator string: its files are byte-identical to the command-line
+tool's (tested in `tests/real_e2e.rs`).
 
-1. **Typed errors.** Library errors are `anyhow` text, some with CLI wording
-   (`"... exists (use --force to overwrite)"`). The GUI matches substrings in
-   `errors.rs::from_text` to choose the explanation: "exists (use --force", "unsafe archive
-   entry", "refusing to extract through", "cannot be created on windows", "two inputs are
-   both named", "which this build does not know", out-of-memory and device-lost words.
-   Wanted: an error enum (or `downcast`-able types like `FormatError`) for: output exists
-   (with the path), unsafe archive entry (with the entry), duplicate top-level name, model
-   missing / mismatch / download failed, GPU out of memory, GPU device lost.
-2. **GPU out-of-memory and device loss as errors, not panics.** wgpu's uncaptured-error
-   handler panics; the GUI wraps every run in `catch_unwind` and reads the panic text.
-   Wanted: `Result::Err(GpuError::OutOfMemory { wanted_bytes })` / `DeviceLost`, with the
-   provider still usable (or clearly poisoned) afterwards.
-3. **Current file of an archive in `Progress`.** `Snapshot` has bytes / tokens / blocks only.
-   Wanted: `entry_index`, `entry_count` and the current entry path, for compress and
-   extract, so the card can say "letter.txt (3 of 12)".
-4. **Decode speed at a stream count, and a calibration helper.** The GUI measures the
-   device by compressing a built-in text into `io::sink()` and cancelling after about one
-   second of steps, then guesses extraction speed from the README's decode table until a
-   real extraction has been timed (first estimates were 1.8x off for a 3 KB file).
-   Wanted: `tn_runtime::benchmark(provider, &Progress) -> Speed { compress_tokens_per_sec,
-   decode_step_secs: [(streams, secs)], load_secs }`, cancellable.
-5. **Device memory really allocated.** The GUI mirrors `GpuBackend::new`'s buffer sizes in
-   `gpu_memory_estimate()` (weights + KV cache per sequence + activations).
-   Wanted: `Engine::device_bytes()` or `Backend::device_bytes()`.
-6. **The device chosen for `auto`, and the engine's real batch limits.** Read today through
-   a `ModelProvider` wrapper (`Tap`) that watches `EngineReq` and the engine name.
-   Wanted: `LocalProvider::device() -> DeviceInfo`, `Engine::{max_batch, max_seqs}`.
-7. **`Send` for the provider.** `LocalProvider` holds `Box<dyn Backend>` without `Send`, so
-   the GUI builds its backend on the worker thread through a factory closure. Wanted:
-   `Backend: Send` (or a note that providers are thread-affine by design).
-8. **Per-run `Progress` for model download.** `Hooks.progress` is fixed when the provider is
-   made, while a `Progress` is per run and its cancel flag is sticky. Workaround: call
-   `model_store::install` with the job's own `Progress` before the run. Wanted:
-   `LocalProvider::set_progress(Arc<Progress>)` or `Progress::reset()`.
-9. **Verify before commit, for files and archives.** `files::compress_file` /
-   `compress_paths` rename the `.part` file themselves; the GUI's "double-check" must read
-   the part file back first, so it repeats `compress_paths`' body with its own part file.
-   Wanted: `Params { verify: bool }` (or public `PartFile::part_path()`).
-10. **A cheap `probe(path)`.** Text / other-data byte split of a file or folder without
-    compressing (the GUI samples three 64 KB pieces through `segment::segment`), plus
-    "already compressed" detection (the GUI has an extension and magic-number list).
-11. **Adapter ids.** `gpu:<adapter name>` cannot tell one card listed under two APIs apart,
-    and a name with `:` is ambiguous. Wanted: ids with backend and index.
-12. **Recommended stream count as a constant** (`tn_codec::RECOMMENDED_STREAMS`) with the
-    measurement behind it, so Settings can mark it "recommended" without the GUI making
-    the claim. The GUI default is 32.
-13. **Time split on the CPU engine.** In every CPU run through the GUI the split read
-    100% model, 0% coder, 0% host (`model_ns` equal to the sum). If coder and host time are
-    not measured on the CPU path, the bar is misleading there; please confirm or fix.
+What is left, ordered by how much the user notices:
+
+1. **Decode step times of `benchmark` against a real extraction (CPU).** Three comparisons,
+   CPU engine, 3 KB of text in one stream (657 tokens), on a machine busy with other work
+   (load average 16 to 26 on 16 threads, different in each run), so indicative only:
+
+   | run | `decode_step_secs_start` / `decode_step_secs` at 1 stream | `Speed::decode_secs(1, 657)` | real extraction | compress rate x decode table (0.246 at 1 stream) |
+   |---|---|---|---|---|
+   | 1 | 18 ms / 27 ms | 12.9 s | 36.6 s (56 ms per step) | 29.7 s |
+   | 2 | 150 ms / 290 ms | 113 s | 28.6 s (44 ms per step) | 27.7 s |
+   | 3 | 94 ms / 203 ms | 73 s | 49.9 s (76 ms per step) | 30.7 s |
+
+   Step-time model / real: 0.35, 4.0, 1.5. Table / real: 0.81, 0.97, 0.62. The
+   compression rate of the same three `benchmark` calls was steady (117, 125 and 113
+   tokens/s). A step that takes 50 to 300 ms is timed only three to five times in the
+   250 ms slice, which may explain runs 2 and 3; run 1 was too fast even so. Whether that
+   is the load changing between the benchmark and the job, or time the real decode loop
+   spends outside `forward_cdf`, these runs cannot tell. Wanted: the comparison
+   on a quiet machine, CPU and GPU; a longer slice or a minimum step count on slow
+   engines; the number of steps timed in `Speed`. Until then the GUI uses the step times
+   only on a graphics card and only when at least ten steps fitted into the slice
+   (`estimate::steps_usable`), the decode table otherwise, and shows a range up to twice
+   the figure until one real extraction has been timed on the device. The GPU path of
+   this rule has not been compared with a real extraction (the card was in use).
+2. **Time split on the CPU engine.** CPU runs through the GUI still read 100% model, 0%
+   coder, 0% host (`model_ns` equal to the sum). If coder and host time are not measured
+   on the CPU path, the "Where the time goes" bar is misleading there.
+3. **Engine facts in `Snapshot`.** `last_engine()` cannot be read while the pipeline holds
+   the provider, so the GUI keeps a small `ModelProvider` wrapper (`Tap`) to see, during
+   the run, the engine's device memory and whether it steps fewer streams than asked
+   (`Engine::max_seqs < EngineReq::max_seqs`; today the reduction is otherwise only a
+   line through `Hooks::say`). Wanted: `Snapshot { device_bytes, seqs_requested,
+   seqs_granted }`, or a callback on the provider when an engine is handed out.
+4. **Times of the two passes of a verified write.** With `WriteOptions::verify` the
+   counters start again for the second pass; the GUI catches the last snapshot of pass 0
+   in a progress callback to report the compression time and speed. Wanted:
+   `CompressStats { write_secs, verify_secs }` (or per-pass snapshots).
+5. **A device id that survives a change of the adapter list and names the API.**
+   `gpu#<n>` is valid only while the list does not change; the GUI saves its own choice
+   ("<name> — <backend>") and looks the id up again at each start. Wanted: `gpu:<backend>:
+   <name>` accepted by `LocalProvider`.
+6. **`auto` on Windows.** The runtime's `auto` is "first GPU", which may be the DirectX 12
+   entry. The GUI never passes `auto` (it resolves "Automatic" itself and prefers Vulkan);
+   the command-line tool may want the same rule until DirectX 12 is verified.

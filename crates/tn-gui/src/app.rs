@@ -177,6 +177,20 @@ pub struct App {
     /// folders being dragged over the window (drawn as a drop target)
     pub hovering_files: bool,
     model_status: Option<ModelStatus>,
+    /// what the `.tnc` files of the list hold, read in the background: path, the file's
+    /// (size, modification time) when it was read, and the answer
+    inspected: Vec<(PathBuf, FileStamp, Result<TncInfo, UserError>)>,
+    /// `.tnc` files being read right now
+    inspecting: BTreeSet<PathBuf>,
+    /// Compress / Extract was chosen while files were still being looked at: it goes on
+    /// when they are
+    pub waiting_request: Option<Op>,
+}
+
+type FileStamp = (u64, Option<std::time::SystemTime>);
+
+fn stamp(path: &Path) -> FileStamp {
+    std::fs::metadata(path).map(|m| (m.len(), m.modified().ok())).unwrap_or((0, None))
 }
 
 impl App {
@@ -206,6 +220,9 @@ impl App {
             now: 0.0,
             hovering_files: false,
             model_status: None,
+            inspected: Vec::new(),
+            inspecting: BTreeSet::new(),
+            waiting_request: None,
         };
         if let Some(w) = warning {
             app.say(&w, 12.0);
@@ -295,7 +312,6 @@ impl App {
     pub fn add_paths(&mut self, paths: &[PathBuf]) -> usize {
         let mut added = 0;
         let mut skipped = 0;
-        let mut cut = false;
         for p in paths {
             // an unfinished output of ours is not something to compress
             if p.extension().is_some_and(|e| e == "part") {
@@ -306,9 +322,19 @@ impl App {
                 continue;
             }
             self.next_file_id += 1;
-            let entry = FileEntry::new(self.next_file_id, p, None);
-            cut |= entry.kind == FileKind::Folder && entry.files as usize >= files::MAX_FOLDER_FILES;
-            self.files.push(entry);
+            if p.is_dir() {
+                // a folder can hold thousands of files: it is read in the background and
+                // the row says "Looking…" until then
+                self.files.push(FileEntry::pending(self.next_file_id, p));
+                self.worker.scan(self.next_file_id, p);
+            } else {
+                // one file: at most three 64 KB pieces are read
+                let entry = FileEntry::new(self.next_file_id, p, None);
+                if entry.kind == FileKind::Tnc {
+                    self.look_inside(p);
+                }
+                self.files.push(entry);
+            }
             added += 1;
         }
         let mut msg = match added {
@@ -318,9 +344,6 @@ impl App {
         };
         if skipped > 0 {
             msg += &format!(" ({skipped} already in the list)");
-        }
-        if cut {
-            msg += &format!(" — a folder has more than {} files; size and time are estimates", files::MAX_FOLDER_FILES);
         }
         self.say(&msg, 5.0);
         added
@@ -423,8 +446,14 @@ impl App {
             return;
         }
         let path = f.path.clone();
-        self.worker.inspect(&path);
-        self.dialog = Dialog::Info { path, state: InfoState::Loading };
+        self.dialog = match self.inside(&path).cloned() {
+            Some(Ok(info)) => Dialog::Info { path, state: InfoState::Loaded(Box::new(info)) },
+            Some(Err(e)) => Dialog::Info { path, state: InfoState::Failed(e) },
+            None => {
+                self.look_inside(&path);
+                Dialog::Info { path, state: InfoState::Loading }
+            }
+        };
     }
 
     // ---- planning a run ---------------------------------------------------------------------
@@ -435,6 +464,11 @@ impl App {
             Op::Compress => self.targets(FileEntry::can_compress),
             Op::Extract => self.targets(FileEntry::can_extract),
         };
+        if self.files.iter().any(|f| f.scanning && (self.selected.is_empty() || self.selected.contains(&f.id))) {
+            self.waiting_request = Some(op);
+            self.say("Looking at the files…", 4.0);
+            return;
+        }
         if ids.is_empty() {
             let what = if op == Op::Compress { "Add some files first, then choose Compress" } else { "Select a TurboNacrith file (.tnc) to extract" };
             self.say(what, 6.0);
@@ -444,6 +478,19 @@ impl App {
             self.say("Still looking for devices — try again in a moment", 4.0);
             return;
         }
+        // what the files hold is read in the background: go on when that is known
+        if op == Op::Extract {
+            let missing: Vec<PathBuf> = ids.iter().filter_map(|id| self.file(*id)).map(|f| f.path.clone()).filter(|p| self.inside(p).is_none()).collect();
+            if !missing.is_empty() {
+                for p in &missing {
+                    self.look_inside(p);
+                }
+                self.waiting_request = Some(op);
+                self.say("Reading the file…", 4.0);
+                return;
+            }
+        }
+        self.waiting_request = None;
         let folder = self.output_folder().map(|p| p.to_path_buf());
         let streams = self.config.streams;
         let mut items = Vec::new();
@@ -467,7 +514,7 @@ impl App {
             };
             if op == Op::Extract {
                 // the file itself says how large the original is and how it is laid out
-                match self.worker_inspect_now(&f.path) {
+                match self.inside(&f.path).cloned().unwrap_or_else(|| Err(UserError::other("the file could not be read"))) {
                     Ok(info) => match (&info.body, &info.problem) {
                         (Some(b), _) => {
                             if info.archive {
@@ -530,13 +577,28 @@ impl App {
         self.dialog = Dialog::Confirm(Box::new(plan));
     }
 
-    fn worker_inspect_now(&self, path: &Path) -> Result<TncInfo, UserError> {
-        // small files, no model: fine on the UI thread
-        (self.tools_inspect())(path)
+    /// What a `.tnc` file holds, if it has been read since it last changed.
+    fn inside(&self, path: &Path) -> Option<&Result<TncInfo, UserError>> {
+        let now = stamp(path);
+        self.inspected.iter().find(|(p, at, _)| p == path && *at == now).map(|(_, _, r)| r)
     }
 
-    fn tools_inspect(&self) -> Arc<dyn Fn(&Path) -> Result<TncInfo, UserError> + Send + Sync> {
-        self.worker.tools().inspect.clone()
+    /// Read a `.tnc` file's header and tables in the background (no model involved).
+    fn look_inside(&mut self, path: &Path) {
+        if self.inside(path).is_none() && self.inspecting.insert(path.to_path_buf()) {
+            self.worker.inspect(path);
+        }
+    }
+
+    /// Something that was being looked at is known now: go on with a waiting request.
+    fn resume_request(&mut self) {
+        if self.inspecting.is_empty() && !self.files.iter().any(|f| f.scanning) {
+            if let Some(op) = self.waiting_request.take() {
+                if matches!(self.dialog, Dialog::None) {
+                    self.request(op);
+                }
+            }
+        }
     }
 
     /// Put the time estimate into a plan; start measuring the device if its speed is unknown.
@@ -547,7 +609,7 @@ impl App {
         };
         if plan.text_bytes() == 0 {
             // no language model involved: quick, whatever the device
-            let cal = Calibration { device_key: dev.key(), device_label: dev.label(), compress_bps: 1.0, extract_bps: None, extract_points: Vec::new(), tokens_per_sec: 0.0, setup_secs: 0.0, measured_unix: 0, app_version: String::new() };
+            let cal = Calibration { device_key: dev.key(), device_label: dev.label(), compress_bps: 1.0, extract_bps: None, extract_points: Vec::new(), decode_steps: Vec::new(), decode_steps_start: Vec::new(), window: 0, tokens_per_sec: 0.0, setup_secs: 0.0, measured_unix: 0, app_version: String::new() };
             let secs = match plan.op {
                 Op::Compress => estimate::compress_secs(&plan.loads(), &cal, false, dev.kind.is_gpu()),
                 Op::Extract => estimate::extract_secs(&plan.loads(), &cal, dev.kind.is_gpu()),
@@ -780,6 +842,15 @@ impl App {
             Event::Devices(list) => {
                 self.devices = list;
                 self.devices_known = true;
+                // a choice saved in an older form (the card's name alone) becomes the entry
+                // it means, so that the selector shows it as chosen
+                if self.config.device != DeviceChoice::Auto && !self.devices.iter().any(|d| d.choice == self.config.device) {
+                    if let Some(d) = crate::device::resolve(&self.config.device.clone(), &self.devices) {
+                        let known = matches!(&self.config.device, DeviceChoice::Gpu(name) if *name == d.name);
+                        self.config.device = if known { d.choice.clone() } else { DeviceChoice::Auto };
+                        self.save_config();
+                    }
+                }
             }
             Event::Calibrated { device, result } => {
                 self.calibrating = None;
@@ -831,14 +902,24 @@ impl App {
                 }
             }
             Event::Inspected { path, result } => {
+                self.inspecting.remove(&path);
+                self.inspected.retain(|(p, _, _)| *p != path);
+                self.inspected.push((path.clone(), stamp(&path), result.clone()));
                 if let Dialog::Info { path: p, state } = &mut self.dialog {
-                    if *p == path {
+                    if *p == path && matches!(state, InfoState::Loading) {
                         *state = match result {
                             Ok(info) => InfoState::Loaded(Box::new(info)),
                             Err(e) => InfoState::Failed(e),
                         };
                     }
                 }
+                self.resume_request();
+            }
+            Event::Scanned { id, path, scan } => {
+                if let Some(f) = self.files.iter_mut().find(|f| f.id == id && f.path == path) {
+                    f.apply(scan);
+                }
+                self.resume_request();
             }
         }
     }
@@ -874,7 +955,7 @@ impl App {
                 device_key: key.clone(),
                 device_label: dev.label(),
                 compress_bps,
-                extract_bps: None, extract_points: Vec::new(),
+                extract_bps: None, extract_points: Vec::new(), decode_steps: Vec::new(), decode_steps_start: Vec::new(), window: 0,
                 tokens_per_sec: s.tokens as f64 / s.work_secs,
                 setup_secs: s.setup_secs,
                 measured_unix: crate::config::unix_now(),
@@ -900,15 +981,32 @@ impl App {
         if self.files.iter().any(|f| f.path == path) {
             // replaced in place: read it again
             if let Some(f) = self.files.iter_mut().find(|f| f.path == path) {
-                let fresh = FileEntry::new(f.id, path, None);
-                f.size = fresh.size;
-                f.kind = fresh.kind;
-                f.status = FileStatus::Ready;
+                if path.is_dir() {
+                    f.scanning = true;
+                    let id = f.id;
+                    self.worker.scan(id, path);
+                } else {
+                    let fresh = FileEntry::new(f.id, path, None);
+                    let tnc = fresh.kind == FileKind::Tnc;
+                    *f = FileEntry { status: FileStatus::Ready, ..fresh };
+                    if tnc {
+                        self.look_inside(path);
+                    }
+                }
             }
             return;
         }
         self.next_file_id += 1;
-        self.files.push(FileEntry::new(self.next_file_id, path, None));
+        if path.is_dir() {
+            self.files.push(FileEntry::pending(self.next_file_id, path));
+            self.worker.scan(self.next_file_id, path);
+        } else {
+            let entry = FileEntry::new(self.next_file_id, path, None);
+            if entry.kind == FileKind::Tnc {
+                self.look_inside(path);
+            }
+            self.files.push(entry);
+        }
     }
 
     // ---- settings -----------------------------------------------------------------------------

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 pub const CONFIG_DIR_ENV: &str = "TURBONACRITH_CONFIG_DIR";
 pub const MODEL_DIR_ENV: &str = "TURBONACRITH_MODEL_DIR";
 pub const FILE_NAME: &str = "gui.json";
-pub const DEFAULT_STREAMS: usize = 32;
+pub const DEFAULT_STREAMS: usize = tn_codec::RECOMMENDED_STREAMS;
 pub const MAX_STREAMS: usize = 256;
 /// Choices offered in Settings.
 pub const STREAM_CHOICES: [usize; 6] = [1, 4, 8, 16, 32, 64];
@@ -172,7 +172,7 @@ mod tests {
     use super::*;
 
     fn cal(key: &str, age: u64, version: &str) -> Calibration {
-        Calibration { device_key: key.into(), device_label: key.into(), compress_bps: 6000.0, extract_bps: None, extract_points: Vec::new(), tokens_per_sec: 1650.0, setup_secs: 5.0, measured_unix: 100_000_000 - age, app_version: version.into() }
+        Calibration { device_key: key.into(), device_label: key.into(), compress_bps: 6000.0, extract_bps: None, extract_points: Vec::new(), decode_steps: Vec::new(), decode_steps_start: Vec::new(), window: 0, tokens_per_sec: 1650.0, setup_secs: 5.0, measured_unix: 100_000_000 - age, app_version: version.into() }
     }
 
     #[test]

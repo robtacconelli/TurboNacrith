@@ -148,114 +148,89 @@ impl UserError {
         }
     }
 
-    /// Classify any error of the compression pipeline. `on_gpu`: the job ran on a graphics card.
+    /// Explain any error of the compression pipeline, by its type (`tn_runtime::error_kind`):
+    /// no message text is matched. `on_gpu`: the job ran on a graphics card.
     pub fn from_anyhow(e: &anyhow::Error, on_gpu: bool) -> UserError {
-        for cause in e.chain() {
-            if let Some(u) = cause.downcast_ref::<UserError>() {
-                return u.clone();
-            }
-            if let Some(f) = cause.downcast_ref::<FormatError>() {
-                return UserError::from_format(f);
-            }
+        use tn_codec::error::CodecError as C;
+        use tn_runtime::{ErrorKind as K, GpuError as G, ModelError as M};
+        if let Some(u) = e.chain().find_map(|c| c.downcast_ref::<UserError>()) {
+            return u.clone();
         }
         let details = format!("{e:#}");
-        for cause in e.chain() {
-            if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-                if let Some(u) = from_io(io, &details) {
-                    return u;
+        let d = details.as_str();
+        match tn_runtime::error_kind(e) {
+            K::Cancelled => UserError::cancelled(),
+            K::Format(f) => UserError::from_format(f),
+            K::Codec(c) => match c {
+                C::OutputExists { path } => {
+                    let mut u = UserError::output_exists(path);
+                    u.details = details;
+                    u
                 }
-            }
-        }
-        UserError::from_text(&details, on_gpu)
-    }
-
-    /// Classify by message text (panics of the GPU layer, errors without a type).
-    pub fn from_text(details: &str, on_gpu: bool) -> UserError {
-        let low = details.to_lowercase();
-        let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
-        if has(&["cancelled by the user"]) {
-            return UserError::cancelled();
-        }
-        if has(&["out of memory", "outofmemory", "out_of_device_memory", "out_of_host_memory", "too large for this adapter", "not enough memory"]) {
-            return UserError::new(
-                ErrorKind::OutOfGpuMemory,
-                if on_gpu { "The graphics card ran out of memory" } else { "Not enough memory" },
-                if on_gpu { "There was not enough free memory on the graphics card for this job." } else { "There was not enough free memory for this job." },
-                Some(if on_gpu {
-                    "Close other programs that use the graphics card, choose fewer streams in Settings, or switch the device to CPU."
-                } else {
-                    "Close other programs or choose fewer streams in Settings."
-                }),
-                details,
-            );
-        }
-        if has(&["does not match", "is not the exact"]) && has(&["sha256", "model"]) {
-            return UserError::new(
-                ErrorKind::ModelMismatch,
-                "The language model files are not the right ones",
-                "Compressed files only open with exactly the same language model they were made with, and the files in the model folder are different.",
-                Some("In Settings, clear the model folder so the right files are downloaded again."),
-                details,
-            );
-        }
-        if has(&["download of", "downloaded "]) {
-            return UserError::new(
-                ErrorKind::ModelDownload,
-                "The language model could not be downloaded",
-                "TurboNacrith needs a small language model (about 270 MB) the first time it runs, and the download did not finish.",
-                Some("Check the internet connection and try again."),
-                details,
-            );
-        }
-        if has(&["model directory", "model folder", "lacks", "model.safetensors", "tokenizer.json", "config.json"]) && has(&["lacks", "missing", "no such file", "cannot", "not found", "open "]) {
-            return UserError::new(
-                ErrorKind::ModelMissing,
-                "The language model was not found",
-                "The model folder chosen in Settings does not contain the language model files.",
-                Some("Choose the right folder in Settings, or clear it to download the model automatically."),
-                details,
-            );
-        }
-        if has(&["which this build does not know"]) {
-            return UserError::new(
-                ErrorKind::NewerVersion,
-                "This file needs a different language model",
-                "The file was made with a language model this version of TurboNacrith does not have.",
-                Some("Update TurboNacrith, then try again."),
-                details,
-            );
-        }
-        if on_gpu && has(&["device lost", "devicelost", "wgpu", "vulkan", "validation error", "request_device", "no adapter", "poll:", "map:", "gpu"]) {
-            return UserError::new(
+                C::UnsafeEntry { entry, .. } | C::UnsupportedName { entry, .. } => UserError::new(
+                    ErrorKind::Damaged,
+                    "This archive cannot be extracted safely",
+                    &format!("\"{entry}\" inside it has a name or a place that could put files outside the folder you chose, or that this system cannot create. Nothing was extracted."),
+                    Some("If you made the archive yourself, make it again on this kind of computer; otherwise do not trust it."),
+                    d,
+                ),
+                C::BlockedPath { path } => UserError::new(
+                    ErrorKind::NoPermission,
+                    "Something is in the way",
+                    &format!("{} already exists and is not a folder, so the files cannot be put there. Nothing was extracted.", path.display()),
+                    Some("Choose another output folder, or move that item away."),
+                    d,
+                ),
+                C::DuplicateInput { name } => UserError::new(ErrorKind::Other, "Two items have the same name", &format!("Two of the chosen files or folders are both called \"{name}\", so they cannot go into one file together."), Some("Compress them separately, or rename one."), d),
+                C::BadInput { path, .. } => UserError::new(ErrorKind::Other, "This item cannot be stored", &format!("{} cannot be put into a compressed file (a whole drive, or a name the system cannot spell).", path.display()), Some("Choose a folder or a file instead."), d),
+                C::IsArchive { .. } | C::NotArchive { .. } => UserError::new(ErrorKind::Other, "The file is not what was expected", "The file changed between looking at it and extracting it.", Some("Remove it from the list, add it again and try once more."), d),
+                C::EntryChecksum { entry } => UserError::new(ErrorKind::Damaged, "This file is damaged", &format!("\"{entry}\" did not come out the way it went in, so nothing was kept."), Some("Use another copy of the compressed file if you have one."), d),
+                C::NoInput => UserError::new(ErrorKind::Other, "Nothing to compress", "None of the chosen items could be read.", None, d),
+            },
+            K::Model(m) => match m {
+                M::Unknown { .. } => UserError::new(ErrorKind::NewerVersion, "This file needs a different language model", "The file was made with a language model this version of TurboNacrith does not have.", Some("Update TurboNacrith, then try again."), d),
+                M::Missing { .. } => UserError::new(ErrorKind::ModelMissing, "The language model was not found", "The model folder chosen in Settings does not contain the language model files.", Some("Choose the right folder in Settings, or clear it to download the model automatically."), d),
+                M::Mismatch { .. } => UserError::new(
+                    ErrorKind::ModelMismatch,
+                    "The language model files are not the right ones",
+                    "Compressed files only open with exactly the same language model they were made with, and the files in the model folder are different.",
+                    Some("In Settings, clear the model folder so the right files are downloaded again."),
+                    d,
+                ),
+                M::Download { .. } => UserError::new(
+                    ErrorKind::ModelDownload,
+                    "The language model could not be downloaded",
+                    "TurboNacrith needs a small language model (about 270 MB) the first time it runs, and the download did not finish.",
+                    Some("Check the internet connection and try again."),
+                    d,
+                ),
+            },
+            K::Gpu(G::OutOfMemory) => UserError::gpu_out_of_memory(d),
+            K::Gpu(_) => UserError::new(
                 ErrorKind::GpuProblem,
                 "The graphics card had a problem",
                 "The graphics card or its driver stopped the job.",
                 Some("Try again. If it keeps happening, switch the device to CPU in the device panel: it is slower but always works."),
-                details,
-            );
+                d,
+            ),
+            K::Io(io) => from_io(io, d).unwrap_or_else(|| UserError::other(d)),
+            K::Other => {
+                let _ = on_gpu;
+                UserError::other(d)
+            }
         }
-        if has(&["exists (use --force"]) {
-            return UserError::new(ErrorKind::OutputExists, "A file with that name already exists", "Something in the destination folder has the same name as a file in this archive, and nothing was replaced.", Some("Extract again and choose \"Keep both\" (a new folder) or \"Replace\"."), details);
-        }
-        if has(&["unsafe archive entry", "refusing to extract through", "cannot be created on windows"]) {
-            return UserError::new(
-                ErrorKind::Damaged,
-                "This archive cannot be extracted safely",
-                "A file inside it has a name or a place that could put files outside the folder you chose, or that this system cannot create. Nothing was extracted.",
-                Some("If you made the archive yourself, make it again on this kind of computer; otherwise do not trust it."),
-                details,
-            );
-        }
-        if has(&["two inputs are both named"]) {
-            return UserError::new(ErrorKind::Other, "Two items have the same name", "Two of the chosen files or folders have the same name, so they cannot go into one file together.", Some("Compress them separately, or rename one."), details);
-        }
-        if has(&["no space left", "storage full", "disk full"]) {
-            return disk_full(details);
-        }
-        if has(&["permission denied", "access is denied"]) {
-            return no_permission(details);
-        }
-        UserError::other(details)
+    }
+
+    /// The graphics card could not hold the job even after the runtime reduced the number
+    /// of streams it steps together.
+    pub fn gpu_out_of_memory(details: &str) -> UserError {
+        UserError::new(
+            ErrorKind::OutOfGpuMemory,
+            "The graphics card ran out of memory",
+            "There was not enough free memory on the graphics card for this job.",
+            Some("Close other programs that use the graphics card, choose fewer streams in Settings, or switch the device to CPU."),
+            details,
+        )
     }
 }
 
@@ -325,19 +300,28 @@ mod tests {
     }
 
     #[test]
-    fn text_classification() {
-        let oom = UserError::from_text("wgpu error: Out of Memory while creating buffer 'lp'", true);
+    fn typed_errors_choose_the_explanation() {
+        use tn_codec::error::CodecError;
+        use tn_runtime::{GpuError, ModelError};
+        let of = |e: anyhow::Error| UserError::from_anyhow(&e.context("while doing the job"), true);
+        let oom = of(GpuError::OutOfMemory.into());
         assert_eq!(oom.kind, ErrorKind::OutOfGpuMemory);
         assert!(oom.hint.as_deref().unwrap().contains("fewer streams") && oom.hint.as_deref().unwrap().contains("CPU"));
-        assert_eq!(UserError::from_text("max_batch too large for this adapter's storage binding size", true).kind, ErrorKind::OutOfGpuMemory);
-        assert_eq!(UserError::from_text("model directory /x (from $TURBONACRITH_MODEL_DIR) lacks model.safetensors", false).kind, ErrorKind::ModelMissing);
-        assert_eq!(UserError::from_text("download of https://huggingface.co/x failed: timeout", false).kind, ErrorKind::ModelDownload);
-        assert_eq!(UserError::from_text("/m/model.safetensors does not match HuggingFaceTB/SmolLM2-135M at revision 93efa2f0 (sha256 aa instead of bb)", false).kind, ErrorKind::ModelMismatch);
-        assert_eq!(UserError::from_text("poll: DeviceLost", true).kind, ErrorKind::GpuProblem);
-        assert_eq!(UserError::from_text("cancelled by the user", true).kind, ErrorKind::Cancelled);
-        let o = UserError::from_text("something odd happened", false);
+        assert_eq!(of(GpuError::DeviceLost("driver reset".into()).into()).kind, ErrorKind::GpuProblem);
+        assert_eq!(of(ModelError::Missing { dir: "/x".into(), files: vec!["model.safetensors".into()], chosen_by: "$TURBONACRITH_MODEL_DIR".into() }.into()).kind, ErrorKind::ModelMissing);
+        assert_eq!(of(ModelError::Download { url: "https://example.org/x".into(), reason: "timeout".into() }.into()).kind, ErrorKind::ModelDownload);
+        assert_eq!(of(ModelError::Mismatch { path: "/m/model.safetensors".into(), expected_sha256: "aa".into(), found_sha256: "bb".into() }.into()).kind, ErrorKind::ModelMismatch);
+        assert_eq!(of(ModelError::Unknown { repo: "r".into(), revision: "v".into(), weights_sha256: "s".into() }.into()).kind, ErrorKind::NewerVersion);
+        let exists = of(CodecError::OutputExists { path: "/out/book.txt".into() }.into());
+        assert_eq!(exists.kind, ErrorKind::OutputExists);
+        let unsafe_entry = of(CodecError::UnsafeEntry { entry: "../evil".into(), reason: "leaves the folder".into() }.into());
+        assert_eq!(unsafe_entry.kind, ErrorKind::Damaged);
+        assert!(unsafe_entry.message.contains("../evil"));
+        assert!(of(CodecError::DuplicateInput { name: "a.txt".into() }.into()).message.contains("a.txt"));
+        assert!(of(tn_codec::Cancelled.into()).is_cancelled());
+        // no type: the text is shown as it is, never guessed at
+        let o = UserError::from_anyhow(&anyhow::anyhow!("something odd happened: out of memory"), true);
         assert_eq!(o.kind, ErrorKind::Other);
-        assert_eq!(o.message, "Something odd happened");
     }
 
     #[test]

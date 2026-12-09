@@ -132,7 +132,7 @@ pub fn file_list(app: &mut App, ui: &mut Ui) {
             .column(Column::exact(74.0))
             .column(Column::exact(124.0))
             .column(Column::exact(164.0))
-            .column(Column::remainder().at_least(150.0).clip(true))
+            .column(Column::exact(184.0).clip(true))
             .min_scrolled_height(60.0)
             .header(26.0, |mut h| {
                 for (title, tip) in [
@@ -182,8 +182,7 @@ pub fn file_list(app: &mut App, ui: &mut Ui) {
                     row.col(|ui| {
                         ui.add_space(6.0);
                         let color = status_color(ui, &f.status);
-                        let text = f.status.text();
-                        ui.add(Label::new(RichText::new(&text).color(color)).truncate()).on_hover_text(text);
+                        ui.add(Label::new(RichText::new(f.status.short()).color(color)).truncate()).on_hover_text(f.status.text());
                     });
                     let rr = row.response();
                     let nr = name_resp.unwrap();
@@ -404,6 +403,17 @@ fn running_body(ui: &mut Ui, j: &Job, now: f64, details: bool) {
     let s = &j.snap;
     let elapsed = j.elapsed(now).unwrap_or(0.0);
     ui.label(j.phase_text());
+    if let (Some((index, count, path)), Phase::Working | Phase::Verifying) = (&s.entry, s.phase) {
+        if *count > 1 {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("File {} of {}:", fmt::commas(index + 1), fmt::commas(*count))).weak());
+                ui.add(Label::new(path.as_str()).truncate()).on_hover_text(path.as_str());
+            });
+        }
+    }
+    if s.streams_wanted > s.streams && s.streams > 0 {
+        ui.add(Label::new(RichText::new(format!("Running with fewer streams at a time ({} instead of {}): the graphics card's memory is short. A little slower, same result.", s.streams, s.streams_wanted)).small().color(pal(ui).warn)).wrap());
+    }
     match s.phase {
         Phase::Working | Phase::Verifying => {
             let frac = s.fraction().unwrap_or(0.0);
@@ -441,7 +451,7 @@ fn running_body(ui: &mut Ui, j: &Job, now: f64, details: bool) {
 
 /// The device selector (used in the device panel and in Settings).
 pub fn device_selector(app: &mut App, ui: &mut Ui, id: &str, width: f32) {
-    let auto_name = crate::device::resolve(&DeviceChoice::Auto, &app.devices).map(|d| d.name.clone());
+    let auto_name = crate::device::resolve(&DeviceChoice::Auto, &app.devices).map(|d| d.label());
     let auto_label = match &auto_name {
         Some(n) => format!("Automatic ({n})"),
         None => "Automatic".to_string(),
@@ -450,19 +460,20 @@ pub fn device_selector(app: &mut App, ui: &mut Ui, id: &str, width: f32) {
         // in the narrow device panel the name is shown right below
         DeviceChoice::Auto if width < 300.0 => "Automatic (fastest found)".to_string(),
         DeviceChoice::Auto => auto_label.clone(),
-        other => app.devices.iter().find(|d| d.choice == *other).map(|d| d.label()).unwrap_or_else(|| auto_label.clone()),
+        other => crate::device::resolve(other, &app.devices).map(|d| d.label()).unwrap_or_else(|| auto_label.clone()),
     };
     let busy = app.queue.has_active() || app.is_calibrating();
     let mut pick: Option<DeviceChoice> = None;
     ui.add_enabled_ui(!busy, |ui| {
         egui::ComboBox::from_id_salt(id).width(width).truncate().selected_text(current.as_str()).show_ui(ui, |ui| {
-            if ui.selectable_label(app.config.device == DeviceChoice::Auto, &auto_label).on_hover_text("Use the fastest device found.").clicked() {
+            if ui.selectable_label(app.config.device == DeviceChoice::Auto, &auto_label).on_hover_text("Use the fastest device found (a graphics card through Vulkan when there is one).").clicked() {
                 pick = Some(DeviceChoice::Auto);
             }
             for d in &app.devices {
                 let tip = match d.kind {
                     DeviceKind::Cpu => "The processor. Works everywhere; slower than a graphics card.".to_string(),
                     DeviceKind::SoftwareGpu => "A software stand-in for a graphics card. Works, but slower than CPU.".to_string(),
+                    _ if d.backend == "DirectX 12" => format!("Graphics card through DirectX 12, which has not been checked as thoroughly as Vulkan yet. {}", d.detail),
                     _ => format!("Graphics card. {}", d.detail),
                 };
                 if ui.selectable_label(app.config.device == d.choice, d.label()).on_hover_text(tip).clicked() {
