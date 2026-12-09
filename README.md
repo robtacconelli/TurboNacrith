@@ -44,6 +44,8 @@ scripts/bench_suite.sh --dry-run              # the timing session: files x devi
 - `--device auto|cpu|gpu|gpu:<adapter name>|gpu#<n>`: `auto` takes the GPU unless the only adapter is a software
   rasterizer. If the GPU has too little free memory for all streams of a block, fewer are decoded together (slower).
 - `--verify`: decode the result again and compare before keeping it (costs a full decompression).
+- `--stats-json FILE` (compress and decompress): sizes, bpb, tokens, engine, wall, model-load and coding times and the
+  model / range coder / host split as one JSON object; `scripts/bench_suite.sh` builds its records from it.
 - `--streams N` (default 32) and `--min-stream-tokens T` (default 4096): a block is split into one stream per T tokens,
   at most N. Streams are decoded together, so more streams decode faster; each stream start costs about 30 bytes
   on English text. `--streams 1` gives the smallest file and the slowest decompression.

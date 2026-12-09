@@ -100,10 +100,11 @@ def med(rs, key):
 def f(x, nd=2):
     return "" if x is None else f"{x:,.{nd}f}"
 # the same file and stream count must give the same bytes on every device
-ident = {}
+ident, ident_devs = {}, {}
 for r in runs:
     if r["system"] == "tn" and r["op"] == "compress":
         ident.setdefault((r["file"], str(r["streams"])), set()).add(r.get("compressed_sha256"))
+        ident_devs.setdefault((r["file"], str(r["streams"])), set()).add(r["device"])
 out = []
 out.append("| system | file | device | streams | bytes | compressed | bpb | compress s (median) | compress tok/s | decompress s (median) | decompress tok/s | runs | round trip | same bytes on all devices | load before (max) |")
 out.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
@@ -119,7 +120,7 @@ for k in sorted(groups, key=order):
     same = ""
     if k[0] == "tn":
         s = ident.get((k[1], k[3]), set())
-        same = "yes" if len(s) == 1 else "NO"
+        same = ("yes" if len(s) == 1 else "NO") if len(ident_devs.get((k[1], k[3]), ())) > 1 else "one device only"
     loads = [x["before"]["load1"] for x in c + d if x.get("before", {}).get("load1") is not None]
     out.append("| " + " | ".join([
         k[0], k[1], any_.get("engine") or k[2], k[3],
