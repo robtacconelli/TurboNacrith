@@ -235,7 +235,8 @@ pub struct GpuBackend {
     pub small_max: usize,
     /// rows up to which the GEMV-style kernel is used
     pub gemv_max: usize,
-    /// rows up to which RMSNorm is fused into the GEMV (<= 4)
+    /// rows up to which RMSNorm is fused into the GEMV (<= 4; default 0: measured no gain, the
+    /// redundant per-workgroup norm costs as much as the saved dispatch)
     pub fuse_max: usize,
 }
 
@@ -379,7 +380,7 @@ impl GpuBackend {
         } else {
             None
         };
-        Ok(GpuBackend { gpu, m, opts, k, act, embed_bg, layers, normf, head, cdf_bg, rope, prof, _keep: keep, fuse_max: std::env::var("TN_FUSE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize).min(4), gemv_max: std::env::var("TN_GEMV_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16), small_max: std::env::var("TN_SMALL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16) })
+        Ok(GpuBackend { gpu, m, opts, k, act, embed_bg, layers, normf, head, cdf_bg, rope, prof, _keep: keep, fuse_max: std::env::var("TN_FUSE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(4), gemv_max: std::env::var("TN_GEMV_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16), small_max: std::env::var("TN_SMALL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16) })
     }
 
     fn gemm<'a>(&'a self, d: &mut Vec<Disp<'a>>, name: &'static str, g: &'a GemmCall, n: usize) {
