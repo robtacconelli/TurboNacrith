@@ -1442,6 +1442,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "rayon",
  "tn-cpu",
  "tn-gpu",
  "tn-model",
