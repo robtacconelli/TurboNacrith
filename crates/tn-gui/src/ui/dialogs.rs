@@ -43,9 +43,9 @@ pub fn show(app: &mut App, ctx: &Context) {
                 Dialog::None => Act::None,
                 Dialog::Settings => settings(app, ui),
                 Dialog::About => about(app, ui),
-                Dialog::Info { path, state } => info(ui, path, state),
+                Dialog::Info { path, state } => info(app, ui, path, state),
                 Dialog::Confirm(plan) => confirm(app, ui, plan),
-                Dialog::Conflict(plan) => conflict(ui, plan),
+                Dialog::Conflict(plan) => conflict(app, ui, plan),
                 Dialog::Error(e) => error(ui, e),
             })
             .inner
@@ -172,7 +172,7 @@ fn confirm(app: &mut App, ui: &mut Ui, plan: &Plan) -> Act {
         for item in plan.runnable().filter(|i| i.archive) {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{} go into", crate::jobs::files_words(item.files))).weak());
-                ui.add(egui::Label::new(item.output.to_string_lossy()).truncate()).on_hover_text(item.output.to_string_lossy());
+                ui.add(egui::Label::new(app.show_path(&item.output)).truncate()).on_hover_text(app.show_path(&item.output));
             });
         }
     }
@@ -181,14 +181,17 @@ fn confirm(app: &mut App, ui: &mut Ui, plan: &Plan) -> Act {
     // the estimate
     let mut can_start = n > 0;
     match &plan.estimate {
-        PlanEstimate::Known { secs, calibration } => {
+        PlanEstimate::Known { secs, upto, calibration } => {
             boxed(ui, p.accent, |ui| {
-                ui.label(RichText::new(format!("This will take about {}.", fmt::duration_words(*secs))).size(18.0).strong());
+                ui.label(RichText::new(format!("This will take {}.", fmt::duration_range(*secs, *upto))).size(18.0).strong());
+                if upto.is_some() {
+                    ui.label(RichText::new(if plan.op == Op::Extract { "A rough figure: small files and the first extraction on a device are hard to predict." } else { "A rough figure: small files are hard to predict." }).weak());
+                }
                 if plan.text_bytes() > 0 {
                     ui.add_space(2.0);
                     ui.label(estimate::speed_sentence(calibration));
                     if plan.op == Op::Extract {
-                        ui.label(RichText::new("Extracting takes about as long as compressing did.").weak());
+                        ui.label(RichText::new("Extracting takes as long as compressing, or longer: every word is predicted again.").weak());
                     }
                     if plan.verify {
                         ui.label(RichText::new("Includes the double-check after compressing (about half of the time).").weak());
@@ -223,6 +226,16 @@ fn confirm(app: &mut App, ui: &mut Ui, plan: &Plan) -> Act {
             });
         }
     }
+    if plan.mostly_packed() {
+        boxed(ui, p.warn, |ui| {
+            ui.label(RichText::new("Most of this will not get smaller").strong());
+            ui.label(format!(
+                "{} of the {} are photos, videos, music or zip files. Those are already compressed, and no program can shrink them noticeably. They will be stored safely, at about their present size.",
+                fmt::size(plan.packed_bytes()),
+                fmt::size(plan.total_bytes())
+            ));
+        });
+    }
     ui.add_space(6.0);
 
     // where and how
@@ -247,7 +260,7 @@ fn confirm(app: &mut App, ui: &mut Ui, plan: &Plan) -> Act {
             can_start = false;
             boxed(ui, p.bad, |ui| {
                 ui.label(RichText::new("The language model was not found").strong());
-                ui.label(format!("The folder {} does not contain it.", plan.model.folder.display()));
+                ui.label(format!("The folder {} does not contain it.", app.show_path(&plan.model.folder)));
                 if ui.button("Open Settings").clicked() {
                     act = Act::OpenSettings;
                 }
@@ -274,14 +287,14 @@ fn confirm(app: &mut App, ui: &mut Ui, plan: &Plan) -> Act {
     act
 }
 
-fn conflict(ui: &mut Ui, plan: &Plan) -> Act {
+fn conflict(app: &App, ui: &mut Ui, plan: &Plan) -> Act {
     let mut act = Act::None;
     ui.set_width(480.0);
     let n = plan.conflicts();
     title(ui, if n == 1 { "This file already exists" } else { "Some files already exist" });
     ScrollArea::vertical().max_height(120.0).auto_shrink([false, true]).show(ui, |ui| {
         for p in plan.conflict_paths() {
-            ui.add(egui::Label::new(RichText::new(p.to_string_lossy()).monospace()).truncate()).on_hover_text(p.to_string_lossy());
+            ui.add(egui::Label::new(RichText::new(app.show_path(&p)).monospace()).truncate()).on_hover_text(app.show_path(&p));
         }
     });
     ui.add_space(6.0);
@@ -289,7 +302,8 @@ fn conflict(ui: &mut Ui, plan: &Plan) -> Act {
     if plan.op == Op::Extract && plan.runnable().any(|i| i.archive && i.exists) {
         ui.label(RichText::new("\"Keep both\" puts the extracted files into a new folder. \"Replace\" overwrites files with the same names.").weak());
     } else {
-        ui.label(RichText::new("\"Keep both\" saves the new file under a new name, such as \"book (2).txt.tnc\".").weak());
+        let example = if plan.op == Op::Extract { "book (2).txt" } else { "book (2).txt.tnc" };
+        ui.label(RichText::new(format!("\"Keep both\" saves the new file under a new name, such as \"{example}\".")).weak());
     }
     buttons(ui, |ui| {
         if primary(ui, "Keep both", true).clicked() {
@@ -320,12 +334,12 @@ fn hash_row(ui: &mut Ui, key: &str, hex: &str) {
     ui.end_row();
 }
 
-fn info(ui: &mut Ui, path: &std::path::Path, state: &InfoState) -> Act {
+fn info(app: &App, ui: &mut Ui, path: &std::path::Path, state: &InfoState) -> Act {
     let mut act = Act::None;
-    ui.set_width(560.0);
+    ui.set_width(600.0);
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     title(ui, &name);
-    ui.add(egui::Label::new(RichText::new(path.to_string_lossy()).weak().small()).truncate());
+    ui.add(egui::Label::new(RichText::new(app.show_path(path)).weak().small()).truncate());
     ui.add_space(4.0);
     let p = pal(ui);
     let mut can_extract = false;
@@ -367,16 +381,16 @@ fn info_body(ui: &mut Ui, info: &TncInfo) {
     ScrollArea::vertical().max_height(room).auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).show(ui, |ui| {
         ui.set_width(ui.available_width() - 14.0);
         ui.label(RichText::new("Contents").strong());
-        egui::Grid::new("info_contents").num_columns(2).spacing([18.0, 5.0]).min_col_width(170.0).show(ui, |ui| {
+        egui::Grid::new("info_contents").num_columns(2).spacing([18.0, 5.0]).min_col_width(186.0).show(ui, |ui| {
             match &info.body {
                 Some(b) => {
                     row(ui, "Original size", format!("{}  ({} bytes)", fmt::size(b.original_bytes), fmt::commas(b.original_bytes)));
                     row(ui, "Compressed size", format!("{}  —  {} of the original", fmt::size(info.file_bytes), fmt::percent(info.file_bytes, b.original_bytes)));
                     if b.text_bytes > 0 {
-                        row(ui, "Text", format!("{} stored in {}  (smart text compression)", fmt::size(b.text_bytes), fmt::size(b.text_stored_bytes)));
+                        row(ui, "Text (smart compression)", format!("{} stored in {}  —  {} of the original", fmt::size(b.text_bytes), fmt::size(b.text_stored_bytes), fmt::percent(b.text_stored_bytes, b.text_bytes)));
                     }
                     if b.binary_bytes > 0 {
-                        row(ui, "Other data", format!("{} stored in {}  (standard compression, Brotli)", fmt::size(b.binary_bytes), fmt::size(b.binary_stored_bytes)));
+                        row(ui, "Other data (standard)", format!("{} stored in {}  —  {} of the original", fmt::size(b.binary_bytes), fmt::size(b.binary_stored_bytes), fmt::percent(b.binary_stored_bytes, b.binary_bytes)));
                     }
                     row(ui, "Condition", RichText::new("Complete and undamaged (all checksums match)").color(p.good));
                 }
@@ -447,7 +461,7 @@ fn info_body(ui: &mut Ui, info: &TncInfo) {
         }
         ui.add_space(8.0);
         ui.label(RichText::new("How it was made").strong());
-        egui::Grid::new("info_made").num_columns(2).spacing([18.0, 5.0]).min_col_width(170.0).show(ui, |ui| {
+        egui::Grid::new("info_made").num_columns(2).spacing([18.0, 5.0]).min_col_width(186.0).show(ui, |ui| {
             row(ui, "Language model", info.model_repo.clone());
             row(ui, "Numerics version", info.numerics.clone());
             if let Some(b) = &info.body {
@@ -465,7 +479,7 @@ fn info_body(ui: &mut Ui, info: &TncInfo) {
         });
         ui.add_space(8.0);
         ui.label(RichText::new("Checksums").strong()).on_hover_text("Fingerprints that prove the contents and the model are exactly the right ones.");
-        egui::Grid::new("info_sums").num_columns(2).spacing([18.0, 5.0]).min_col_width(170.0).show(ui, |ui| {
+        egui::Grid::new("info_sums").num_columns(2).spacing([18.0, 5.0]).min_col_width(186.0).show(ui, |ui| {
             if let Some(b) = &info.body {
                 hash_row(ui, &format!("{} ({})", if info.archive { "All contents" } else { "Original file" }, b.checksum_name), &b.checksum_hex);
             }
@@ -525,7 +539,7 @@ fn settings(app: &mut App, ui: &mut Ui) -> Act {
                 let st = app.model_status();
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Folder").weak());
-                    ui.add(egui::Label::new(RichText::new(st.folder.to_string_lossy()).monospace()).truncate()).on_hover_text(st.folder.to_string_lossy());
+                    ui.add(egui::Label::new(RichText::new(app.show_path(&st.folder)).monospace()).truncate()).on_hover_text(app.show_path(&st.folder));
                 });
                 match (&st.problem, st.installed, st.can_download) {
                     (Some(why), _, _) => {

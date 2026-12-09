@@ -126,8 +126,31 @@ pub struct FolderScan {
     pub files: u64,
     pub bytes: u64,
     pub text_fraction: f32,
+    /// bytes in files that are already compressed (see [`is_packed`])
+    pub packed_bytes: u64,
     /// the folder has more than [`MAX_FOLDER_FILES`] files; the numbers cover the first ones
     pub cut: bool,
+}
+
+/// File types whose contents are already compressed: compressing them again gains next to
+/// nothing, whatever the program.
+const PACKED_EXTENSIONS: [&str; 44] = [
+    "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "jxl", // pictures
+    "mp3", "aac", "m4a", "ogg", "opus", "flac", "wma", // sound
+    "mp4", "m4v", "mkv", "mov", "avi", "webm", "wmv", "mpg", "mpeg", // video
+    "zip", "7z", "rar", "gz", "tgz", "bz2", "xz", "zst", "lz4", "br", "tnc", // archives
+    "docx", "xlsx", "pptx", "odt", "ods", "epub", "apk", "jar", // zip inside
+];
+
+/// Whether a file is already-compressed data, by its name or its first bytes.
+pub fn is_packed(path: &Path) -> bool {
+    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| PACKED_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str())) {
+        return true;
+    }
+    let mut head = [0u8; 8];
+    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+    let h = &head[..n];
+    h.starts_with(b"\xFF\xD8\xFF") || h.starts_with(b"\x89PNG") || h.starts_with(b"PK\x03\x04") || h.starts_with(b"\x1F\x8B") || h.starts_with(b"7z\xBC\xAF") || h.starts_with(b"\xFD7zXZ") || h.starts_with(b"\x28\xB5\x2F\xFD") || h.starts_with(b"Rar!")
 }
 
 /// Most files of a folder that are opened to tell text from other data.
@@ -137,6 +160,7 @@ pub fn scan_folder(dir: &Path) -> FolderScan {
     let (list, cut) = expand(&[dir.to_path_buf()]);
     let sizes: Vec<u64> = list.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).collect();
     let bytes: u64 = sizes.iter().sum();
+    let packed_bytes: u64 = list.iter().zip(&sizes).filter(|(p, _)| p.extension().and_then(|e| e.to_str()).is_some_and(|e| PACKED_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))).map(|(_, s)| *s).sum();
     let step = list.len().div_ceil(FOLDER_SAMPLES).max(1);
     let (mut text, mut seen) = (0.0f64, 0.0f64);
     for (p, &len) in list.iter().zip(&sizes).step_by(step) {
@@ -145,17 +169,22 @@ pub fn scan_folder(dir: &Path) -> FolderScan {
             seen += len as f64;
         }
     }
-    FolderScan { files: list.len() as u64, bytes, text_fraction: if seen > 0.0 { (text / seen) as f32 } else { 0.0 }, cut }
+    FolderScan { files: list.len() as u64, bytes, text_fraction: if seen > 0.0 { (text / seen) as f32 } else { 0.0 }, packed_bytes, cut }
 }
 
-/// The name of the one `.tnc` file that several list entries go into: called after the
-/// folder they are in ("Holiday.tnc" for files in "Holiday"), in `folder` or next to them.
+/// The name of the one `.tnc` file that several list entries go into, called after the
+/// first of them: "Letters.tnc", "Moby Dick and 2 more.tnc". In `folder`, or next to the
+/// first entry.
 pub fn archive_path(inputs: &[PathBuf], folder: Option<&Path>) -> PathBuf {
     let first = inputs.first().map(|p| p.as_path()).unwrap_or(Path::new("Archive"));
     let parent = first.parent().filter(|p| !p.as_os_str().is_empty());
-    let stem = parent.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Archive".to_string());
-    let dir = folder.or(parent).unwrap_or(Path::new("."));
-    dir.join(format!("{stem}.{EXT}"))
+    let stem = if first.is_dir() { first.file_name() } else { first.file_stem() };
+    let stem = stem.map(|n| n.to_string_lossy().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Archive".to_string());
+    let name = match inputs.len() {
+        0 | 1 => format!("{stem}.{EXT}"),
+        n => format!("{stem} and {} more.{EXT}", n - 1),
+    };
+    folder.or(parent).unwrap_or(Path::new(".")).join(name)
 }
 
 /// The top-level names inside an archive, in order of first appearance.
@@ -294,6 +323,8 @@ pub struct FileEntry {
     pub text_fraction: f32,
     /// files inside (folders; 1 for a file)
     pub files: u64,
+    /// bytes of already-compressed data (photos, videos, zip files) that will not shrink
+    pub packed_bytes: u64,
     pub status: FileStatus,
     /// set when the file could not be read while adding it
     pub problem: Option<String>,
@@ -309,7 +340,7 @@ impl FileEntry {
             .unwrap_or_else(|| path.to_string_lossy().to_string());
         if path.is_dir() {
             let scan = scan_folder(path);
-            return FileEntry { id, path: path.to_path_buf(), name, size: scan.bytes, kind: FileKind::Folder, text_fraction: scan.text_fraction, files: scan.files, status: FileStatus::Ready, problem: None };
+            return FileEntry { id, path: path.to_path_buf(), name, size: scan.bytes, kind: FileKind::Folder, text_fraction: scan.text_fraction, files: scan.files, packed_bytes: scan.packed_bytes, status: FileStatus::Ready, problem: None };
         }
         let size = std::fs::metadata(path).map(|m| m.len());
         let class = classify(path);
@@ -319,10 +350,11 @@ impl FileEntry {
             id,
             path: path.to_path_buf(),
             name,
-            size: size.unwrap_or(0),
+            size: *size.as_ref().unwrap_or(&0),
             kind: class.kind,
             text_fraction: class.text_fraction,
             files: 1,
+            packed_bytes: if class.kind == FileKind::Binary && is_packed(path) { *size.as_ref().unwrap_or(&0) } else { 0 },
             status: match &problem {
                 Some(p) => FileStatus::Failed(format!("cannot read ({p})")),
                 None => FileStatus::Ready,
@@ -342,6 +374,7 @@ impl FileEntry {
         match self.kind {
             FileKind::Folder if self.files == 0 => "—",
             FileKind::Folder => kind_for_fraction(self.text_fraction).method(),
+            FileKind::Binary if self.packed_bytes > 0 => "Stored (cannot shrink)",
             k => k.method(),
         }
     }

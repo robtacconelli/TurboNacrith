@@ -129,6 +129,14 @@ fn screens(dark: bool) {
     rig.app().confirm_start();
     assert!(matches!(rig.app().dialog, Dialog::Conflict(_)));
     rig.shot(&format!("12-already-exists-{tag}"));
+
+    // extracting an archive: where it goes, and a time range (first extraction on this device)
+    rig.app().close_dialog();
+    rig.app().clear_selection();
+    rig.app().click_row(id, false, false);
+    rig.app().request(Op::Extract);
+    assert!(matches!(&rig.app().dialog, Dialog::Confirm(p) if matches!(p.estimate, tn_gui::app::PlanEstimate::Known { upto: Some(_), .. })));
+    rig.shot(&format!("13-confirm-extract-{tag}"));
 }
 
 #[test]

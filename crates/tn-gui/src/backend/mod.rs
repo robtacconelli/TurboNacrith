@@ -335,6 +335,9 @@ pub struct Calibration {
     pub compress_bps: f64,
     /// bytes of text per second while extracting with many streams; `None` until a job measured it
     pub extract_bps: Option<f64>,
+    /// extraction speeds that jobs really had: (streams per block, bytes of text per second)
+    #[serde(default)]
+    pub extract_points: Vec<(u64, f64)>,
     pub tokens_per_sec: f64,
     /// seconds to get the model ready on this device
     pub setup_secs: f64,

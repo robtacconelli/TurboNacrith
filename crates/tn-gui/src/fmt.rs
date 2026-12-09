@@ -124,6 +124,24 @@ pub fn middle_ellipsis(s: &str, max_chars: usize) -> String {
     format!("{h}…{t}")
 }
 
+/// An estimate that may run longer: "about 20 seconds" or "20 to 40 seconds".
+pub fn duration_range(secs: f64, upto: Option<f64>) -> String {
+    let low = duration_words(secs);
+    match upto.map(duration_words) {
+        Some(high) if high != low => {
+            // "20 seconds to 40 seconds" reads better as "20 to 40 seconds"
+            let (ln, lu) = low.split_once(' ').unwrap_or((&low, ""));
+            let (_, hu) = high.split_once(' ').unwrap_or((&high, ""));
+            if lu.trim_end_matches('s') == hu.trim_end_matches('s') && ln.parse::<u64>().is_ok() {
+                format!("{ln} to {high}")
+            } else {
+                format!("{low} to {high}")
+            }
+        }
+        _ => format!("about {low}"),
+    }
+}
+
 /// A calendar date (UTC) from seconds since 1970: "2026-12-09".
 pub fn date(unix: i64) -> String {
     // days-to-civil, Howard Hinnant's algorithm
@@ -186,6 +204,16 @@ mod tests {
         let m = middle_ellipsis("a-very-long-file-name-indeed.txt", 15);
         assert_eq!(m.chars().count(), 15);
         assert!(m.starts_with("a-very-") && m.ends_with(".txt") && m.contains('…'), "{m}");
+    }
+
+    #[test]
+    fn ranges() {
+        assert_eq!(duration_range(22.0, None), "about 20 seconds");
+        assert_eq!(duration_range(22.0, Some(44.0)), "20 to 45 seconds");
+        assert_eq!(duration_range(40.0, Some(80.0)), "40 seconds to 1 minute");
+        assert_eq!(duration_range(240.0, Some(360.0)), "4 to 6 minutes");
+        assert_eq!(duration_range(2.0, Some(4.0)), "about a few seconds");
+        assert_eq!(duration_range(240.0, Some(250.0)), "about 4 minutes");
     }
 
     #[test]

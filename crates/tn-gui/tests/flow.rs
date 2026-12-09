@@ -94,10 +94,11 @@ fn folder_and_file_go_into_one_archive_and_come_back() {
     click(&mut rig, "Compress");
     let Dialog::Confirm(plan) = rig.app().dialog.clone() else { panic!() };
     assert!(plan.is_together(), "several items go into one file by default");
+    assert!(plan.mostly_packed(), "50 KB of the 60 KB are a photo: the window says it will not shrink");
     click(&mut rig, "Start");
     rig.until("archived", |app| !app.queue.has_active());
-    let archive = rig.dir.join("in/in.tnc");
-    assert!(archive.exists(), "named after the folder the items are in");
+    let archive = rig.dir.join("in/Letters and 1 more.tnc");
+    assert!(archive.exists(), "named after the first item");
     assert_eq!(rig.app().queue.jobs.len(), 1);
     assert!(rig.app().files.iter().take(2).all(|f| matches!(f.status, FileStatus::Done(_))));
 
@@ -111,8 +112,8 @@ fn folder_and_file_go_into_one_archive_and_come_back() {
     click(&mut rig, "Start");
     rig.until("extracted", |app| !app.queue.has_active());
     assert!(matches!(rig.app().queue.jobs.last().unwrap().state, JobState::Done(_)), "{:?}", rig.app().queue.jobs.last().unwrap().state);
-    for f in ["in/Letters/a.txt", "in/Letters/2019/b.txt", "in/photo.jpg"] {
-        assert!(out.join(f).exists(), "{f}");
+    for f in ["Letters/a.txt", "Letters/2019/b.txt", "photo.jpg"] {
+        assert!(out.join("Letters and 1 more").join(f).exists(), "{f}");
     }
 
     // one file each instead

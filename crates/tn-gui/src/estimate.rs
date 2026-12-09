@@ -232,11 +232,59 @@ impl Load {
 
 /// Extraction speed on text for a file with `streams` streams.
 pub fn extract_bps(cal: &Calibration, streams: u64, gpu: bool) -> f64 {
+    // best: what a job with this many streams (or the nearest count) really did on this device
+    let near = cal.extract_points.iter().min_by(|a, b| stream_distance(a.0, streams).total_cmp(&stream_distance(b.0, streams)));
+    if let Some(&(n, bps)) = near {
+        return bps * extract_factor(streams, gpu) / extract_factor(n, gpu);
+    }
     match cal.extract_bps {
         // measured with REFERENCE_STREAMS: scale to this file's stream count
         Some(measured) => measured * extract_factor(streams, gpu) / extract_factor(REFERENCE_STREAMS, gpu),
         None => cal.compress_bps * extract_factor(streams, gpu),
     }
+}
+
+fn stream_distance(a: u64, b: u64) -> f64 {
+    ((a.max(1) as f64).ln() - (b.max(1) as f64).ln()).abs()
+}
+
+/// Whether the extraction speed for `streams` streams has been seen on this device (same
+/// count, or within a factor of 1.5).
+pub fn extract_is_learned(cal: &Calibration, streams: u64) -> bool {
+    cal.extract_points.iter().any(|p| stream_distance(p.0, streams) <= 1.5f64.ln())
+}
+
+/// Remember how fast an extraction (or the double-check after compressing) really was.
+pub fn learn_extract(cal: &mut Calibration, text_bytes: u64, secs: f64, streams: u64) {
+    if text_bytes < 1_000 || secs < 1.0 {
+        return;
+    }
+    let bps = text_bytes as f64 / secs;
+    match cal.extract_points.iter_mut().find(|p| p.0 == streams) {
+        Some(p) => p.1 = 0.5 * p.1 + 0.5 * bps,
+        None => {
+            cal.extract_points.push((streams, bps));
+            cal.extract_points.sort_by_key(|p| p.0);
+        }
+    }
+}
+
+/// How far the real time may be above the estimate: 1.0 = trust it. Small inputs and
+/// extraction at a stream count this device has not done yet are the uncertain cases
+/// (measured: a 3 KB file took 1.8x its first estimate).
+pub fn uncertainty(files: &[Load], cal: &Calibration, decodes: bool) -> f64 {
+    let text: f64 = files.iter().map(|f| f.text_bytes()).sum();
+    if text <= 0.0 {
+        return 1.0;
+    }
+    let mut up: f64 = 1.0;
+    if text < 64_000.0 {
+        up = 1.5;
+    }
+    if decodes && files.iter().any(|f| f.text_bytes() > 0.0 && !extract_is_learned(cal, f.streams)) {
+        up = 2.0;
+    }
+    up
 }
 
 /// Seconds to compress `files` one after another (the model is loaded once).
@@ -285,6 +333,45 @@ pub fn learn(cal: &mut Calibration, compress: bool, text_bytes: u64, work_secs: 
     }
 }
 
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    fn cal() -> Calibration {
+        Calibration { device_key: "k".into(), device_label: "CPU".into(), compress_bps: 632.0, extract_bps: None, extract_points: Vec::new(), tokens_per_sec: 175.0, setup_secs: 2.5, measured_unix: 0, app_version: String::new() }
+    }
+
+    #[test]
+    fn a_real_extraction_teaches_the_speed_at_its_stream_count() {
+        // the measured case: 3072 bytes in one stream took 40.6 s where the table promised 19.8 s
+        let mut c = cal();
+        let tiny = [Load { bytes: 3072, text_fraction: 1.0, streams: 1 }];
+        let first = extract_secs(&tiny, &c, false);
+        assert!((first - 22.3).abs() < 0.5, "{first}");
+        assert_eq!(uncertainty(&tiny, &c, true), 2.0, "never extracted with 1 stream here: say so");
+        learn_extract(&mut c, 3072, 40.6, 1);
+        let second = extract_secs(&tiny, &c, false);
+        assert!((second - 43.1).abs() < 0.5, "{second}");
+        assert_eq!(uncertainty(&tiny, &c, true), 1.5, "learned, but still a small file");
+        // other stream counts are scaled from the nearest one seen
+        assert!(extract_bps(&c, 8, false) > 3.0 * extract_bps(&c, 1, false));
+        assert!(!extract_is_learned(&c, 8));
+        // a large text at a learned count is trusted
+        learn_extract(&mut c, 500_000, 800.0, 32);
+        let big = [Load { bytes: 2_000_000, text_fraction: 1.0, streams: 32 }];
+        assert_eq!(uncertainty(&big, &c, true), 1.0);
+        assert_eq!(uncertainty(&[Load { bytes: 2_000_000, text_fraction: 0.0, streams: 1 }], &c, true), 1.0, "no text, no doubt");
+    }
+
+    #[test]
+    fn too_short_runs_teach_nothing() {
+        let mut c = cal();
+        learn_extract(&mut c, 500, 30.0, 1);
+        learn_extract(&mut c, 50_000, 0.4, 32);
+        assert!(c.extract_points.is_empty());
+    }
+}
+
 /// The plain-words comparison shown before a job starts.
 pub fn speed_sentence(cal: &Calibration) -> String {
     let per_mb = 1.0e6 / cal.compress_bps.max(1.0);
@@ -301,7 +388,7 @@ mod tests {
     use super::*;
 
     fn cal(compress_bps: f64) -> Calibration {
-        Calibration { device_key: "k".into(), device_label: "Test GPU — Vulkan".into(), compress_bps, extract_bps: None, tokens_per_sec: compress_bps / BYTES_PER_TOKEN, setup_secs: 4.0, measured_unix: 0, app_version: "t".into() }
+        Calibration { device_key: "k".into(), device_label: "Test GPU — Vulkan".into(), compress_bps, extract_bps: None, extract_points: Vec::new(), tokens_per_sec: compress_bps / BYTES_PER_TOKEN, setup_secs: 4.0, measured_unix: 0, app_version: "t".into() }
     }
 
     fn s(t: f64, done: u64) -> Sample {

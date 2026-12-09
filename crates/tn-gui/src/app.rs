@@ -28,6 +28,8 @@ pub struct PlanItem {
     pub archive: bool,
     /// files inside
     pub files: u64,
+    /// bytes that are already compressed (photos, videos, zip files): they will not shrink
+    pub packed_bytes: u64,
     /// bytes of the original (extract: read from the `.tnc` file)
     pub bytes: u64,
     pub text_fraction: f32,
@@ -42,7 +44,9 @@ pub struct PlanItem {
 pub enum PlanEstimate {
     /// the device's speed is being measured right now
     Measuring,
-    Known { secs: f64, calibration: Calibration },
+    /// `upto`: when the estimate is uncertain (small input, first extraction on this
+    /// device), the time it may take at most; shown as a range
+    Known { secs: f64, upto: Option<f64>, calibration: Calibration },
     /// no estimate possible; the text says why
     Unknown(String),
 }
@@ -76,6 +80,14 @@ impl Plan {
     }
     pub fn files(&self) -> u64 {
         self.runnable().map(|i| i.files).sum()
+    }
+    /// Bytes of already-compressed data in a compression plan.
+    pub fn packed_bytes(&self) -> u64 {
+        self.runnable().map(|i| i.packed_bytes.min(i.bytes)).sum()
+    }
+    /// Most of what is about to be compressed cannot get noticeably smaller.
+    pub fn mostly_packed(&self) -> bool {
+        self.op == Op::Compress && self.total_bytes() > 0 && self.packed_bytes() * 2 > self.total_bytes()
     }
     pub fn runnable(&self) -> impl Iterator<Item = &PlanItem> {
         self.items.iter().filter(|i| i.problem.is_none())
@@ -140,6 +152,8 @@ pub struct App {
     store: ConfigStore,
     worker: Worker,
     pub picker: Option<Box<dyn Picker>>,
+    /// folders shown under another name (screenshots and demos: a scratch folder as "Documents")
+    pub path_alias: Vec<(PathBuf, String)>,
     pub gpu_stats: Box<dyn SystemGpuStats>,
     /// the last system-wide reading for the device in use (None: not available)
     pub gpu_sample: Option<SystemGpuSample>,
@@ -176,6 +190,7 @@ impl App {
             store,
             worker,
             picker: None,
+            path_alias: Vec::new(),
             gpu_stats: Box::new(NoSystemGpuStats),
             gpu_sample: None,
             files: Vec::new(),
@@ -258,6 +273,16 @@ impl App {
             OutputChoice::SameFolder => None,
             OutputChoice::Folder(p) => Some(p),
         }
+    }
+
+    /// A path as the windows show it (see `path_alias`).
+    pub fn show_path(&self, path: &Path) -> String {
+        for (prefix, shown) in &self.path_alias {
+            if let Ok(rest) = path.strip_prefix(prefix) {
+                return if rest.as_os_str().is_empty() { shown.clone() } else { Path::new(shown).join(rest).to_string_lossy().to_string() };
+            }
+        }
+        path.to_string_lossy().to_string()
     }
 
     pub fn file(&self, id: u64) -> Option<&FileEntry> {
@@ -434,6 +459,7 @@ impl App {
                 extract_into: None,
                 archive: f.kind == FileKind::Folder,
                 files: f.files,
+                packed_bytes: if op == Op::Compress { f.packed_bytes } else { 0 },
                 bytes: f.size,
                 text_fraction: f.text_fraction,
                 streams: estimate::expected_streams((f.size as f64 * f.text_fraction as f64) as u64, streams),
@@ -521,12 +547,12 @@ impl App {
         };
         if plan.text_bytes() == 0 {
             // no language model involved: quick, whatever the device
-            let cal = Calibration { device_key: dev.key(), device_label: dev.label(), compress_bps: 1.0, extract_bps: None, tokens_per_sec: 0.0, setup_secs: 0.0, measured_unix: 0, app_version: String::new() };
+            let cal = Calibration { device_key: dev.key(), device_label: dev.label(), compress_bps: 1.0, extract_bps: None, extract_points: Vec::new(), tokens_per_sec: 0.0, setup_secs: 0.0, measured_unix: 0, app_version: String::new() };
             let secs = match plan.op {
                 Op::Compress => estimate::compress_secs(&plan.loads(), &cal, false, dev.kind.is_gpu()),
                 Op::Extract => estimate::extract_secs(&plan.loads(), &cal, dev.kind.is_gpu()),
             };
-            plan.estimate = PlanEstimate::Known { secs, calibration: cal };
+            plan.estimate = PlanEstimate::Known { secs, upto: None, calibration: cal };
             return;
         }
         match self.config.speed_for(&dev.key(), crate::config::unix_now()).cloned() {
@@ -536,7 +562,8 @@ impl App {
                     Op::Compress => estimate::compress_secs(&plan.loads(), &cal, plan.verify, gpu),
                     Op::Extract => estimate::extract_secs(&plan.loads(), &cal, gpu),
                 };
-                plan.estimate = PlanEstimate::Known { secs, calibration: cal };
+                let up = estimate::uncertainty(&plan.loads(), &cal, plan.op == Op::Extract || plan.verify);
+                plan.estimate = PlanEstimate::Known { secs, upto: (up > 1.0).then_some(secs * up), calibration: cal };
             }
             None if self.queue.has_active() => {
                 plan.estimate = PlanEstimate::Unknown("The speed of this device has not been measured yet, and it is busy right now. The time will show once the job is running.".to_string());
@@ -825,7 +852,8 @@ impl App {
                     Op::Compress => estimate::compress_secs(&plan.loads(), &cal, plan.verify, gpu),
                     Op::Extract => estimate::extract_secs(&plan.loads(), &cal, gpu),
                 };
-                plan.estimate = PlanEstimate::Known { secs, calibration: cal };
+                let up = estimate::uncertainty(&plan.loads(), &cal, plan.op == Op::Extract || plan.verify);
+                plan.estimate = PlanEstimate::Known { secs, upto: (up > 1.0).then_some(secs * up), calibration: cal };
             }
             None => plan.estimate = PlanEstimate::Unknown("The speed of this device could not be measured.".to_string()),
         }
@@ -846,7 +874,7 @@ impl App {
                 device_key: key.clone(),
                 device_label: dev.label(),
                 compress_bps,
-                extract_bps: None,
+                extract_bps: None, extract_points: Vec::new(),
                 tokens_per_sec: s.tokens as f64 / s.work_secs,
                 setup_secs: s.setup_secs,
                 measured_unix: crate::config::unix_now(),
@@ -857,6 +885,11 @@ impl App {
             // the model is still loaded for the second job of a run: only a real load teaches the loading time
             let setup = if s.setup_secs > 1.0 { s.setup_secs } else { 0.0 };
             estimate::learn(cal, op == Op::Compress, s.text_bytes, s.work_secs, setup, s.streams as u64, dev.kind.is_gpu());
+            // extracting, and the double-check after compressing, show the real decode speed
+            match op {
+                Op::Extract => estimate::learn_extract(cal, s.text_bytes, s.work_secs, s.streams as u64),
+                Op::Compress => estimate::learn_extract(cal, s.text_bytes, s.verify_secs, s.streams as u64),
+            }
             cal.measured_unix = crate::config::unix_now();
             cal.app_version = crate::APP_VERSION.to_string();
         }

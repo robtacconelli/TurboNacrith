@@ -24,9 +24,16 @@ pub struct Rig {
 
 impl Rig {
     pub fn new(name: &str, dark: bool, opts: MockOptions) -> Rig {
-        let dir = temp_dir(name);
+        // the files live in ".../Documents", shown in the window as a home folder
+        let base = temp_dir(name);
+        let dir = base.join("Documents");
+        std::fs::create_dir_all(&dir).unwrap();
         let (backend, mock) = MockBackend::new(opts);
         let mut app = App::new(move || -> Box<dyn CodecBackend> { Box::new(backend) }, ConfigStore::in_memory());
+        app.path_alias.push((base, "/home/anna".to_string()));
+        if let Some(model) = std::env::var_os("TURBONACRITH_MODEL_DIR") {
+            app.path_alias.push((PathBuf::from(model), "/home/anna/.cache/turbonacrith/smollm2-135m".to_string()));
+        }
         app.config.theme = if dark { ThemeChoice::Dark } else { ThemeChoice::Light };
         let mut gui = Gui::new(app);
         gui.manual_clock = true;
@@ -43,7 +50,7 @@ impl Rig {
     /// The device's speed is already known (as after the first run): 6 KB/s.
     pub fn with_known_speed(mut self) -> Rig {
         let dev = self.app().current_device().cloned().expect("a device");
-        self.app().config.set_speed(Calibration { device_key: dev.key(), device_label: dev.label(), compress_bps: 6000.0, extract_bps: None, tokens_per_sec: 1654.0, setup_secs: 3.0, measured_unix: tn_gui::config::unix_now(), app_version: tn_gui::APP_VERSION.to_string() });
+        self.app().config.set_speed(Calibration { device_key: dev.key(), device_label: dev.label(), compress_bps: 6000.0, extract_bps: None, extract_points: Vec::new(), tokens_per_sec: 1654.0, setup_secs: 3.0, measured_unix: tn_gui::config::unix_now(), app_version: tn_gui::APP_VERSION.to_string() });
         self
     }
 

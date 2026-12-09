@@ -81,12 +81,12 @@ pub fn output_row(app: &mut App, ui: &mut Ui) {
             OutputChoice::SameFolder => None,
         };
         let label = match &folder {
-            Some(p) => format!("In: {}", fmt::middle_ellipsis(&p.to_string_lossy(), 46)),
+            Some(p) => format!("In: {}", fmt::middle_ellipsis(&app.show_path(p), 46)),
             None => "In one folder…".to_string(),
         };
         let r = ui.radio(folder.is_some(), label);
         let r = match &folder {
-            Some(p) => r.on_hover_text(p.to_string_lossy()),
+            Some(p) => r.on_hover_text(app.show_path(p)),
             None => r.on_hover_text("Put every result into one folder that you choose."),
         };
         if r.clicked() || (folder.is_some() && ui.small_button("Change…").clicked()) {
@@ -158,7 +158,7 @@ pub fn file_list(app: &mut App, ui: &mut Ui) {
                     row.col(|ui| {
                         ui.add_space(6.0);
                         let r = ui.add(Label::new(&f.name).truncate().sense(Sense::click()));
-                        name_resp = Some(r.on_hover_text(f.path.to_string_lossy()));
+                        name_resp = Some(r.on_hover_text(app.show_path(&f.path)));
                     });
                     row.col(|ui| {
                         ui.add_space(6.0);
@@ -173,6 +173,7 @@ pub fn file_list(app: &mut App, ui: &mut Ui) {
                         let text = RichText::new(f.method());
                         let text = if f.kind == FileKind::Tnc || f.kind == FileKind::Empty { text.weak() } else { text };
                         let detail = match f.kind {
+                            FileKind::Binary if f.packed_bytes > 0 => "This kind of file (photo, video, music, zip...) is already compressed. It is stored safely, but it will not get noticeably smaller - no program can do that.".to_string(),
                             FileKind::Mixed | FileKind::Folder => format!("{}\nAbout {:.0}% of it is text.", f.kind.method_technical(), f.text_fraction * 100.0),
                             k => k.method_technical().to_string(),
                         };
@@ -283,7 +284,10 @@ pub fn jobs_panel(app: &mut App, ui: &mut Ui) {
         });
         for i in order {
             let j = &app.queue.jobs[i];
-            match job_card(ui, j, now, details) {
+            match job_card(ui, j, now, details, &app.show_path(match &j.state {
+                JobState::Done(s) => &s.output,
+                _ => &j.spec.result,
+            })) {
                 CardAction::Cancel => cancel = Some(j.id),
                 CardAction::ShowError => {
                     if let JobState::Failed(e) = &j.state {
@@ -314,7 +318,7 @@ enum CardAction {
     ShowError,
 }
 
-fn job_card(ui: &mut Ui, j: &Job, now: f64, details: bool) -> CardAction {
+fn job_card(ui: &mut Ui, j: &Job, now: f64, details: bool, output: &str) -> CardAction {
     let mut action = CardAction::None;
     let p = pal(ui);
     let frame = Frame::new().fill(ui.visuals().faint_bg_color).stroke(Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(12, 8));
@@ -328,7 +332,7 @@ fn job_card(ui: &mut Ui, j: &Job, now: f64, details: bool) -> CardAction {
         };
         ui.horizontal(|ui| {
             ui.label(RichText::new(verb).weak());
-            ui.add(Label::new(RichText::new(&j.name).strong()).truncate()).on_hover_text(j.spec.inputs.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>().join("\n"));
+            ui.add(Label::new(RichText::new(&j.name).strong()).truncate()).on_hover_text(j.spec.inputs.iter().filter_map(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>().join("\n"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| match &j.state {
                 JobState::Running | JobState::Waiting => {
                     let stopping = j.is_stopping();
@@ -357,7 +361,7 @@ fn job_card(ui: &mut Ui, j: &Job, now: f64, details: bool) -> CardAction {
                 ui.label(j.phase_text());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(if j.spec.op == Op::Extract && s.archive { "Saved in" } else { "Saved as" }).weak());
-                    ui.add(Label::new(s.output.to_string_lossy()).truncate()).on_hover_text(s.output.to_string_lossy());
+                    ui.add(Label::new(output).truncate()).on_hover_text(output);
                 });
                 if !s.skipped.is_empty() {
                     ui.label(RichText::new(format!("{} left out (special files or names that cannot be stored)", crate::jobs::files_words(s.skipped.len() as u64))).color(p.warn)).on_hover_text(s.skipped.join("\n"));
@@ -558,9 +562,9 @@ fn device_body(app: &mut App, ui: &mut Ui) {
         if is_gpu {
             let mem = if s.device_mem_bytes > 0 { format!("about {}", fmt::size(s.device_mem_bytes)) } else { "—".to_string() };
             kv(ui, "Graphics memory used", mem, "Memory on the graphics card held by TurboNacrith's own buffers (an estimate; other programs are not counted).");
-            match app.gpu_sample.and_then(|g| g.utilisation_percent) {
-                Some(u) => kv(ui, "Whole card busy", format!("{u:.0}%"), "How busy the graphics card is overall, all programs together."),
-                None => kv(ui, "Whole card busy", RichText::new("not available").weak(), "The system does not tell this app how busy the whole graphics card is. The figures above are measured by the app itself."),
+            // only when the system offers the figure (no provider is built in yet)
+            if let Some(u) = app.gpu_sample.and_then(|g| g.utilisation_percent) {
+                kv(ui, "Whole card busy", format!("{u:.0}%"), "How busy the graphics card is overall, all programs together.");
             }
         }
         ui.add_space(6.0);

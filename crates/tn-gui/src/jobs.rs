@@ -122,8 +122,11 @@ pub fn files_words(n: u64) -> String {
 pub fn done_status(op: Op, s: &JobSummary) -> String {
     let name = s.output.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     match op {
-        Op::Compress => format!("Done — now {} of the size", fmt::percent(s.compressed_bytes, s.original_bytes)),
-        Op::Extract => format!("Done — extracted as {name}"),
+        Op::Compress => format!("Done — {} of the size", fmt::percent(s.compressed_bytes, s.original_bytes)),
+        Op::Extract => {
+            let _ = name;
+            "Done — extracted".to_string()
+        },
     }
 }
 
@@ -376,7 +379,7 @@ mod tests {
     fn summaries_in_plain_words() {
         let s = JobSummary { output: "/x/alice29.txt.tnc".into(), original_bytes: 152_089, compressed_bytes: 17_600, setup_secs: 5.0, work_secs: 21.0, ..Default::default() };
         assert_eq!(done_text(Op::Compress, &s), "Compressed to 12% of its size (from 152.1 KB to 17.6 KB) in 0:26");
-        assert_eq!(done_status(Op::Compress, &s), "Done — now 12% of the size");
+        assert_eq!(done_status(Op::Compress, &s), "Done — 12% of the size");
         let x = JobSummary { output: "/x/alice29.txt".into(), original_bytes: 152_089, compressed_bytes: 17_600, work_secs: 30.0, verified: true, ..Default::default() };
         assert_eq!(done_text(Op::Extract, &x), "Extracted 152.1 KB in 0:30 — verified, identical to the original");
         let mut q = queue3();

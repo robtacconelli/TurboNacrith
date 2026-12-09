@@ -286,7 +286,7 @@ impl RealBackend {
             device_key: dev.key(),
             device_label: dev.label(),
             compress_bps: tokens_per_sec * BYTES_PER_TOKEN,
-            extract_bps: None,
+            extract_bps: None, extract_points: Vec::new(),
             tokens_per_sec,
             // a provider that was already warm says nothing about the loading time
             setup_secs: if fresh { s.load_ns as f64 * 1e-9 } else { DEFAULT_SETUP_SECS },
