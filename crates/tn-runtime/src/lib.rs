@@ -38,9 +38,11 @@
 
 pub mod model_store;
 pub mod provider;
+pub mod speed;
 
 pub use model_store::{Hooks, ModelError};
 pub use provider::{EngineInfo, LocalProvider};
+pub use speed::{benchmark, Speed};
 pub use tn_gpu::GpuError;
 /// The codec library (pipeline, container, progress).
 pub use tn_codec as codec;
@@ -63,7 +65,9 @@ pub enum DeviceKind {
 /// One selectable device.
 #[derive(Clone, Debug)]
 pub struct DeviceInfo {
-    /// pass this to `LocalProvider::new` / `--device`
+    /// Pass this to `LocalProvider::new` / `--device`: `auto`, `cpu`, `gpu:<adapter name>`, or
+    /// `gpu#<n>` (the n-th adapter of this list) when the name alone would be ambiguous.
+    /// A `gpu#<n>` id is only valid while the machine's adapter list does not change.
     pub id: String,
     /// name to show
     pub name: String,
@@ -83,7 +87,8 @@ pub fn devices() -> Vec<DeviceInfo> {
         DeviceInfo { id: "auto".into(), name: "Automatic".into(), backend: String::new(), kind: DeviceKind::Auto, detail: "first GPU, else CPU".into() },
         DeviceInfo { id: "cpu".into(), name: "CPU".into(), backend: "CPU".into(), kind: DeviceKind::Cpu, detail: format!("{kernel} kernels, {threads} threads") },
     ];
-    for a in tn_gpu::adapter_infos() {
+    let adapters = tn_gpu::adapter_infos();
+    for (i, a) in adapters.iter().enumerate() {
         let kind = match a.device_type {
             wgpu::DeviceType::DiscreteGpu => DeviceKind::DiscreteGpu,
             wgpu::DeviceType::IntegratedGpu => DeviceKind::IntegratedGpu,
@@ -91,7 +96,11 @@ pub fn devices() -> Vec<DeviceInfo> {
             wgpu::DeviceType::Cpu => DeviceKind::Software,
             wgpu::DeviceType::Other => DeviceKind::Other,
         };
-        out.push(DeviceInfo { id: format!("gpu:{}", a.name), name: a.name.clone(), backend: format!("{:?}", a.backend), kind, detail: format!("{} {}", a.driver, a.driver_info).trim().to_string() });
+        // `gpu:<name>` survives a change of the adapter list; it cannot tell apart one card
+        // listed under two APIs, two equal cards, or a name with ':' in it: those get `gpu#<n>`
+        let unique = !a.name.contains(':') && !a.name.is_empty() && adapters.iter().filter(|b| b.name.to_lowercase().contains(&a.name.to_lowercase())).count() == 1;
+        let id = if unique { format!("gpu:{}", a.name) } else { format!("gpu#{i}") };
+        out.push(DeviceInfo { id, name: a.name.clone(), backend: format!("{:?}", a.backend), kind, detail: format!("{} {}", a.driver, a.driver_info).trim().to_string() });
     }
     out
 }

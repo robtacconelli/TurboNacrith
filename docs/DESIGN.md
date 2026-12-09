@@ -70,16 +70,22 @@ Library API for front ends (see the crate docs of `tn-runtime` for a complete ex
 - Errors are `anyhow::Error` carrying typed values; never match message text. `tn_runtime::error_kind(&err)` returns
   `Cancelled`, `Codec(&CodecError)` (output exists, unsafe archive entry, duplicate input, archive / single-file mix-up,
   entry checksum), `Format(&FormatError)` (not a `.tnc`, unsupported version, truncated, corrupt), `Model(&ModelError)`
-  (unknown, missing, mismatch, download), `Gpu(&GpuError)` (out of memory, device lost, device error), `Io`, `Other`.
+  (unknown, missing, mismatch, download), `Gpu(&GpuError)` (out of memory, device lost, device error, no such adapter), `Io`, `Other`.
   Messages are neutral; the CLI adds its own hints (`--force`, `tn model download`).
 - GPU failures are errors, not panics: `tn_gpu::Gpu` installs wgpu's uncaptured-error and device-lost callbacks and every
   later call on that device returns the recorded `GpuError`. When an engine does not fit in device memory,
   `LocalProvider` halves the number of streams stepped together until it does (decoding then runs in several groups);
   only if one stream does not fit is `GpuError::OutOfMemory` returned. The provider stays usable after an error.
 - `tn_runtime::devices()`: `auto`, the CPU and every wgpu adapter with name, backend and kind; pass a `DeviceInfo::id`
-  to `LocalProvider::new` / `with_hooks`. `Hooks` routes messages and model-download progress to the application;
+  to `LocalProvider::new` / `with_hooks`. Ids are `gpu:<adapter name>`, or `gpu#<n>` (position in the list) when a name
+  alone is ambiguous (one card listed under two APIs, two equal cards). `Hooks` routes messages and model-download progress to the application;
   `LocalProvider::set_progress` points the download at the `Progress` of the next run. `LocalProvider` is `Send` (build
-  it anywhere, use it from one thread at a time); `last_engine()` tells what `auto` chose and the real batch limits.
+  it anywhere, use it from one thread at a time); `last_engine()` tells what `auto` chose, the real batch limits and the
+  device memory the engine's buffers take.
+- `tn_runtime::benchmark(&mut provider, &progress)` (`tn devices --speed`): compression rate and decoding step time at
+  1, 8 and 32 streams, at the start of a stream and with the attention window full, measured in about a second on a
+  GPU and several seconds on a CPU; `Speed::decode_secs(streams, longest_stream_tokens)` turns it into an estimate
+  for a block.
 - `tn_runtime::model_store::{status, install}`: is the model installed, how many bytes a download would fetch, fetch it.
 - `tn_codec::RECOMMENDED_STREAMS` (32, the default upper bound of streams per block) with the measurement behind it in
   its documentation; `pipeline::stream_count` is the rule the encoder applies (one stream per 4096 tokens up to the bound).

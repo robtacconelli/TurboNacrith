@@ -73,6 +73,8 @@ pub enum GpuError {
     DeviceLost(String),
     /// any other error raised by the device (a validation or internal error: a bug)
     Device(String),
+    /// no adapter of this machine matches the requested name or index
+    NoAdapter(String),
 }
 
 impl std::fmt::Display for GpuError {
@@ -81,6 +83,8 @@ impl std::fmt::Display for GpuError {
             GpuError::OutOfMemory => write!(f, "the GPU ran out of memory"),
             GpuError::DeviceLost(why) => write!(f, "the GPU device was lost ({why})"),
             GpuError::Device(what) => write!(f, "GPU device error: {what}"),
+            GpuError::NoAdapter(which) if which.is_empty() => write!(f, "no GPU adapter found"),
+            GpuError::NoAdapter(which) => write!(f, "no adapter matching '{which}'"),
         }
     }
 }
@@ -92,6 +96,8 @@ type Fault = Arc<std::sync::Mutex<Option<GpuError>>>;
 pub struct Gpu {
     /// first device error seen by the uncaptured-error or device-lost callbacks
     fault: Fault,
+    /// bytes of all buffers created through `buf` / `buf_init`
+    allocated: std::sync::atomic::AtomicU64,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub info: wgpu::AdapterInfo,
@@ -101,20 +107,27 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    /// Pick the first adapter whose name contains `filter` (case-insensitive); with an empty
-    /// filter, prefer a real GPU over a CPU implementation.
+    /// Pick the first adapter whose name contains `filter` (case-insensitive), or the n-th
+    /// enumerated adapter for a filter `#n`; with an empty filter, prefer a real GPU over a
+    /// CPU implementation.
     pub fn new(filter: &str, force_manual_dot: bool) -> Result<Gpu> {
         let inst = instance();
         let ads = pollster::block_on(inst.enumerate_adapters(wgpu::Backends::PRIMARY));
         let f = filter.to_lowercase();
-        let mut cands: Vec<wgpu::Adapter> = ads.into_iter().filter(|a| a.get_info().name.to_lowercase().contains(&f)).collect();
+        // `#n`: the n-th adapter of the enumeration (`adapter_infos` order), for machines where
+        // one card is listed under two APIs or two cards share a name
+        let mut cands: Vec<wgpu::Adapter> = match f.strip_prefix('#').map(|n| n.parse::<usize>()) {
+            Some(Ok(n)) => ads.into_iter().nth(n).into_iter().collect(),
+            Some(Err(_)) => Vec::new(),
+            None => ads.into_iter().filter(|a| a.get_info().name.to_lowercase().contains(&f)).collect(),
+        };
         cands.sort_by_key(|a| match a.get_info().device_type {
             wgpu::DeviceType::DiscreteGpu => 0,
             wgpu::DeviceType::IntegratedGpu => 1,
             wgpu::DeviceType::Cpu => 3,
             _ => 2,
         });
-        let adapter = cands.into_iter().next().ok_or_else(|| anyhow!("no adapter matching '{filter}'"))?;
+        let adapter = cands.into_iter().next().ok_or_else(|| GpuError::NoAdapter(filter.to_string()))?;
         let info = adapter.get_info();
         let limits = adapter.limits();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -146,7 +159,13 @@ impl Gpu {
                 *slot.lock().unwrap() = Some(GpuError::DeviceLost(why));
             }
         });
-        Ok(Gpu { fault, device, queue, info, native_dot, limits })
+        Ok(Gpu { fault, allocated: Default::default(), device, queue, info, native_dot, limits })
+    }
+
+    /// Bytes of the long-lived buffers created on this device (weights, key/value cache,
+    /// activations); the short-lived staging buffers of read-backs are not counted.
+    pub fn allocated_bytes(&self) -> u64 {
+        self.allocated.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `Err(GpuError)` once the device reported an error (see [`GpuError`]).
@@ -170,6 +189,7 @@ impl Gpu {
         // allocation failure is recorded by the uncaptured-error handler and reported by `check`.
         let align = wgpu::COPY_BUFFER_ALIGNMENT - 1;
         let size = ((bytes.len() as u64 + align) & !align).max(wgpu::COPY_BUFFER_ALIGNMENT);
+        self.allocated.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: true });
         match buffer.get_mapped_range_mut(..) {
             Ok(mut map) => map.slice(..bytes.len()).copy_from_slice(bytes),
@@ -182,6 +202,9 @@ impl Gpu {
     }
 
     pub fn buf(&self, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        if label != "staging" {
+            self.allocated.fetch_add(size.max(16), std::sync::atomic::Ordering::Relaxed);
+        }
         self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size.max(16), usage, mapped_at_creation: false })
     }
 

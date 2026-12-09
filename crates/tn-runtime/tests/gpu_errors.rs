@@ -62,7 +62,9 @@ fn gpu_out_of_memory_is_an_error_and_the_provider_falls_back() {
         Ok(mut e) => {
             eprintln!("provider engine: {} sequences instead of 64", e.max_seqs);
             assert!(e.max_seqs < 64);
-            assert_eq!(prov.last_engine().unwrap().max_seqs, e.max_seqs);
+            let info = prov.last_engine().unwrap().clone();
+            eprintln!("provider engine: {} MB of device memory", info.device_bytes >> 20);
+            assert!(info.max_seqs == e.max_seqs && info.is_gpu && info.device_bytes > 100 << 20);
             let mut out = [tn_model::ints::CdfAnswer { token: 0, lo: 0, hi: 0 }];
             e.backend.forward_cdf(&[Row { seq: 0, pos: 0, token: 0 }], &[tn_model::ints::CdfQuery::Encode(1)], &mut out).unwrap();
             assert!(out[0].hi > out[0].lo);
