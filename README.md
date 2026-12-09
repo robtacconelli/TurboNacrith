@@ -9,9 +9,9 @@ That property is what an arithmetic-coding compressor needs so that a file made 
 The compressor (`tn-codec`) codes text with the model alone (no n-gram, mixer or skip) through an integer range coder,
 and stores what is not text with Brotli. A `.tnc` file is byte-identical whichever backend wrote it.
 
-- Design and determinism rules: [docs/DESIGN.md](docs/DESIGN.md)
+- Design, determinism rules and the library API for front ends (`tn-runtime`, `tn-codec`): [docs/DESIGN.md](docs/DESIGN.md)
 - Integer scheme: `numerics-1-draft`, the study's scheme in [docs/NUMERICS.md](docs/NUMERICS.md) (W8A16 GEMMs, int8 or int16 attention) with the operation order pinned in its last section. It is not frozen.
-- File format draft v0 revision 2 (not frozen): [docs/FORMAT.md](docs/FORMAT.md); range coder: [docs/CODER.md](docs/CODER.md)
+- File format draft v0 revision 3 (not frozen): [docs/FORMAT.md](docs/FORMAT.md); range coder: [docs/CODER.md](docs/CODER.md)
 
 ## Build
 
@@ -32,7 +32,10 @@ are missing there, `tn` says so. Weights are quantized when the model is loaded 
 ```sh
 tn compress book.txt                          # -> book.txt.tnc   (-o FILE, --force, --quiet)
 tn decompress book.txt.tnc                    # -> book.txt       (checks every block and the BLAKE3 of the whole file)
-tn info book.txt.tnc --blocks                 # header, sizes, per-block layout; verifies structure and payload checksums
+tn compress project/                          # a folder (or several inputs with -o) -> project.tnc, a tar-style archive
+tn decompress project.tnc -o somewhere/       # extracts below somewhere/ (default: the current folder)
+tn info book.txt.tnc --blocks                 # header, sizes, per-block layout, archive listing; verifies checksums
+tn devices                                    # values for --device
 tn bench codec alice29.txt --device gpu --decode-device cpu --stream-counts 1,8,32   # sizes, times, cross-backend round trip
 tn golden check tests/golden                  # golden files: decode + re-encode on cpu and every wgpu adapter
 ```
@@ -46,6 +49,10 @@ tn golden check tests/golden                  # golden files: decode + re-encode
 - `--adaptive-head[=K]`: optional per-stream logit bias learned online (NUMERICS.md appendix A). Off by default.
 - Any input round-trips: invalid UTF-8, binary, mixed, empty. Text is coded with the model only where the tokens
   reproduce the bytes exactly; the rest is stored with Brotli or raw.
+- Archives use the same `.tnc` extension (the header says which). The files are coded as one stream, so small text
+  files share model context instead of each paying a cold start; the file table (paths, sizes, times, modes,
+  per-file checksums) is at the end of the file and can be listed without the model. Extraction never writes
+  outside the destination folder and never through a symbolic link.
 - Errors name the place: "truncated file: payload of block 3 (original bytes 12582912..16777216)", "not a .tnc file",
   "unsupported .tnc format version 9", and so on. A failed run leaves no partial output file.
 
@@ -82,7 +89,7 @@ See the end of this file for the measured numbers.
   - att8: 0.92571 bpb;
   - att16: 0.92503 bpb.
   The CPU and NVIDIA logits are identical over all 41,934 positions.
-- Compressor: range coder, `.tnc` container (draft v0 revision 2), multi-stream blocks, model download, CLI.
+- Compressor: range coder, `.tnc` container (draft v0 revision 3) with archives, multi-stream blocks, model download, CLI.
   CPU-made and GPU-made files are byte-identical, and each decodes on the other (alice29 with 1, 8 and 32 streams,
   sample texts, binary and mixed files; lavapipe on small files). Golden files in `tests/golden` decode and re-encode
   identically on cpu, NVIDIA and lavapipe (`cargo test -p tn-cli`).
