@@ -87,6 +87,11 @@ What changed:
 Single-stream decode is latency-bound. Each step is about 360 dependent dispatches of about 10 us each: 12 per layer plus
 the head. WGSL has no grid-wide synchronisation, so the CUDA-style persistent kernel is not possible. Fusing RMSNorm into
 the GEMV prologue (TN_FUSE_MAX) saved the dispatches but cost the same time in redundant work, so it is off by default.
-CPU numbers are unchanged from the first version (315 tok/s prefill, 12.9 ms/token at N=1).
+CPU (Ryzen 7 5700, AVX2), indicative numbers on a busy machine after the CPU pass:
+- prefill: 985 tok/s, up from 315;
+- decode: 8.0 ms/token at N=1, 1.9 at N=8, 1.6 at N=16, 1.5 at N=32 (the best N).
+
+The CPU limits are DRAM bandwidth for N=1 (134 MB of int8 weights per pass) and the scalar per-score attention work
+for batches.
 
 KV cache per stream (window 2048): att8 25.1 MB, att16 48.7 MB.
