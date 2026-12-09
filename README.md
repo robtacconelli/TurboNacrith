@@ -1,15 +1,17 @@
 # turbonacrith-rs
 
-This is the portable successor of the TurboNacrith compression engine, currently at the **prototype** stage.
+This is the portable successor of the TurboNacrith compression engine, currently at the **prototype** stage:
+`tn compress` / `tn decompress` work end to end, and the file format is a draft.
 It runs SmolLM2-135M using only integer arithmetic, on the GPU through wgpu (WGSL compute over Vulkan, Metal or DX12) and on the CPU.
 Every backend produces **bit-identical** next-token logits, and from them the same coded CDF (2^24 counts), whatever the vendor, driver, OS or batch split.
 That property is what an arithmetic-coding compressor needs so that a file made on one machine decodes on any other.
 
-This phase proves feasibility and measures speed. The compressor itself (ensemble + arithmetic coder) is not in this repo yet.
+The compressor (`tn-codec`) codes text with the model alone (no n-gram, mixer or skip) through an integer range coder,
+and stores what is not text with Brotli. A `.tnc` file is byte-identical whichever backend wrote it.
 
 - Design and determinism rules: [docs/DESIGN.md](docs/DESIGN.md)
 - Integer scheme: `numerics-1-draft`, the study's scheme in [docs/NUMERICS.md](docs/NUMERICS.md) (W8A16 GEMMs, int8 or int16 attention) with the operation order pinned in its last section. It is not frozen.
-- File format draft (not frozen): [docs/FORMAT.md](docs/FORMAT.md)
+- File format draft v0 revision 2 (not frozen): [docs/FORMAT.md](docs/FORMAT.md); range coder: [docs/CODER.md](docs/CODER.md)
 
 ## Build
 
@@ -18,9 +20,34 @@ This phase proves feasibility and measures speed. The compressor itself (ensembl
 cargo build --release                    # binary: target/release/tn
 ```
 
-The model folder holds the Hugging Face files `config.json`, `model.safetensors` (BF16) and `tokenizer.json`. The default is
-`/work/basalt-models/smollm2-135m`; override it with `--model DIR` or `TN_MODEL_DIR`.
-Weights are quantized when the model is loaded (about 2 s).
+The model folder holds the Hugging Face files `config.json`, `model.safetensors` (BF16) and `tokenizer.json`.
+It is taken from `--model-dir DIR`, else `$TURBONACRITH_MODEL_DIR` (set by `env.sh` on this machine), else the per-user
+cache directory (`~/.cache/turbonacrith/models/...` on Linux), where the model is downloaded from Hugging Face on first
+use: pinned revision, SHA-256 of every file checked after download and again on every run. `tn model list | path |
+download | verify` shows and manages it. An explicitly given folder is never downloaded into behind your back: if files
+are missing there, `tn` says so. Weights are quantized when the model is loaded (about 2 s).
+
+## Compress
+
+```sh
+tn compress book.txt                          # -> book.txt.tnc   (-o FILE, --force, --quiet)
+tn decompress book.txt.tnc                    # -> book.txt       (checks every block and the BLAKE3 of the whole file)
+tn info book.txt.tnc --blocks                 # header, sizes, per-block layout; verifies structure and payload checksums
+tn bench codec alice29.txt --device gpu --decode-device cpu --stream-counts 1,8,32   # sizes, times, cross-backend round trip
+tn golden check tests/golden                  # golden files: decode + re-encode on cpu and every wgpu adapter
+```
+
+- `--device auto|cpu|gpu|gpu:<adapter name>`: `auto` takes the GPU unless the only adapter is a software rasterizer.
+- `--streams N` (default 32) and `--min-stream-tokens T` (default 4096): a block is split into one stream per T tokens,
+  at most N. Streams are decoded together, so more streams decode faster; each stream start costs about 30 bytes
+  on English text. `--streams 1` gives the smallest file and the slowest decompression.
+- `--block-size` (default 4M): blocks are independent, memory is bounded by the block.
+- `--att16`: the int16 attention variant (slightly better, slower, twice the KV memory). Recorded in the header.
+- `--adaptive-head[=K]`: optional per-stream logit bias learned online (NUMERICS.md appendix A). Off by default.
+- Any input round-trips: invalid UTF-8, binary, mixed, empty. Text is coded with the model only where the tokens
+  reproduce the bytes exactly; the rest is stored with Brotli or raw.
+- Errors name the place: "truncated file: payload of block 3 (original bytes 12582912..16777216)", "not a .tnc file",
+  "unsupported .tnc format version 9", and so on. A failed run leaves no partial output file.
 
 ## Run
 
@@ -55,10 +82,15 @@ See the end of this file for the measured numbers.
   - att8: 0.92571 bpb;
   - att16: 0.92503 bpb.
   The CPU and NVIDIA logits are identical over all 41,934 positions.
-- The `.tnc` header/block structures and the version registry are in `tn-model/src/format.rs` (draft v0).
+- Compressor: range coder, `.tnc` container (draft v0 revision 2), multi-stream blocks, model download, CLI.
+  CPU-made and GPU-made files are byte-identical, and each decodes on the other (alice29 with 1, 8 and 32 streams,
+  sample texts, binary and mixed files; lavapipe on small files). Golden files in `tests/golden` decode and re-encode
+  identically on cpu, NVIDIA and lavapipe (`cargo test -p tn-cli`).
 
-Not done yet: the ensemble and arithmetic coder, model download, the full `.tnc` container, and Metal / DX12 / AMD / Intel
-testing (planned in DESIGN.md).
+Not done yet: Metal / DX12 / AMD / Intel testing (planned in DESIGN.md), freezing the format and the numerics.
+
+Tests: `cargo test --release -p tn-codec -p tn-cli` (needs `TURBONACRITH_MODEL_DIR`; the golden test takes about
+4 minutes because of lavapipe; `TN_GOLDEN_DEVICES=cpu,gpu:nvidia` restricts it).
 
 ## Speed (numerics-1, 2026-12-09)
 
