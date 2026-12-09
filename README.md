@@ -33,7 +33,7 @@ tn check prims                                # integer primitives: GPU vs Rust,
 tn check matmul                               # int8 GEMM: CPU scalar / AVX2 / GPU small+tiled / dp4 vs manual
 tn check forward alice29.txt --n 300          # full model: backends x batch splits x 2-stream decode, bitwise
 tn bench prefill alice29.txt --backend gpu:nvidia --batch 1024
-tn bench decode  alice29.txt --backend gpu:nvidia --seqs 1,8,16,32
+tn bench decode  alice29.txt --backend gpu:nvidia --seqs 1,8,16,32,64   # add --att16 for the int16-attention variant
 ```
 
 Backends: `cpu-scalar` (reference loops), `cpu-simd` (AVX2 matmul, rayon), `gpu[:name-substring][:manual]`
@@ -50,8 +50,29 @@ See the end of this file for the measured numbers.
 - Full forward pass on CPU and GPU, with a sliding window plus 4 attention sinks, a per-sequence ring KV cache and multi-sequence
   batches. It is bit-identical across cpu-scalar, cpu-simd, NVIDIA (dp4 and manual) and lavapipe, for every batch split
   (1/7/37/64/300, irregular composition), in 2-stream interleaved decode, and when the window wraps (window 64).
-- Quality (sanity check): alice29 first 513 positions vs float64: CE 3.806 vs 3.798 bits/token (+0.21%), top-1 agreement 94.4%.
-  Full alice29 (window 2048, 4 sinks): 3.352 bits/token, 0.924 bits per byte (LLM only, no ensemble).
+- Two attention variants of numerics-1, both bit-exact: `att8` (default) and `att16` (`--att16`).
+- Quality, full alice29 (window 2048, 4 sinks, LLM only, no ensemble). Cost under the coded 2^24 CDF:
+  - att8: 0.92571 bpb;
+  - att16: 0.92503 bpb.
+  The CPU and NVIDIA logits are identical over all 41,934 positions.
 - The `.tnc` header/block structures and the version registry are in `tn-model/src/format.rs` (draft v0).
 
-Not done yet: the ensemble and arithmetic coder, model download, the file format, and Metal / DX12 / AMD / Intel testing (planned in DESIGN.md).
+Not done yet: the ensemble and arithmetic coder, model download, the full `.tnc` container, and Metal / DX12 / AMD / Intel
+testing (planned in DESIGN.md).
+
+## Speed (numerics-1, 2026-12-09)
+
+Hardware: RTX 5060 through wgpu/Vulkan, and a Ryzen 7 5700 with 16 threads. Decode reads back the full logit row every step,
+with context 1024. Prefill uses batch 1024 and window 2048 + 4 sinks. Raw logs and details are in the research notebook.
+
+| | GPU att8 | GPU att16 | CPU att8 | CUDA engine (reference) |
+|---|---|---|---|---|
+| prefill tok/s | 1654 | 1389 | 315 | ~12,000 (alice in ~3.5 s) |
+| decode N=1, ms/token | 9.17 | 12.08 | 12.9 | 1.26 |
+| decode N=8 | 1.69 | 2.09 | 3.78 | |
+| decode N=16 | 1.09 | 1.19 | 3.31 | |
+| decode N=32 | 0.92 | 0.97 | 3.28 | |
+| decode N=64 | 0.78 | 0.83 | 3.44 | ~0.27 at N=48 |
+
+KV cache per stream (window 2048): att8 25.1 MB, att16 48.7 MB. These WGSL kernels are first versions: simple GEMM,
+one workgroup per (row, head) for attention, and about 270 dispatches per step. They are far from what the hardware can do.

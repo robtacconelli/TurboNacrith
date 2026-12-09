@@ -47,7 +47,9 @@ Attention: while `pos < W` a query sees keys `0..=pos`. After that it sees `S` a
 `W-S` positions (default W=2048, S=4, as basalt-smol). The K/V ring buffer has `W + max_batch` slots per sequence, and RoPE is applied at absolute
 positions. Sink K is kept before RoPE on the Q.16 grid (i32) and, at query time, rotated to the positions just before the
 window and quantized exactly like a fresh key (sink rule A in NUMERICS.md).
-Without sinks the model collapses once the window slides (alice29: 4.90 instead of 3.35 bits/token).
+Two numerics-1 attention variants exist, both bit-exact. `att8` (default) uses int8 Q/K/V, 16-bit P, and dot4I8Packed for QK.
+`att16` uses int16 Q/K/V, 15-bit P, an emulated i64 QK accumulator, and a KV cache twice the size. The variant must be
+recorded in the file header once the format is frozen. Without sinks the model collapses once the window slides (alice29: 4.90 instead of 3.35 bits/token).
 
 GPU pipeline per forward call (one command buffer, one submit): embed, then per layer
 `rmsnorm_quant -> gemm(qkv) -> qkv_post (rope+quant, K/V write) -> attention -> rowquant -> gemm(o, +res) ->
