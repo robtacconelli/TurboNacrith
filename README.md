@@ -122,7 +122,7 @@ On binary data the result is Brotli's, which is larger than xz's. A fixed overhe
 Slow by design. Every figure here is **indicative**: measured on a development machine shared with other jobs
 (Ryzen 7 5700, RTX 5060 through Vulkan), wall time including model loading, no controlled benchmark session.
 With default settings, English text compresses at roughly ten kilobytes per second on that GPU and decompresses
-at a few kilobytes per second; on the CPU (AVX2, 16 threads) they are 10 to 25 times slower. zip-style
+at a few kilobytes per second; on the CPU (AVX2, 16 threads) they were roughly 3 to 10 times slower. zip-style
 tools are thousands of times faster. Decompression is the slow direction; more streams make it faster (and the
 file slightly larger). Per-configuration numbers and the engine's details: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
