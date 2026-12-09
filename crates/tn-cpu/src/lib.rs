@@ -293,6 +293,87 @@ pub fn attend_group(q: &[i16], qs: &[Dy], sv: &[Dy], pb: u32, wide: bool, lut: &
     }
 }
 
+/// `attend_group` with the keys split into chunks processed in parallel (for few rows, e.g.
+/// single-stream decode). Same integers: per-chunk maxima and sums are combined exactly, and
+/// P.V partials of a chunk are bounded by the total bound.
+#[allow(clippy::too_many_arguments)]
+pub fn attend_group_split(q: &[i16], qs: &[Dy], sv: &[Dy], pb: u32, wide: bool, lut: &[u32], keys: &[simd::KeyPtr], vec: bool, out: &mut [i32]) {
+    const CH: usize = 256;
+    let g = qs.len();
+    // 1. scores per chunk, chunk maxima
+    let mut parts: Vec<(Vec<i32>, Vec<i32>)> = keys
+        .par_chunks(CH)
+        .map(|kc| {
+            let n = kc.len();
+            let mut raw = vec![0i64; g * n];
+            simd::qk_raw(q, g, kc, wide, &mut raw, vec);
+            let mut sc = vec![0i32; g * n];
+            let mut mx = vec![i32::MIN; g];
+            for h in 0..g {
+                for j in 0..n {
+                    let v = ints::apply64(raw[h * n + j], qs[h].mul(kc[j].ks), FS - 3);
+                    sc[h * n + j] = v;
+                    mx[h] = mx[h].max(v);
+                }
+            }
+            (sc, mx)
+        })
+        .collect();
+    let mx: Vec<i32> = (0..g).map(|h| parts.iter().map(|p| p.1[h]).max().unwrap()).collect();
+    // 2. weights and their exact sums
+    let sums: Vec<Vec<u32>> = parts
+        .par_iter_mut()
+        .map(|(sc, _)| {
+            let n = sc.len() / g;
+            (0..g)
+                .map(|h| {
+                    let mut s = 0u32;
+                    for x in sc[h * n..(h + 1) * n].iter_mut() {
+                        let e = ints::att_weight(mx[h].wrapping_sub(*x) as u32, lut);
+                        s += e;
+                        *x = e as i32;
+                    }
+                    s
+                })
+                .collect()
+        })
+        .collect();
+    let sum: Vec<u32> = (0..g).map(|h| sums.iter().map(|s| s[h]).sum()).collect();
+    // 3. probabilities and P.V partials
+    let acc = parts
+        .par_iter_mut()
+        .zip(keys.par_chunks(CH))
+        .map(|((sc, _), kc)| {
+            let n = kc.len();
+            for h in 0..g {
+                let d = sum[h] as u64;
+                let inv = 1.0 / d as f64;
+                for x in sc[h * n..(h + 1) * n].iter_mut() {
+                    *x = att_prob_fast(*x as u32, d, inv, pb) as i32;
+                }
+            }
+            let mut a = vec![[0i32; 64]; g];
+            simd::pv(sc, g, kc, wide, &mut a, vec);
+            a
+        })
+        .reduce(
+            || vec![[0i32; 64]; g],
+            |mut a, b| {
+                for h in 0..g {
+                    for c in 0..64 {
+                        a[h][c] += b[h][c];
+                    }
+                }
+                a
+            },
+        );
+    for h in 0..g {
+        for c in 0..64 {
+            out[h * 64 + c] = ints::apply64(acc[h][c] as i64, sv[c], FX - pb as i32);
+        }
+    }
+}
+
 /// Quantized rotated key at RoPE row `cs` from the Q.16 pre-RoPE vector (rule A).
 fn key_from_q16(x: &[i32], cs: &[i32], att16: bool, c: &ints::RowConsts, out: &mut [i16; 64]) -> Dy {
     if att16 {
@@ -488,6 +569,8 @@ impl CpuBackend {
             {
                 let kv = &self.kv;
                 let use_vec = self.kernel == Kernel::Simd;
+                // few (row, group) tasks: also split each task's keys across threads
+                let split = n * nkv < 2 * rayon::current_num_threads();
                 let window = self.opts.window;
                 let (qq, qs) = (&qq, &qs);
                 att.par_chunks_mut(64 * group).enumerate().for_each_init(|| AttScratch { vec: use_vec, ..Default::default() }, |scr, (i, o)| {
@@ -542,7 +625,11 @@ impl CpuBackend {
                         }
                     }
                     let h0 = r * nh + g * group;
-                    attend_group(&qq[h0 * 64..(h0 + group) * 64], &qs[h0..h0 + group], &vsc.s[g * 64..g * 64 + 64], pb, att16, &m.tables.att_exp2, scr, o);
+                    if split && scr.keys.len() > 512 {
+                        attend_group_split(&qq[h0 * 64..(h0 + group) * 64], &qs[h0..h0 + group], &vsc.s[g * 64..g * 64 + 64], pb, att16, &m.tables.att_exp2, &scr.keys, use_vec, o);
+                    } else {
+                        attend_group(&qq[h0 * 64..(h0 + group) * 64], &qs[h0..h0 + group], &vsc.s[g * 64..g * 64 + 64], pb, att16, &m.tables.att_exp2, scr, o);
+                    }
                 });
             }
             mark("attention");
