@@ -1,0 +1,443 @@
+//! Speed, time-left and "how long will this take" maths. Pure functions of numbers and of a
+//! clock value passed in, so everything here is tested without a window or a model.
+
+use crate::backend::Calibration;
+use std::collections::VecDeque;
+
+/// Average bytes of English text per token of the model (alice29: 152,089 bytes / 41,933 tokens).
+pub const BYTES_PER_TOKEN: f64 = 3.6;
+/// A block gets one stream per this many tokens (tn-codec default).
+pub const MIN_STREAM_TOKENS: f64 = 4096.0;
+/// Original bytes per block (tn-codec default).
+pub const BLOCK_BYTES: f64 = (4u64 << 20) as f64;
+/// Rough speed of the general-purpose compressor on non-text data, bytes per second.
+pub const BINARY_COMPRESS_BPS: f64 = 1.0e6;
+pub const BINARY_EXTRACT_BPS: f64 = 100.0e6;
+/// The stream count the cached extraction speed refers to.
+pub const REFERENCE_STREAMS: u64 = 32;
+
+/// One reading of a running job.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Sample {
+    /// clock, seconds
+    pub t: f64,
+    pub done_bytes: u64,
+    pub tokens: u64,
+    pub model_secs: f64,
+    pub work_secs: f64,
+}
+
+/// Smoothed speed of a running job from its recent readings.
+#[derive(Clone, Debug)]
+pub struct RateTracker {
+    /// seconds of history used for "current" speed
+    pub window: f64,
+    samples: VecDeque<Sample>,
+    first: Option<Sample>,
+    /// speed history for the small chart: one point per `spark_step` seconds
+    spark: VecDeque<f32>,
+    spark_step: f64,
+    last_spark_t: f64,
+}
+
+impl Default for RateTracker {
+    fn default() -> Self {
+        RateTracker::new(5.0)
+    }
+}
+
+pub const SPARK_POINTS: usize = 90;
+
+impl RateTracker {
+    pub fn new(window: f64) -> RateTracker {
+        RateTracker { window, samples: VecDeque::new(), first: None, spark: VecDeque::new(), spark_step: 0.5, last_spark_t: f64::NEG_INFINITY }
+    }
+
+    /// Forget everything (a new phase starts counting from zero).
+    pub fn reset(&mut self) {
+        self.samples.clear();
+        self.first = None;
+        // the chart continues across phases
+    }
+
+    pub fn push(&mut self, s: Sample) {
+        if let Some(last) = self.samples.back() {
+            if s.t <= last.t {
+                return; // the clock did not move
+            }
+            if s.done_bytes < last.done_bytes {
+                // counters went back: a new phase began without `reset`
+                self.reset();
+            }
+        }
+        if self.first.is_none() {
+            self.first = Some(s);
+        }
+        self.samples.push_back(s);
+        while self.samples.len() > 2 && s.t - self.samples[1].t >= self.window {
+            self.samples.pop_front();
+        }
+        if s.t - self.last_spark_t >= self.spark_step {
+            self.last_spark_t = s.t;
+            self.spark.push_back(self.bytes_per_sec().unwrap_or(0.0) as f32);
+            while self.spark.len() > SPARK_POINTS {
+                self.spark.pop_front();
+            }
+        }
+    }
+
+    fn span(&self) -> Option<(Sample, Sample)> {
+        let last = *self.samples.back()?;
+        let old = *self.samples.front()?;
+        if last.t - old.t >= 0.5 {
+            return Some((old, last));
+        }
+        // too little recent history: the average since the start
+        let first = self.first?;
+        if last.t - first.t >= 0.25 {
+            Some((first, last))
+        } else {
+            None
+        }
+    }
+
+    /// Current speed in bytes of the original per second.
+    pub fn bytes_per_sec(&self) -> Option<f64> {
+        let (a, b) = self.span()?;
+        Some((b.done_bytes - a.done_bytes) as f64 / (b.t - a.t))
+    }
+
+    pub fn tokens_per_sec(&self) -> Option<f64> {
+        let (a, b) = self.span()?;
+        Some(b.tokens.saturating_sub(a.tokens) as f64 / (b.t - a.t))
+    }
+
+    /// Average speed since the first reading.
+    pub fn average_bytes_per_sec(&self) -> Option<f64> {
+        let (first, last) = (self.first?, *self.samples.back()?);
+        if last.t - first.t < 0.25 {
+            return None;
+        }
+        Some((last.done_bytes - first.done_bytes) as f64 / (last.t - first.t))
+    }
+
+    /// Seconds until `total` bytes are done. Uses the recent speed, tempered by the average so
+    /// that one slow or fast moment does not swing the answer.
+    pub fn eta_secs(&self, total_bytes: u64) -> Option<f64> {
+        let last = self.samples.back()?;
+        if total_bytes == 0 {
+            return None;
+        }
+        if last.done_bytes >= total_bytes {
+            return Some(0.0);
+        }
+        let recent = self.bytes_per_sec()?;
+        let rate = match self.average_bytes_per_sec() {
+            Some(avg) if avg > 0.0 => 0.7 * recent + 0.3 * avg,
+            _ => recent,
+        };
+        if rate <= 0.0 {
+            return None;
+        }
+        Some((total_bytes - last.done_bytes) as f64 / rate)
+    }
+
+    /// Share of the recent working time spent inside the model, 0..=1.
+    pub fn model_share(&self) -> Option<f32> {
+        let (a, b) = self.span()?;
+        let work = b.work_secs - a.work_secs;
+        if work <= 1e-6 {
+            // no recent reading of the split: fall back to the totals
+            if b.work_secs > 1e-6 {
+                return Some((b.model_secs / b.work_secs).clamp(0.0, 1.0) as f32);
+            }
+            return None;
+        }
+        Some(((b.model_secs - a.model_secs) / work).clamp(0.0, 1.0) as f32)
+    }
+
+    pub fn spark(&self) -> impl ExactSizeIterator<Item = f32> + '_ {
+        self.spark.iter().copied()
+    }
+
+    pub fn last(&self) -> Option<Sample> {
+        self.samples.back().copied()
+    }
+}
+
+// ---- before a job starts ----------------------------------------------------------------------
+
+/// How much slower (or faster) extracting is than compressing, for a file whose blocks have
+/// `streams` streams. From the measured decode tables of the engine (README "Speed"): the
+/// decoder steps all streams of a block together, so few streams mean slow extraction.
+/// A rough guide until a real extraction on this device has been timed.
+pub fn extract_factor(streams: u64, gpu: bool) -> f64 {
+    // (streams, extract speed / compress speed)
+    const GPU: [(f64, f64); 5] = [(1.0, 0.066), (8.0, 0.358), (16.0, 0.555), (32.0, 0.657), (64.0, 0.775)];
+    const CPU: [(f64, f64); 5] = [(1.0, 0.246), (8.0, 0.84), (16.0, 0.96), (32.0, 0.97), (64.0, 0.92)];
+    let table = if gpu { &GPU } else { &CPU };
+    let n = (streams.max(1)) as f64;
+    if n <= table[0].0 {
+        return table[0].1;
+    }
+    for w in table.windows(2) {
+        let ((n0, f0), (n1, f1)) = (w[0], w[1]);
+        if n <= n1 {
+            let x = (n.ln() - n0.ln()) / (n1.ln() - n0.ln());
+            return f0 + x * (f1 - f0);
+        }
+    }
+    table[table.len() - 1].1
+}
+
+/// Streams a block of a file with `text_bytes` of text gets when compressed with at most `max_streams`.
+pub fn expected_streams(text_bytes: u64, max_streams: usize) -> u64 {
+    let block_text = (text_bytes as f64).min(BLOCK_BYTES);
+    let tokens = block_text / BYTES_PER_TOKEN;
+    ((tokens / MIN_STREAM_TOKENS).floor() as u64).clamp(1, max_streams.max(1) as u64)
+}
+
+/// The work in one file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Load {
+    /// bytes of the original
+    pub bytes: u64,
+    /// share of it that is text for the model, 0..=1
+    pub text_fraction: f32,
+    /// streams per block (extract: from the file; compress: see [`expected_streams`])
+    pub streams: u64,
+}
+
+impl Load {
+    pub fn text_bytes(&self) -> f64 {
+        self.bytes as f64 * self.text_fraction.clamp(0.0, 1.0) as f64
+    }
+}
+
+/// Extraction speed on text for a file with `streams` streams.
+pub fn extract_bps(cal: &Calibration, streams: u64, gpu: bool) -> f64 {
+    match cal.extract_bps {
+        // measured with REFERENCE_STREAMS: scale to this file's stream count
+        Some(measured) => measured * extract_factor(streams, gpu) / extract_factor(REFERENCE_STREAMS, gpu),
+        None => cal.compress_bps * extract_factor(streams, gpu),
+    }
+}
+
+/// Seconds to compress `files` one after another (the model is loaded once).
+pub fn compress_secs(files: &[Load], cal: &Calibration, verify: bool, gpu: bool) -> f64 {
+    let mut t = if files.iter().any(|f| f.text_bytes() > 0.0) { cal.setup_secs } else { 0.0 };
+    for f in files {
+        let text = f.text_bytes();
+        let binary = f.bytes as f64 - text;
+        t += text / cal.compress_bps.max(1.0) + binary / BINARY_COMPRESS_BPS;
+        if verify {
+            t += text / extract_bps(cal, f.streams, gpu).max(1.0) + binary / BINARY_EXTRACT_BPS;
+        }
+    }
+    t
+}
+
+/// Seconds to extract `files` (sizes of the originals) one after another.
+pub fn extract_secs(files: &[Load], cal: &Calibration, gpu: bool) -> f64 {
+    let mut t = if files.iter().any(|f| f.text_bytes() > 0.0) { cal.setup_secs } else { 0.0 };
+    for f in files {
+        let text = f.text_bytes();
+        t += text / extract_bps(cal, f.streams, gpu).max(1.0) + (f.bytes as f64 - text) / BINARY_EXTRACT_BPS;
+    }
+    t
+}
+
+/// Fold the speed a finished job really had into the cached numbers (half old, half new).
+/// Jobs with little text are ignored: their timing says nothing about the model's speed.
+pub fn learn(cal: &mut Calibration, compress: bool, text_bytes: u64, work_secs: f64, setup_secs: f64, streams: u64, gpu: bool) {
+    if setup_secs > 0.0 {
+        cal.setup_secs = 0.5 * cal.setup_secs + 0.5 * setup_secs;
+    }
+    if text_bytes < 16_000 || work_secs < 1.0 {
+        return;
+    }
+    let bps = text_bytes as f64 / work_secs;
+    if compress {
+        cal.compress_bps = 0.5 * cal.compress_bps + 0.5 * bps;
+    } else {
+        // store as the speed at REFERENCE_STREAMS
+        let at_ref = bps * extract_factor(REFERENCE_STREAMS, gpu) / extract_factor(streams, gpu);
+        cal.extract_bps = Some(match cal.extract_bps {
+            Some(old) => 0.5 * old + 0.5 * at_ref,
+            None => at_ref,
+        });
+    }
+}
+
+/// The plain-words comparison shown before a job starts.
+pub fn speed_sentence(cal: &Calibration) -> String {
+    let per_mb = 1.0e6 / cal.compress_bps.max(1.0);
+    format!(
+        "On {} this works through about {} of text per second, so 1 MB of text takes about {}. A zip program would need less than a second: TurboNacrith trades time for much smaller files.",
+        cal.device_label,
+        crate::fmt::size(cal.compress_bps.round() as u64),
+        crate::fmt::duration_words(per_mb)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cal(compress_bps: f64) -> Calibration {
+        Calibration { device_key: "k".into(), device_label: "Test GPU — Vulkan".into(), compress_bps, extract_bps: None, tokens_per_sec: compress_bps / BYTES_PER_TOKEN, setup_secs: 4.0, measured_unix: 0, app_version: "t".into() }
+    }
+
+    fn s(t: f64, done: u64) -> Sample {
+        Sample { t, done_bytes: done, tokens: done / 4, model_secs: t * 0.9, work_secs: t }
+    }
+
+    #[test]
+    fn steady_rate_and_eta() {
+        let mut r = RateTracker::new(5.0);
+        assert_eq!(r.bytes_per_sec(), None);
+        assert_eq!(r.eta_secs(1000), None);
+        for i in 0..=20 {
+            r.push(s(i as f64 * 0.5, i * 500)); // 1000 bytes/s
+        }
+        assert!((r.bytes_per_sec().unwrap() - 1000.0).abs() < 1e-6);
+        assert!((r.tokens_per_sec().unwrap() - 250.0).abs() < 1e-6);
+        assert!((r.average_bytes_per_sec().unwrap() - 1000.0).abs() < 1e-6);
+        // 10,000 done of 100,000 at 1000 B/s
+        assert!((r.eta_secs(100_000).unwrap() - 90.0).abs() < 1e-6);
+        assert_eq!(r.eta_secs(10_000), Some(0.0));
+        assert_eq!(r.eta_secs(0), None);
+        assert!((r.model_share().unwrap() - 0.9).abs() < 1e-4);
+    }
+
+    #[test]
+    fn recent_speed_follows_a_slowdown_but_eta_is_tempered() {
+        let mut r = RateTracker::new(5.0);
+        for i in 0..=10 {
+            r.push(s(i as f64, i * 1000)); // 1000 B/s for 10 s
+        }
+        for i in 1..=10 {
+            r.push(s(10.0 + i as f64, 10_000 + i * 100)); // then 100 B/s for 10 s
+        }
+        let recent = r.bytes_per_sec().unwrap();
+        assert!((recent - 100.0).abs() < 1e-6, "{recent}");
+        let avg = r.average_bytes_per_sec().unwrap();
+        assert!((avg - 550.0).abs() < 1e-6, "{avg}");
+        // 0.7 * 100 + 0.3 * 550 = 235 B/s for the 9,000 bytes left
+        let eta = r.eta_secs(20_000).unwrap();
+        assert!((eta - 9000.0 / 235.0).abs() < 1e-6, "{eta}");
+    }
+
+    #[test]
+    fn early_readings_use_the_average_and_stalls_give_no_eta() {
+        let mut r = RateTracker::new(5.0);
+        r.push(s(0.0, 0));
+        r.push(s(0.1, 100));
+        assert_eq!(r.bytes_per_sec(), None); // too early to say
+        r.push(s(0.3, 300));
+        assert!((r.bytes_per_sec().unwrap() - 1000.0).abs() < 1e-6);
+        // the clock standing still adds nothing
+        r.push(s(0.3, 900));
+        assert!((r.bytes_per_sec().unwrap() - 1000.0).abs() < 1e-6);
+        // a stalled job
+        let mut r = RateTracker::new(5.0);
+        for i in 0..=20 {
+            r.push(s(i as f64, 500));
+        }
+        assert_eq!(r.bytes_per_sec(), Some(0.0));
+        assert_eq!(r.eta_secs(1000), None);
+    }
+
+    #[test]
+    fn counters_going_back_start_a_new_phase() {
+        let mut r = RateTracker::new(5.0);
+        for i in 0..=10 {
+            r.push(s(i as f64, i * 1000));
+        }
+        r.push(Sample { t: 11.0, done_bytes: 0, ..Default::default() });
+        r.push(Sample { t: 12.0, done_bytes: 300, ..Default::default() });
+        assert!((r.bytes_per_sec().unwrap() - 300.0).abs() < 1e-6);
+        assert!(r.spark().len() >= 10);
+    }
+
+    #[test]
+    fn spark_is_bounded() {
+        let mut r = RateTracker::new(5.0);
+        for i in 0..1000 {
+            r.push(s(i as f64, i * 10));
+        }
+        assert_eq!(r.spark().len(), SPARK_POINTS);
+    }
+
+    #[test]
+    fn extract_factor_table() {
+        assert!((extract_factor(1, true) - 0.066).abs() < 1e-9);
+        assert!((extract_factor(32, true) - 0.657).abs() < 1e-9);
+        assert!((extract_factor(1000, true) - 0.775).abs() < 1e-9);
+        let mid = extract_factor(4, true);
+        assert!(mid > 0.066 && mid < 0.358);
+        // monotone on the GPU
+        let mut prev = 0.0;
+        for n in 1..=64 {
+            let f = extract_factor(n, true);
+            assert!(f >= prev);
+            prev = f;
+        }
+        assert!((extract_factor(0, false) - 0.246).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stream_counts() {
+        assert_eq!(expected_streams(1000, 32), 1);
+        assert_eq!(expected_streams(152_089, 32), 10); // alice29: 41,933 tokens / 4096
+        assert_eq!(expected_streams(10_000_000, 32), 32);
+        assert_eq!(expected_streams(10_000_000, 8), 8);
+        assert_eq!(expected_streams(0, 32), 1);
+    }
+
+    #[test]
+    fn compress_estimate() {
+        let c = cal(6000.0);
+        // 600 KB of pure text: 100 s + 4 s setup
+        let one = [Load { bytes: 600_000, text_fraction: 1.0, streams: 32 }];
+        assert!((compress_secs(&one, &c, false, true) - 104.0).abs() < 1e-6);
+        // with the double-check: + 600,000 / (6000 * 0.657)
+        let v = compress_secs(&one, &c, true, true);
+        assert!((v - (104.0 + 600_000.0 / (6000.0 * 0.657))).abs() < 1e-6, "{v}");
+        // binary data needs no model: no setup, about 1 MB/s
+        let bin = [Load { bytes: 5_000_000, text_fraction: 0.0, streams: 1 }];
+        assert!((compress_secs(&bin, &c, false, true) - 5.0).abs() < 1e-6);
+        // two files: setup once
+        let two = [one[0], one[0]];
+        assert!((compress_secs(&two, &c, false, true) - 204.0).abs() < 1e-6);
+        assert_eq!(compress_secs(&[], &c, false, true), 0.0);
+    }
+
+    #[test]
+    fn extract_estimate_and_learning() {
+        let mut c = cal(6000.0);
+        let f = [Load { bytes: 600_000, text_fraction: 1.0, streams: 32 }];
+        let t = extract_secs(&f, &c, true);
+        assert!((t - (4.0 + 600_000.0 / (6000.0 * 0.657))).abs() < 1e-6);
+        // one stream is far slower
+        let slow = extract_secs(&[Load { streams: 1, ..f[0] }], &c, true);
+        assert!(slow > 9.0 * t, "{slow} vs {t}");
+        // a real extraction with 32 streams at 5000 B/s replaces the guess
+        learn(&mut c, false, 600_000, 120.0, 6.0, 32, true);
+        assert!((c.extract_bps.unwrap() - 5000.0).abs() < 1e-6);
+        assert!((c.setup_secs - 5.0).abs() < 1e-9);
+        assert!((extract_secs(&f, &c, true) - (5.0 + 120.0)).abs() < 1e-6);
+        // compress speed is blended half and half
+        learn(&mut c, true, 800_000, 100.0, 0.0, 32, true);
+        assert!((c.compress_bps - 7000.0).abs() < 1e-6);
+        // tiny jobs teach nothing
+        learn(&mut c, true, 2000, 0.2, 0.0, 1, true);
+        assert!((c.compress_bps - 7000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn speed_sentence_is_plain() {
+        let t = speed_sentence(&cal(6000.0));
+        assert!(t.contains("6.0 KB") && t.contains("3 minutes") && t.contains("Test GPU"), "{t}");
+    }
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/tn-model", "crates/tn-cpu", "crates/tn-gpu", "crates/tn-codec", "crates/tn-cli"]
+members = ["crates/tn-model", "crates/tn-cpu", "crates/tn-gpu", "crates/tn-codec", "crates/tn-cli", "crates/tn-gui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -36,3 +36,10 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# egui 0.38 is published against wgpu 30; tn-gpu uses wgpu 31. The two vendored crates are the
+# released 0.38.0 sources with the wgpu requirement raised to 31 (see vendor/README.md), so the
+# GUI and the compute backend share one wgpu in the binary.
+[patch.crates-io]
+egui-wgpu = { path = "vendor/egui-wgpu" }
+egui_kittest = { path = "vendor/egui_kittest" }
