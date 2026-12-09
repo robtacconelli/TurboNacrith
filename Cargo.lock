@@ -1778,16 +1778,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "directories",
  "rayon",
- "sha2",
  "tn-codec",
  "tn-cpu",
  "tn-gpu",
  "tn-model",
+ "tn-runtime",
  "tokenizers",
- "ureq",
- "wgpu",
 ]
 
 [[package]]
@@ -1832,6 +1829,21 @@ dependencies = [
  "anyhow",
  "serde_json",
  "xxhash-rust",
+]
+
+[[package]]
+name = "tn-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "directories",
+ "sha2",
+ "tn-codec",
+ "tn-cpu",
+ "tn-gpu",
+ "tn-model",
+ "ureq",
+ "wgpu",
 ]
 
 [[package]]

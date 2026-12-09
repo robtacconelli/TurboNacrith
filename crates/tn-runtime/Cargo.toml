@@ -1,0 +1,17 @@
+[package]
+name = "tn-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "What an application needs around tn-codec: model registry and download, device list and selection, engines"
+
+[dependencies]
+tn-model.workspace = true
+tn-cpu.workspace = true
+tn-gpu.workspace = true
+tn-codec.workspace = true
+anyhow.workspace = true
+sha2.workspace = true
+directories.workspace = true
+ureq.workspace = true
+wgpu.workspace = true

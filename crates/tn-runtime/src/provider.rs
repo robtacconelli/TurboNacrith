@@ -1,6 +1,7 @@
-//! `ModelProvider` of the CLI: model directory + registry + device selection.
+//! `ModelProvider` for applications (CLI, GUI): model directory + registry + device selection
+//! + engine reuse.
 
-use crate::model_store::{self, DirSource, ModelSpec};
+use crate::model_store::{self, DirSource, Hooks, ModelSpec};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,11 +14,14 @@ use tn_model::{BackendOpts, QModel};
 /// Rows per call on the CPU (keeps the logit buffer and the progress steps small).
 const CPU_BATCH: usize = 256;
 
-pub struct CliProvider {
+/// The name the CLI uses.
+pub type CliProvider = LocalProvider;
+
+pub struct LocalProvider {
     model_dir_flag: Option<PathBuf>,
     /// auto | cpu | cpu-scalar | gpu[:adapter-substring][:manual]
     device: String,
-    quiet: bool,
+    hooks: Hooks,
     spec: Option<&'static ModelSpec>,
     dir: Option<PathBuf>,
     qm: Option<Arc<QModel>>,
@@ -46,15 +50,22 @@ struct Pooled {
 const POOL: usize = 2;
 
 /// Resolve (and if needed download) the directory of `spec`.
-pub fn model_dir(flag: Option<&Path>, spec: &'static ModelSpec, quiet: bool) -> Result<PathBuf> {
+pub fn model_dir(flag: Option<&Path>, spec: &'static ModelSpec, hooks: &Hooks) -> Result<PathBuf> {
     let (dir, source): (PathBuf, DirSource) = model_store::resolve_dir(flag, spec)?;
-    model_store::ensure(&dir, source, spec, quiet)?;
+    model_store::ensure(&dir, source, spec, hooks)?;
     Ok(dir)
 }
 
-impl CliProvider {
-    pub fn new(model_dir_flag: Option<PathBuf>, device: &str, quiet: bool) -> CliProvider {
-        CliProvider { model_dir_flag, device: device.to_string(), quiet, spec: None, dir: None, qm: None, tk: None, gpu: None, pool: Vec::new(), lent: None }
+impl LocalProvider {
+    /// `device`: a `DeviceInfo::id` from [`crate::devices`] (`auto`, `cpu`, `gpu:<adapter name>`).
+    /// Messages go to stderr unless `quiet`.
+    pub fn new(model_dir_flag: Option<PathBuf>, device: &str, quiet: bool) -> LocalProvider {
+        LocalProvider::with_hooks(model_dir_flag, device, Hooks::from_quiet(quiet))
+    }
+
+    /// Like `new`, with the messages, download progress and cancellation routed through `hooks`.
+    pub fn with_hooks(model_dir_flag: Option<PathBuf>, device: &str, hooks: Hooks) -> LocalProvider {
+        LocalProvider { model_dir_flag, device: device.to_string(), hooks, spec: None, dir: None, qm: None, tk: None, gpu: None, pool: Vec::new(), lent: None }
     }
 
     fn dir(&self) -> Result<&Path> {
@@ -71,9 +82,7 @@ impl CliProvider {
         }
         let t = Instant::now();
         let m = Arc::new(QModel::load(self.dir()?, need)?);
-        if !self.quiet {
-            eprintln!("model loaded and quantized in {:.1} s ({} positions)", t.elapsed().as_secs_f64(), need);
-        }
+        self.hooks.say(&format!("model loaded and quantized in {:.1} s", t.elapsed().as_secs_f64()));
         self.qm = Some(m.clone());
         Ok(m)
     }
@@ -93,7 +102,7 @@ fn gpu_capacity(max_binding: u64, m: &QModel, req: &EngineReq) -> (usize, usize)
     (batch, seqs)
 }
 
-impl ModelProvider for CliProvider {
+impl ModelProvider for LocalProvider {
     fn select(&mut self, want: Option<&Header>) -> Result<ModelInfo> {
         let spec = match want {
             None => model_store::by_name(model_store::DEFAULT_MODEL)?,
@@ -101,7 +110,7 @@ impl ModelProvider for CliProvider {
         };
         let same = self.spec.map(|s| std::ptr::eq(s, spec)).unwrap_or(false) && self.dir.is_some();
         if !same {
-            let dir = model_dir(self.model_dir_flag.as_deref(), spec, self.quiet)?;
+            let dir = model_dir(self.model_dir_flag.as_deref(), spec, &self.hooks)?;
             // Compressed files are tied to the exact model files: check them on every run.
             for name in [model_store::CONFIG, model_store::TOKENIZER, model_store::WEIGHTS] {
                 model_store::verify_file(&dir, spec, name)?;
@@ -156,9 +165,7 @@ impl ModelProvider for CliProvider {
                     })
                 }
                 Err(e) if spec == "auto" => {
-                    if !self.quiet {
-                        eprintln!("no usable GPU ({e}); using the CPU");
-                    }
+                    self.hooks.say(&format!("no usable GPU ({e}); using the CPU"));
                     self.device = "cpu".into();
                     cpu_kernel = Some(tn_cpu::gemm::Kernel::Simd);
                 }
