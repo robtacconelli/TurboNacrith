@@ -10,3 +10,9 @@ wgpu.workspace = true
 pollster.workspace = true
 bytemuck.workspace = true
 anyhow.workspace = true
+
+[features]
+# Link Microsoft's DXC shader compiler statically for DirectX 12 (only has an effect on
+# x86_64-pc-windows-msvc; wgpu's default compiler choice "Auto" then prefers it to FXC).
+# Used by the Windows release build. WGPU_DX12_COMPILER=fxc still selects FXC at run time.
+static-dxc = ["wgpu/static-dxc"]

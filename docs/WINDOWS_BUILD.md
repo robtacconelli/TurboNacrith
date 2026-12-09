@@ -1,11 +1,14 @@
 # Windows build (x86-64): cross-compiled on Linux, smoke-tested under Wine
 
-Status: **feasibility build, not a release.** `tn.exe` and `turbonacrith-gui.exe` are
-cross-compiled on Linux for `x86_64-pc-windows-gnu` and run under Wine 10. Nothing here
-has run on a real Windows machine yet.
+Status: **record of the first Windows build** (a feasibility build, before the first
+release). The release packages are now built natively for `x86_64-pc-windows-msvc` by
+GitHub Actions (`.github/workflows/release.yml`); CI runs the tests and the CPU golden check
+on a Windows runner. This document describes the Linux cross-build to
+`x86_64-pc-windows-gnu`, which still works for development, and what was found with it under
+Wine and on the first real Windows PC.
 
-Branch `winbuild` = `gui` (75ca944) + merge of `codec` (694ecb0) + the files listed under
-"Changes". The GUI compiled against the merged codec without any edit.
+The build was made on the development branch of that time (gui + codec merged); the GUI
+compiled against the merged codec without any edit.
 
 ## Reproduce
 
@@ -15,15 +18,12 @@ Tools used: rustc / cargo 1.100.1, target `x86_64-pc-windows-gnu`; MinGW-w64 GCC
 checked); Wine 10.0 (Ubuntu `wine64`, 64-bit only, no `wine32`).
 
 ```sh
-unset DISPLAY XAUTHORITY WAYLAND_DISPLAY
-source /work/rust/env.sh
 rustup target add x86_64-pc-windows-gnu
-cd /work/turbonacrith-rs-win
-export CARGO_TARGET_DIR=/work/rust/target-win
-flock /work/basalt-smol/.tmp/gpu-bench.lock nice -n 15 scripts/build-windows.sh -j 8 -p tn-cli
-flock /work/basalt-smol/.tmp/gpu-bench.lock nice -n 15 scripts/build-windows.sh -j 8 -p tn-gui
-# -> $CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/{tn.exe,turbonacrith-gui.exe}
+scripts/build-windows.sh -p tn-cli
+scripts/build-windows.sh -p tn-gui
+# -> ${CARGO_TARGET_DIR:-target}/x86_64-pc-windows-gnu/release/{tn.exe,turbonacrith-gui.exe}
 scripts/package-windows.sh        # -> dist/turbonacrith-windows-x64-PREVIEW.zip
+scripts/wine-session.sh run "$CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/tn.exe" --help   # under Wine
 ```
 
 - `.cargo/config.toml` sets the linker (`x86_64-w64-mingw32-gcc`) and
@@ -69,10 +69,10 @@ written.
 | `.cargo/config.toml` (new) | linker and `+crt-static` for `x86_64-pc-windows-gnu` | cross-linking with MinGW; single `.exe` | main |
 | `scripts/build-windows.sh` (new) | the build command | reproducible build without debug info | main / gui |
 | `scripts/package-windows.sh` (new) | makes the zip | packaging | gui |
-| `scripts/wine-session.sh` (new) | Xvfb `:98` + Wine with every path on /work, xdotool, screenshots | Wine tests | gui |
+| `scripts/wine-session.sh` (new) | Xvfb `:98` + Wine with every path in one folder, xdotool, screenshots | Wine tests | gui |
 | `.gitignore` | `!tests/golden/**` | see next row | **codec** |
 | `tests/golden/archive.dir/src/blob.bin` (added) | the file exists in the codec worktree but `*.bin` in `.gitignore` kept it out of git | `tn golden check` reports `archive: decode DIFFERS, encode DIFFERS` on every fresh checkout (found here because this worktree is a fresh checkout; not a Windows problem) | **codec** |
-| `dist/README.txt`, `docs/WINDOWS_BUILD.md`, `docs/screenshots-wine/` | documentation | | gui |
+| `dist/README.txt`, `docs/WINDOWS_BUILD.md`, Wine screenshots (since removed: they showed the earlier GUI) | documentation | | gui |
 | `.gitignore` | `/dist/*.zip` | the 23 MB zip is not committed (its SHA-256 is, in `dist/`) | gui |
 
 The repository has no `LICENSE` file (the manifests say Apache-2.0), so the zip has none.
@@ -89,9 +89,8 @@ not reproducible bit for bit, and the zip stores file times).
 
 ## Tested under Wine
 
-Wine 10.0, prefix `/work/rust/wineprefix`, `HOME` and the XDG directories
-redirected to `/work/rust/winehome` (see `scripts/wine-session.sh`); model
-from `Z:\mnt\1T\workspace\basalt-models\smollm2-135m` unless stated. Linux reference:
+Wine 10.0, with the prefix, `HOME` and the XDG directories redirected into one work folder
+(see `scripts/wine-session.sh`); model from the Linux model folder through `Z:` unless stated. Linux reference:
 `tn` built from this same tree (`cargo build --release -p tn-cli`,
 `$CARGO_TARGET_DIR/release/tn`). Host: Ryzen 7 5700, RTX 5060 (driver 580.159.03).
 No speeds were measured (shared machine, and Wine).
@@ -111,7 +110,7 @@ No speeds were measured (shared machine, and Wine).
 | `--device "gpu:NVIDIA GeForce GTX 470"` (Dx12 over vkd3d) | **fails**: `error: request_device: Parent device is lost` (clean error, exit code 1, no output file). vkd3d logs `spirv_compiler_get_descriptor_binding Could not find descriptor binding` just before. Says little about Direct3D 12 on Windows: both the D3D12 runtime and the HLSL compiler are Wine's |
 | first use without a model folder (`tn.exe compress` with `TURBONACRITH_MODEL_DIR` unset) | downloads the three files over HTTPS into `C:\users\<user>\AppData\Local\turbonacrith\cache\models\smollm2-135m-93efa2f0`, SHA-256 verified; output identical to the other files; `tn.exe model verify` OK |
 | folder archive made by `tn.exe`, extracted by Linux `tn`; and the reverse | both trees equal the source (`diff -r`). The two archives differ in size (972 B / 1,012 B) because one stores Windows attributes and the other Unix modes; block payloads and the BLAKE3 of the content are the same. A read-only file comes out writable on the other system, an executable bit is lost on the way through Windows |
-| `turbonacrith-gui.exe` on the virtual display | window draws (`docs/screenshots-wine/w01-start.png`); Add files opens Wine's file dialog through `rfd` and the typed path is added (`w02`, `w04`); device list shows the three graphics devices and the CPU (`w05`); Compress on "CPU — 16 threads": calibration, estimate, Start, Done (`w06`, `w07`). The 594 B result decodes with Linux `tn` to the input (10 B larger than the CLI's file: creator string "TurboNacrith 0.1.0" against "tn 0.1.0") |
+| `turbonacrith-gui.exe` on the virtual display | window draws; Add files opens Wine's file dialog through `rfd` and the typed path is added; device list shows the three graphics devices and the CPU; Compress on "CPU — 16 threads": calibration, estimate, Start, Done. The 594 B result decodes with Linux `tn` to the input (10 B larger than the CLI's file: creator string "TurboNacrith 0.1.0" against "tn 0.1.0") |
 
 What this establishes: the Windows build of the integer engine (scalar and AVX2), the
 tokenizer, the range coder, Brotli and the container writer produce the same bytes as the

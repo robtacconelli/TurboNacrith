@@ -22,7 +22,7 @@ fn main() -> eframe::Result<()> {
         if a == "--demo" {
             demo = true;
         } else if a == "--help" || a == "-h" {
-            println!("TurboNacrith {}\n\nUsage: turbonacrith-gui [--demo] [PATH]\n\n  --demo   simulated compression, to try the interface without the language model\n  PATH     start in this folder, inside this .tnc file, or next to this file", tn_gui::APP_VERSION);
+            println!("TurboNacrith {}\n\nUsage: turbonacrith-gui [--demo] [PATH]\n\n  --demo   simulated compression, to try the interface without the language model\n  PATH     start in this folder, inside this .tnc file, or next to this file", tn_gui::APP_BUILD);
             return Ok(());
         } else {
             path = Some(std::path::PathBuf::from(a));

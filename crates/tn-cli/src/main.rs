@@ -15,7 +15,7 @@ use tn_runtime::provider as engine;
 mod ui;
 
 #[derive(Parser)]
-#[command(name = "tn", version, about = "TurboNacrith: lossless text compression with an integer SmolLM2-135M that is bit-identical on CPU and any GPU")]
+#[command(name = "tn", version = tn_runtime::VERSION_LINE, long_version = tn_runtime::long_version(), about ="TurboNacrith: lossless text compression with an integer SmolLM2-135M that is bit-identical on CPU and any GPU")]
 struct Cli {
     /// model folder (config.json, model.safetensors, tokenizer.json). Default: $TURBONACRITH_MODEL_DIR,
     /// else the per-user cache, where the model is downloaded on first use

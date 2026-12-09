@@ -1,0 +1,235 @@
+# Release packages for Linux, Windows and macOS.
+#
+# On a tag v*: build, package, smoke-test every package on its platform, then publish a GitHub
+# pre-release with the packages, SHA256SUMS and notes from CHANGELOG.md.
+# Run by hand (workflow_dispatch): the same without publishing (packages kept as artifacts).
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+  MACOSX_DEPLOYMENT_TARGET: '11.0'
+  MODEL_REV: 93efa2f097d58c2a74874c7e644dbc9b0cee75a2
+
+jobs:
+  licenses:
+    name: third-party licenses
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+      - name: THIRD-PARTY-LICENSES (cargo-about, all targets and features)
+        run: |
+          cargo about generate --locked --workspace --all-features about.hbs -o THIRD-PARTY-LICENSES
+          # the Windows build links Microsoft's DirectX Shader Compiler (prebuilt static library of
+          # mach-dxcompiler-rs, feature static-dxc); its own license is not part of the crate metadata
+          {
+            echo
+            echo "--------------------------------------------------------------------------------"
+            echo "DirectX Shader Compiler (DXC), statically linked into the Windows programs"
+            echo "https://github.com/microsoft/DirectXShaderCompiler (through mach-dxcompiler-rs)"
+            echo
+            curl -fsSL https://raw.githubusercontent.com/microsoft/DirectXShaderCompiler/main/LICENSE.TXT
+          } >> THIRD-PARTY-LICENSES
+          head -25 THIRD-PARTY-LICENSES
+          grep -c . THIRD-PARTY-LICENSES
+      - uses: actions/upload-artifact@v4
+        with:
+          name: third-party-licenses
+          path: THIRD-PARTY-LICENSES
+
+  build:
+    name: ${{ matrix.name }}
+    needs: licenses
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # oldest available Ubuntu runner: the binaries need glibc 2.35 or newer
+          - { name: linux-x86_64, os: ubuntu-22.04, pkg: linux, target: x86_64-unknown-linux-gnu, features: '' }
+          # MSVC with the statically linked DXC shader compiler for DirectX 12
+          - { name: windows-x86_64, os: windows-latest, pkg: windows, target: x86_64-pc-windows-msvc, features: 'tn-cli/static-dxc,tn-gui/static-dxc' }
+          - { name: macos-arm64, os: macos-14, pkg: macos, target: aarch64-apple-darwin, features: '' }
+          # Intel Macs: cross-built on Apple Silicon, smoke-tested there under Rosetta 2
+          - { name: macos-x86_64, os: macos-14, pkg: macos, target: x86_64-apple-darwin, features: '' }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION=${GITHUB_REF_NAME#v}; TN_BUILD_VERSION=$GITHUB_REF_NAME
+          else
+            VERSION=0.1.0-dev-${GITHUB_SHA::8}; TN_BUILD_VERSION=v$VERSION
+          fi
+          if [ "$RUNNER_OS" = Windows ]; then W=$(cygpath -m "$RUNNER_TEMP"); X=.exe; else W=$RUNNER_TEMP; X=; fi
+          {
+            echo "VERSION=$VERSION"
+            echo "TN_BUILD_VERSION=$TN_BUILD_VERSION"
+            echo "TN_BUILD_COMMIT=$GITHUB_SHA"
+            echo "TN_PACKAGE_VERSION=$VERSION"
+            echo "PKG=turbonacrith-$VERSION-${{ matrix.name }}"
+            echo "W=$W"
+            echo "X=$X"
+          } >> "$GITHUB_ENV"
+
+      - name: NASM (aws-lc-sys on MSVC)
+        if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        run: |
+          F=()
+          [ -n "${{ matrix.features }}" ] && F=(--features "${{ matrix.features }}")
+          cargo build --release --locked --target ${{ matrix.target }} -p tn-cli -p tn-gui "${F[@]}"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: third-party-licenses
+
+      - name: Package
+        run: .github/scripts/package.sh ${{ matrix.pkg }} ${{ matrix.target }} "$PKG" "$W/out"
+
+      - name: Rosetta 2 (to run the Intel build)
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+
+      - name: Model cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/model
+          key: model-smollm2-135m-${{ env.MODEL_REV }}
+
+      - name: Smoke test of the package
+        run: |
+          REPO=$PWD
+          mkdir -p "$W/unpacked"
+          cd "$W/unpacked"
+          case "${{ matrix.pkg }}" in
+            linux) tar xzf "$W/out/$PKG.tar.gz" ;;
+            windows) 7z x -y "$(cygpath -w "$W/out/$PKG.zip")" >/dev/null ;;
+            macos) ditto -x -k "$W/out/$PKG.zip" . ;;
+          esac
+          ls -la "$PKG"
+          T="$W/unpacked/$PKG/tn$X"
+          file "$T" || true
+          "$T" model download --model-dir "$W/model"
+          export TURBONACRITH_MODEL_DIR="$W/model"
+          "$REPO/scripts/smoke-test.sh" "$T" "$W/smoke"
+          "$T" --version | grep -F "tn $VERSION (commit ${GITHUB_SHA::10})" || { echo "tn --version does not show $VERSION"; exit 1; }
+          "$T" golden check "$REPO/tests/golden" --devices cpu 2>&1 | tail -3
+          if [ "${{ matrix.pkg }}" != windows ]; then "$W/unpacked/$PKG/turbonacrith-gui" --help | head -1; fi
+          if [ "${{ matrix.pkg }}" = macos ]; then
+            codesign --verify --verbose "$PKG/TurboNacrith.app"
+            "$PKG/TurboNacrith.app/Contents/MacOS/turbonacrith-gui" --help | head -1
+          fi
+
+      - name: "Probe: DirectX 12 (WARP) with the built-in DXC"
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        timeout-minutes: 12
+        env:
+          TN_BACKENDS: dx12
+        run: |
+          mkdir -p "$W/probe"
+          "$W/unpacked/$PKG/tn.exe" devices --speed --verbose 2>&1 | tee "$W/probe/dx12-dxc-devices-speed.log"
+
+      - name: "Probe: DirectX 12 (WARP) golden files with the built-in DXC"
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        timeout-minutes: 25
+        env:
+          TN_BACKENDS: dx12
+        run: |
+          mkdir -p "$W/probe"
+          "$W/unpacked/$PKG/tn.exe" golden check tests/golden --devices 'gpu#0' 2>&1 | tee "$W/probe/dx12-dxc-golden.log"
+          grep -q "all golden files decode and re-encode identically" "$W/probe/dx12-dxc-golden.log"
+
+      - name: "Probe: Metal golden files"
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        timeout-minutes: 25
+        run: |
+          mkdir -p "$W/probe"
+          T="$W/unpacked/$PKG/tn"
+          "$T" adapters 2>&1 | tee "$W/probe/adapters.log"
+          "$T" golden check tests/golden --devices 'gpu#0' 2>&1 | tee "$W/probe/metal-golden.log"
+          grep -q "all golden files decode and re-encode identically" "$W/probe/metal-golden.log"
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.name }}
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+
+      - name: Upload probe logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-logs-${{ matrix.name }}
+          path: ${{ runner.temp }}/probe
+          if-no-files-found: ignore
+
+  publish:
+    name: publish pre-release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          path: out
+          merge-multiple: true
+      - name: SHA256SUMS and notes
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          cd out
+          rm -f ./*.sha256
+          sha256sum turbonacrith-* | tee SHA256SUMS
+          cd ..
+          .github/scripts/release-notes.sh "$VERSION" > notes.md
+          {
+            echo
+            echo '### SHA-256'
+            echo '```'
+            cat out/SHA256SUMS
+            echo '```'
+          } >> notes.md
+      - name: Create the GitHub pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          gh release create "$GITHUB_REF_NAME" out/* --prerelease --verify-tag \
+            --title "TurboNacrith $VERSION" --notes-file notes.md

@@ -1,7 +1,8 @@
 //! Tests of the `tn` binary: golden files on every backend, error messages, file handling.
 //!
-//! The golden test needs the model: set TURBONACRITH_MODEL_DIR (it is skipped with a note
-//! otherwise; tests never download). TN_GOLDEN_DEVICES=cpu,gpu:nvidia restricts the devices.
+//! The golden test needs the model: TURBONACRITH_MODEL_DIR, or the per-user cache filled by
+//! `tn model download` (it is skipped with a note otherwise; tests never download).
+//! TN_GOLDEN_DEVICES=cpu,gpu:nvidia restricts the devices.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -57,12 +58,15 @@ fn golden_folder_is_completely_tracked_by_git() {
 
 #[test]
 fn golden_files_decode_and_reencode_on_every_backend() {
-    let Some(model) = std::env::var_os("TURBONACRITH_MODEL_DIR") else {
-        eprintln!("SKIPPED: set TURBONACRITH_MODEL_DIR to run the golden test");
+    // `tn model path` says where tn looks (the variable, else the cache) and whether the model is complete there
+    let o = tn().env_remove("TN_MODEL_DIR").args(["model", "path"]).output().unwrap();
+    let t = text(&o);
+    if !o.status.success() || !t.contains("; complete") {
+        eprintln!("SKIPPED: the model is not installed (set TURBONACRITH_MODEL_DIR, or run `tn model download`):\n{t}");
         return;
-    };
+    }
     let mut c = tn();
-    c.env("TURBONACRITH_MODEL_DIR", model).args(["golden", "check"]).arg(golden_dir());
+    c.env_remove("TN_MODEL_DIR").args(["golden", "check"]).arg(golden_dir());
     if let Ok(d) = std::env::var("TN_GOLDEN_DEVICES") {
         c.args(["--devices", &d]);
     }

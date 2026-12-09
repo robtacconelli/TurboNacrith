@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run the Windows build under Wine on a LOCAL virtual X display (:98, never an SSH-forwarded
-# one). Everything Wine writes stays on /work (prefix, HOME, caches).
+# one). Everything Wine writes stays below $TN_WINE_ROOT (prefix, HOME, caches; default
+# $TMPDIR/tn-wine). Xvfb/xdotool from PATH or $XTOOLS/usr/bin. The model folder for the
+# Windows programs: $TN_WIN_MODEL_DIR, else $TURBONACRITH_MODEL_DIR as a Z: path.
 #   wine-session.sh xstart               start Xvfb :98
 #   wine-session.sh run <exe> [args...]  run a Windows program in the foreground
 #   wine-session.sh gui [args...]        start turbonacrith-gui.exe in the background (log: $WORK/gui.log)
@@ -9,10 +11,12 @@
 #                                        own dialogs come out black in the whole-display dump)
 #   wine-session.sh stop                 stop Wine and Xvfb
 set -euo pipefail
-ROOT=${TN_WINE_ROOT:-/work/rust}
-XTOOLS=${XTOOLS:-$ROOT/xtools}
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+ROOT=${TN_WINE_ROOT:-${TMPDIR:-/tmp}/tn-wine}
+XTOOLS=${XTOOLS:-}
+XBIN=${XTOOLS:+$XTOOLS/usr/bin/}
 WORK=${TN_WINE_WORK:-$ROOT/tmp/win-x}
-EXE_DIR=${TN_WIN_EXE_DIR:-$ROOT/target-win/x86_64-pc-windows-gnu/release}
+EXE_DIR=${TN_WIN_EXE_DIR:-${CARGO_TARGET_DIR:-$REPO/target}/x86_64-pc-windows-gnu/release}
 DISP=:98
 unset XAUTHORITY WAYLAND_DISPLAY
 export DISPLAY=$DISP
@@ -21,12 +25,14 @@ export XDG_CACHE_HOME=$HOME/cache XDG_CONFIG_HOME=$HOME/config XDG_DATA_HOME=$HO
 export WINEDEBUG=${WINEDEBUG:--all}
 export WINEDLLOVERRIDES="mscoree,mshtml=;winemenubuilder.exe=d"
 export TMPDIR=$ROOT/tmp
-export TURBONACRITH_MODEL_DIR=${TN_WIN_MODEL_DIR:-'Z:\mnt\1T\workspace\basalt-models\smollm2-135m'}
-XLIB=$XTOOLS/usr/lib/x86_64-linux-gnu
+mkdir -p "$TMPDIR"
+if [ -n "${TN_WIN_MODEL_DIR:-}" ]; then export TURBONACRITH_MODEL_DIR=$TN_WIN_MODEL_DIR
+elif [ -n "${TURBONACRITH_MODEL_DIR:-}" ]; then export TURBONACRITH_MODEL_DIR="Z:${TURBONACRITH_MODEL_DIR//\//\\}"; fi
+XLIB=${XTOOLS:+$XTOOLS/usr/lib/x86_64-linux-gnu}
 mkdir -p "$WORK" "$HOME"
 case "${1:-}" in
 xstart)
-    LD_LIBRARY_PATH=$XLIB setsid "$XTOOLS/usr/bin/Xvfb" $DISP -screen 0 1280x800x24 -nolisten tcp >"$WORK/xvfb.log" 2>&1 &
+    LD_LIBRARY_PATH=$XLIB setsid "${XBIN}Xvfb" $DISP -screen 0 1280x800x24 -nolisten tcp >"$WORK/xvfb.log" 2>&1 &
     for _ in $(seq 50); do [ -e /tmp/.X11-unix/X98 ] && break; python3 -c 'import time; time.sleep(0.1)'; done
     ps -eo pid,args | awk '$2 ~ /Xvfb$/ && $3 == ":98" {print $1}' >"$WORK/xvfb.pid"
     ;;
@@ -41,7 +47,7 @@ gui)
     ;;
 do)
     shift
-    LD_LIBRARY_PATH=$XLIB "$XTOOLS/usr/bin/xdotool" "$@"
+    LD_LIBRARY_PATH=$XLIB "${XBIN}xdotool" "$@"
     ;;
 shot)
     if [ -n "${3:-}" ]; then xwd -id "$3" -silent -display $DISP -out "$WORK/shot.xwd"; else xwd -root -silent -display $DISP -out "$WORK/shot.xwd"; fi
@@ -70,6 +76,6 @@ stop)
     rm -f "$WORK/xvfb.pid" "$WORK/gui.pid"
     ;;
 *)
-    sed -n 2,11p "$0"
+    sed -n 2,13p "$0"
     ;;
 esac

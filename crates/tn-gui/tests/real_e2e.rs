@@ -1,6 +1,8 @@
 //! The real thing, without a window: the app's own logic drives tn-codec / tn-runtime on the
-//! CPU with the real SmolLM2 model (`TURBONACRITH_MODEL_DIR`), compresses a small text file
-//! and a folder, extracts them again and compares every byte.
+//! CPU with the real SmolLM2 model (`TURBONACRITH_MODEL_DIR`, else the per-user cache), compresses
+//! a small text file and a folder, extracts them again and compares every byte. Skipped with a
+//! note when the model is not there (tests never download it). The text is `TN_TEST_SAMPLE`
+//! (at least 2,000 bytes), else `tests/golden/streams.orig`.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -13,7 +15,19 @@ use tn_gui::location::Location;
 use tn_gui::device::DeviceChoice;
 use tn_gui::jobs::JobState;
 
-const SAMPLE: &str = "/work/TurboNacrith/benchmark/sample_3k.txt";
+/// The text file to compress: `TN_TEST_SAMPLE`, else a golden original of the repository.
+fn sample() -> PathBuf {
+    std::env::var_os("TN_TEST_SAMPLE").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/streams.orig"))
+}
+
+/// The model folder if the model is complete there: `TURBONACRITH_MODEL_DIR`, else the runtime's cache.
+fn installed_model() -> Option<PathBuf> {
+    use tn_runtime::model_store as ms;
+    let spec = ms::by_name(ms::DEFAULT_MODEL).ok()?;
+    let env = std::env::var_os("TURBONACRITH_MODEL_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let (dir, _) = ms::resolve_dir(env.as_deref(), spec).ok()?;
+    ms::missing_files(&dir, spec).is_empty().then_some(dir)
+}
 
 struct Run {
     app: App,
@@ -102,8 +116,14 @@ impl Run {
 
 #[test]
 fn real_compress_and_extract_on_cpu() {
-    if std::env::var_os("TURBONACRITH_MODEL_DIR").is_none() || !Path::new(SAMPLE).exists() {
-        eprintln!("skipped: needs TURBONACRITH_MODEL_DIR and {SAMPLE}");
+    let sample = sample();
+    let Some(model) = installed_model() else {
+        eprintln!("SKIPPED: the model is not installed (set TURBONACRITH_MODEL_DIR, or run `tn model download`)");
+        return;
+    };
+    println!("model: {}", model.display());
+    if !sample.exists() {
+        eprintln!("SKIPPED: no sample text at {}", sample.display());
         return;
     }
     let dir = tn_gui::testutil::temp_dir("real-e2e");
@@ -119,7 +139,8 @@ fn real_compress_and_extract_on_cpu() {
     assert!(status.installed, "model at {}: {:?}", status.folder.display(), status.problem);
 
     // ---- one text file ----
-    let original = std::fs::read(SAMPLE).unwrap();
+    let original = std::fs::read(&sample).unwrap();
+    assert!(original.len() >= 2000, "the sample text must have at least 2,000 bytes");
     let book = dir.join("sample.txt");
     std::fs::write(&book, &original).unwrap();
     run.go(Location::Dir(dir.clone()));

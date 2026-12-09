@@ -1,3 +1,12 @@
-tests/golden/*.orig binary
-tests/golden/*.tnc binary
-tests/golden/*.dir/** binary
+# Every text file is checked out with LF line ends on every system (Windows included), so a
+# checkout has the same bytes everywhere: the build, the shell scripts and the tests rely on it.
+* text=auto eol=lf
+
+# Golden files are byte-exact test data (several have CRLF line ends on purpose): never touched.
+tests/golden/** binary
+
+*.png binary
+*.tnc binary
+*.bin binary
+*.f64 binary
+*.zip binary

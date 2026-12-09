@@ -13,6 +13,10 @@ path = "src/main.rs"
 name = "tn_gui"
 path = "src/lib.rs"
 
+[features]
+# DirectX 12 with the statically linked DXC compiler (Windows MSVC builds; see tn-gpu)
+static-dxc = ["tn-gpu/static-dxc"]
+
 [dependencies]
 tn-model.workspace = true
 tn-cpu.workspace = true

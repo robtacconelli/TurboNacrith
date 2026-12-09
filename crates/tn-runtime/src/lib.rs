@@ -36,6 +36,31 @@
 //! Keep one `LocalProvider` for the life of the application: it keeps the quantized model
 //! and the last engines, so a second run starts at once.
 
+/// The release this program was built as, e.g. `0.1.0-preview.1` (`<package version>-dev` for
+/// a local build); see build.rs. Shown to people only: files record `tn <package version>`.
+pub const BUILD_VERSION: &str = env!("TN_BUILD_VERSION");
+/// The commit it was built from (10 hex digits, or "unknown").
+pub const BUILD_COMMIT: &str = env!("TN_BUILD_COMMIT");
+/// `BUILD_VERSION (commit BUILD_COMMIT)`, for `--version` and About boxes.
+pub const VERSION_LINE: &str = concat!(env!("TN_BUILD_VERSION"), " (commit ", env!("TN_BUILD_COMMIT"), ")");
+
+/// `VERSION_LINE` plus what the files written by this build are: format version, numerics,
+/// model. For `tn --version`.
+pub fn long_version() -> &'static str {
+    static S: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let draft = if tn_codec::container::FORMAT_VERSION == 0 { " (draft: no compatibility promise; files may not open in later versions)" } else { "" };
+        let m = model_store::by_name(model_store::DEFAULT_MODEL).expect("default model");
+        format!(
+            "{VERSION_LINE}\nwrites .tnc format version {}{draft}\nnumerics {}, model {} @ {}",
+            tn_codec::container::FORMAT_VERSION,
+            tn_model::NUMERICS_VERSION,
+            m.repo,
+            &m.revision[..8]
+        )
+    })
+}
+
 pub mod model_store;
 pub mod provider;
 pub mod speed;

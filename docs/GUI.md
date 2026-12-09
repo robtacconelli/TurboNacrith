@@ -7,8 +7,8 @@ while it runs you can watch it and cancel it.
 Crate `crates/tn-gui`, binary `turbonacrith-gui`: one executable, no web runtime.
 
 Screenshots: `docs/screenshots/*.png` are drawn without a display from the test suite, in
-light and dark. `docs/screenshots/real-window/` shows the real binary on a virtual X
-display (`x*`), and the Windows build under Wine (`w*`).
+light and dark (`scripts/gui-test.sh --test screens`). The folder shown as `/home/anna` is a
+test folder; nothing is really compressed (demo backend).
 
 ## The window
 
@@ -243,9 +243,9 @@ turbonacrith-gui --demo [PATH]    # simulated compression, no model needed
 ```
 
 - **Linux**: X11 or Wayland, Vulkan. File dialogs use the desktop portal (`rfd`).
-- **Windows**: build with `CARGO_TARGET_DIR=/work/rust/target-win
-  scripts/build-windows.sh -p tn-gui`. It builds, and it starts and browses under Wine,
-  including the drive list. It has not run on a real Windows machine in this round.
+- **Windows**: native build with the MSVC toolchain (`cargo build --release -p tn-gui`), or
+  cross-compiled on Linux with `scripts/build-windows.sh -p tn-gui` (docs/WINDOWS_BUILD.md).
+  It has run on one real Windows PC (Intel Iris Plus, Vulkan) and under Wine.
 - Settings live in `gui.json` in the platform's config folder (`TURBONACRITH_CONFIG_DIR`
   overrides it). New fields: `show_hidden`, `show_experimental_backends`, `last_folder`,
   `recent_destinations`, `sort`, `sort_ascending`, `show_device_panel`, `store_metadata`.
@@ -331,8 +331,6 @@ driver.
 | `15-finished` | a finished job: "Compressed to 12% of its size …"; the new file selected |
 | `16-measuring-stuck` | a DirectX 12 measurement stuck for over a minute: elapsed time, plain words, Cancel / Use another device |
 | `flow-*` | from the click-through tests (inside an archive, the extract dialog, conflict, delete, compressing, the stuck measurement, 50,000 rows) |
-| `real-window/x*.png` | the real binary under Xvfb (demo backend): start, Add dialog, compressed, inside the archive, delete question |
-| `real-window/w*.png` | the Windows build under Wine: start, and the drive list ("This PC") after Up from `Z:\` |
 
 ## Not verified
 
@@ -342,7 +340,7 @@ driver.
   moved. The real `trash` crate was not called on this machine.
 - Drag and drop in a real window (only through `App::drop_paths`).
 - macOS.
-- Whether the measurement-hang fix helps on the user's Iris Plus. It is tested with the
+- Whether the measurement-hang fix helps on the Intel Iris Plus PC where the hang was seen. It is tested with the
   mock. The fix cannot make DirectX 12 work there; it lets the user leave it.
 
 ## Fonts

@@ -1,0 +1,161 @@
+# Build and test on Linux, Windows and macOS for every push to main and every pull request.
+#
+# Gates (a failure fails the run):
+#   - build, `cargo test --workspace` without the model (tests that need it skip themselves);
+#   - with the real model (pinned revision, cached): the golden files decode and re-encode
+#     identically on the CPU, a fixed sample compresses to the Linux reference bytes, and the
+#     tests run again with the model;
+# Informative only (never fail the run; logs are uploaded as artifacts):
+#   - what the runner's GPU adapter does: `tn devices --speed --verbose`, and the golden check on
+#     that adapter (Metal on macOS, WARP = DirectX 12 in software on Windows, lavapipe on Linux).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  # no debug info in CI builds: faster links, smaller caches
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+  # pinned model revision (crates/tn-runtime/src/model_store.rs); the model cache is keyed on it
+  MODEL_REV: 93efa2f097d58c2a74874c7e644dbc9b0cee75a2
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-22.04 }
+          - { name: windows-x86_64, os: windows-latest }
+          - { name: macos-arm64, os: macos-14 }
+          - { name: macos-x86_64, os: macos-15-intel }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Linux packages (lavapipe for the GUI tests and the GPU probe)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q mesa-vulkan-drivers libvulkan1
+
+      - name: NASM (aws-lc-sys on MSVC)
+        if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Paths
+        run: |
+          # W: the runner's temp folder in a form both bash and native Windows programs accept
+          if [ "$RUNNER_OS" = Windows ]; then W=$(cygpath -m "$RUNNER_TEMP"); X=.exe; else W=$RUNNER_TEMP; X=; fi
+          mkdir -p "$W/probe"
+          { echo "W=$W"; echo "PROBE=$W/probe"; echo "TN=$PWD/target/release/tn$X"; } >> "$GITHUB_ENV"
+
+      - name: Build
+        run: cargo build --release --locked -p tn-cli -p tn-gui
+
+      - name: Version
+        run: |
+          "$TN" --version
+          rustc --version
+
+      - name: Tests without the model
+        run: cargo test --workspace --release --locked
+
+      - name: Model cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/model
+          key: model-smollm2-135m-${{ env.MODEL_REV }}
+
+      - name: Model download (pinned revision, SHA-256 verified)
+        run: |
+          echo "TURBONACRITH_MODEL_DIR=$W/model" >> "$GITHUB_ENV"
+          "$TN" model download --model-dir "$W/model"
+          "$TN" model verify --model-dir "$W/model"
+
+      - name: Golden files on the CPU (cross-OS bit identity)
+        run: |
+          "$TN" golden check tests/golden --devices cpu 2>&1 | tee "$PROBE/golden-cpu.log"
+          grep -q "all golden files decode and re-encode identically" "$PROBE/golden-cpu.log"
+
+      - name: Sample compresses to the Linux reference bytes
+        run: scripts/smoke-test.sh "$TN" "$W/smoke" 2>&1 | tee "$PROBE/smoke.log"
+
+      - name: Tests with the model
+        env:
+          TN_GOLDEN_DEVICES: cpu
+        run: cargo test --workspace --release --locked
+
+      # ---- informative GPU probes: never fail the run ----
+      - name: "Probe: adapters"
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          "$TN" adapters 2>&1 | tee "$PROBE/adapters.log"
+          "$TN" devices 2>&1 | tee "$PROBE/devices.log"
+
+      - name: "Probe: device speed (DirectX 12 = WARP on Windows, FXC compiler)"
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 12
+        run: |
+          [ "$RUNNER_OS" = Windows ] && export TN_BACKENDS=dx12
+          "$TN" devices --speed --verbose 2>&1 | tee "$PROBE/devices-speed-verbose.log"
+
+      - name: "Probe: golden files on the first GPU adapter"
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 25
+        run: |
+          [ "$RUNNER_OS" = Windows ] && export TN_BACKENDS=dx12
+          "$TN" golden check tests/golden --devices 'gpu#0' 2>&1 | tee "$PROBE/golden-gpu0.log"
+          grep -q "all golden files decode and re-encode identically" "$PROBE/golden-gpu0.log"
+
+      - name: "Probe: integer primitives on every adapter"
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          [ "$RUNNER_OS" = Windows ] && export TN_BACKENDS=dx12
+          "$TN" check prims 2>&1 | tee "$PROBE/check-prims.log"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### ${{ matrix.name }}"
+            echo '```'
+            "$TN" --version 2>/dev/null || true
+            for f in adapters golden-cpu smoke golden-gpu0; do
+              [ -f "$PROBE/$f.log" ] && { echo "--- $f"; tail -4 "$PROBE/$f.log"; }
+            done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.name }}
+          path: ${{ runner.temp }}/probe
+          if-no-files-found: ignore

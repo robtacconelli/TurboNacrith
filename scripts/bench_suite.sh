@@ -19,13 +19,13 @@
 #   scripts/bench_suite.sh --refs general          # also gzip, bzip2, xz, zstd, brotli (see REFERENCE SYSTEMS below)
 #
 # Options (each also as an environment variable of the name in brackets):
-#   --files "F..."     input files [FILES]; default: $ALICE and the first 1,000,000 bytes of $ENWIK8
+#   --files "F..."     input files [FILES]; default: $ALICE (else $TN_TEST_TEXT) and the first 1,000,000 bytes of $ENWIK8
 #   --devices "D..."   values of `tn --device` [DEVICES]; default "gpu cpu"; a GPU device is skipped if `tn devices` lists no hardware adapter
 #   --streams "S..."   stream counts [STREAMS]; default "1 8 32 64"; N forces N streams per block, "default" uses the tool's own rule
 #   --reps N           repetitions per configuration [REPS]; default 3; the summary reports the median
 #   --out DIR          where results go [OUT]; default bench-results/<UTC time> in the repository
 #   --tn PATH          the tn binary [TN]; default $CARGO_TARGET_DIR/release/tn, else target/release/tn
-#   --lock FILE        lock held for the whole session [LOCK]; default the shared GPU bench lock if its folder exists; --no-lock disables
+#   --lock FILE        lock held for the whole session [LOCK]; default $TN_GPU_LOCK if set; --no-lock disables
 #   --max-load X       wait before each run until the 1-minute load average is below X [MAX_LOAD]; default: do not wait, only record
 #   --refs "R..."      reference systems to run as well [REFS]: general, cuda, nacrith, tnpy; default none
 #   --extra "ARGS"     extra arguments for `tn compress` [EXTRA], e.g. "--att16"
@@ -37,15 +37,16 @@ set -u
 unset DISPLAY XAUTHORITY
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-ALICE=${ALICE:-/work/TurboNacrith/benchmark/alice29.txt}
-ENWIK8=${ENWIK8:-/work/basalt-smol/Nacrith-GPU/enwik8}
+[ -n "${TN_DEV_ENV:-}" ] && . "$TN_DEV_ENV"   # optional: toolchain, TMPDIR, TURBONACRITH_MODEL_DIR (see scripts/README.md)
+ALICE=${ALICE:-${TN_TEST_TEXT:-}}
+ENWIK8=${ENWIK8:-}
 FILES=${FILES:-}
 DEVICES=${DEVICES:-gpu cpu}
 STREAMS=${STREAMS:-1 8 32 64}
 REPS=${REPS:-3}
 OUT=${OUT:-}
 TN=${TN:-}
-LOCK=${LOCK-/work/basalt-smol/.tmp/gpu-bench.lock}
+LOCK=${LOCK-${TN_GPU_LOCK:-}}
 MAX_LOAD=${MAX_LOAD:-}
 REFS=${REFS:-}
 EXTRA=${EXTRA:-}
@@ -316,8 +317,8 @@ run_tn() { # file device streams rep
 # protocol before the official session; they were not run when this script was written.
 # ---------------------------------------------------------------------------------------
 REF_PYTHON=${REF_PYTHON:-python3}
-REF_NACRITH_DIR=${REF_NACRITH_DIR:-/work/basalt-smol/Nacrith-GPU}
-REF_TNPY_DIR=${REF_TNPY_DIR:-/work/TurboNacrith}
+REF_NACRITH_DIR=${REF_NACRITH_DIR:-}   # a checkout of Nacrith-GPU
+REF_TNPY_DIR=${REF_TNPY_DIR:-}         # a checkout of the Python TurboNacrith
 
 run_ref() { # label device file rep compress-command decompress-command   (commands use $IN and $OUTF)
   local label=$1 dev=$2 file=$3 rep=$4 ccmd=$5 dcmd=$6

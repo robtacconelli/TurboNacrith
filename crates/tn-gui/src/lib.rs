@@ -28,3 +28,5 @@ pub mod worker;
 
 pub const APP_NAME: &str = "TurboNacrith";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The release and commit this build was made from (shown in About and `--help`; see tn-runtime/build.rs).
+pub const APP_BUILD: &str = tn_runtime::VERSION_LINE;

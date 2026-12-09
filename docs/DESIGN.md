@@ -210,7 +210,7 @@ The model + tables hash can be stored too as a cheap end-to-end guard.
 
 ## Performance notes
 
-See README.md for measured numbers. The main levers left:
+See [DEVELOPMENT.md](DEVELOPMENT.md) for measured numbers (indicative). The main levers left:
 - GEMM: `gemm_tiled` is a plain 64x64 tile with 4x4 per thread. Larger register tiles and double buffering would help.
 - attention: one workgroup per (row, head) re-reads K/V for each of the 3 query heads of a KV group. Grouping them, and
   i32 partial sums instead of the 64-bit adds, are both easy wins.

@@ -46,6 +46,10 @@ impl Rig {
         if let Some(model) = std::env::var_os("TURBONACRITH_MODEL_DIR") {
             app.path_alias.push((PathBuf::from(model), "/home/anna/.cache/turbonacrith/smollm2-135m".to_string()));
         }
+        // the per-user cache of the machine running the tests never shows in a screenshot either
+        if let Ok(cache) = tn_runtime::model_store::cache_dir() {
+            app.path_alias.push((cache, "/home/anna/.cache/turbonacrith".to_string()));
+        }
         // never the real trash, never a real program: everything stays in the test tree
         let shell = Arc::new(FakeShell::new(Some(base.join(".trash"))));
         app.shell = shell.clone();

@@ -383,7 +383,10 @@ impl App {
         explorer.show_hidden = config.show_hidden;
         explorer.sort = config.sort;
         explorer.ascending = config.sort_ascending;
-        let view_dir = std::env::temp_dir().join(format!("turbonacrith-view-{}", std::process::id()));
+        // one folder per App (the tests run several Apps in one process, and each removes its own at the end)
+        static APPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = APPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let view_dir = std::env::temp_dir().join(format!("turbonacrith-view-{}-{n}", std::process::id()));
         let mut app = App {
             config,
             store,

@@ -16,3 +16,4 @@ brotli.workspace = true
 [dev-dependencies]
 tn-cpu.workspace = true
 tn-gpu.workspace = true
+directories.workspace = true

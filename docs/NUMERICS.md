@@ -1,7 +1,7 @@
 # TurboNacrith numerics: integer-only forward pass (SmolLM2-135M)
 
-Status: recommendation from the integer study (2026-12-09). The scripts are in `study/` (`sim.py`, `run.py`),
-the raw results are in `study/results.jsonl`, and the lab record is in turbonacrith-research/NOTEBOOK.md.
+Status: recommendation from the integer study (2026-12-09). The study's scripts, raw results and lab record are
+kept in the project's research record, which is not part of this repository.
 
 ## Why integers
 Integer addition is associative. If every value that can influence the coded probabilities is an integer, and

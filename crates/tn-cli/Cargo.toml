@@ -8,6 +8,10 @@ license.workspace = true
 name = "tn"
 path = "src/main.rs"
 
+[features]
+# DirectX 12 with the statically linked DXC compiler (Windows MSVC builds; see tn-gpu)
+static-dxc = ["tn-gpu/static-dxc"]
+
 [dependencies]
 tn-model.workspace = true
 tn-cpu.workspace = true

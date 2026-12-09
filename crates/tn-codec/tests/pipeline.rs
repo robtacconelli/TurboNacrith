@@ -1,6 +1,7 @@
 //! End-to-end tests of the pipeline and the container around a fake model
-//! (`tn_codec::mock`), with the real tokenizer. Needs `tokenizer.json`:
-//! set TURBONACRITH_MODEL_DIR (the tests are skipped with a note otherwise).
+//! (`tn_codec::mock`), with the real tokenizer. Needs `tokenizer.json`: from
+//! TURBONACRITH_MODEL_DIR, else from the per-user model cache that `tn model download` fills
+//! (the tests are skipped with a note otherwise).
 
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -10,8 +11,12 @@ use tn_codec::pipeline::{self, DecodeOptions, Params};
 use tn_codec::Progress;
 
 fn tokenizer_path() -> Option<PathBuf> {
-    let dir = std::env::var_os("TURBONACRITH_MODEL_DIR")?;
-    let p = PathBuf::from(dir).join("tokenizer.json");
+    let dir = match std::env::var_os("TURBONACRITH_MODEL_DIR").filter(|v| !v.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        // the cache folder of tn-runtime's model_store (pinned revision 93efa2f0)
+        None => directories::ProjectDirs::from("", "", "turbonacrith")?.cache_dir().join("models").join("smollm2-135m-93efa2f0"),
+    };
+    let p = dir.join("tokenizer.json");
     p.exists().then_some(p)
 }
 
@@ -20,7 +25,7 @@ macro_rules! provider {
         match tokenizer_path() {
             Some(p) => MockProvider::new(&p),
             None => {
-                eprintln!("SKIPPED: set TURBONACRITH_MODEL_DIR to a folder with tokenizer.json");
+                eprintln!("SKIPPED: no tokenizer.json (set TURBONACRITH_MODEL_DIR, or run `tn model download`)");
                 return;
             }
         }

@@ -1,6 +1,6 @@
 # `.tnc` container format: draft v0 (revision 3)
 
-> **Status: DRAFT. Not frozen.** Anything here may change until the user approves format version 1.
+> **Status: DRAFT. Not frozen.** Anything here may change until format version 1 is released.
 > Files written in draft versions (format version 0) carry no compatibility promise.
 
 This is the file format of the portable Rust/wgpu TurboNacrith. It is a new format. It is unrelated to Nacrith's NC05/NC06
@@ -331,6 +331,20 @@ but a different encoder version may produce different (equally valid) blob bytes
 
 ## 8. Open points (to settle before v1)
 
+### Decisions already taken for format version 1 (not applied yet)
+
+Format version 1 is not frozen and nothing below changes what this build writes (format version 0). These choices
+were made for it (2026-12-09):
+
+- **Predictor: the language model alone.** The adaptive head (`--adaptive-head`, NUMERICS.md appendix A) is not
+  part of version 1: it gained at most 0.63 % on the measured texts and needs the logits on the host.
+- **Attention: 8-bit (`att8`) only.** The int16 variant (`--att16`) gained about 0.07 % (0.92571 against 0.92503 bpb
+  on alice29) for twice the KV memory and slower decoding.
+- **Default stream cap: 32 streams per block.** This is encoder policy (the header carries only upper bounds), but it
+  is the default version 1 ships with.
+
+What remains open is listed below.
+
 - **Fixed overhead.** Header, block metadata and end record take about 340 bytes for a single-block file (header 226,
   of which the model identification is 104 and the tokenizer hash 36). On a small file that is visible in the
   whole-file ratio. A compact form is possible (revision as 20 raw bytes, a registry id instead of repository + hashes)
@@ -340,8 +354,8 @@ but a different encoder version may produce different (equally valid) blob bytes
   together steps them in groups. Every stream start costs about 30 bytes of context (20 to 38 measured) plus 4 bytes
   of metadata, and streams are what makes decompression fast. Measured (research notebook, 2026-12-09): one stream
   per 2048 tokens costs 1.4 to 1.8 % on 50 to 150 KB texts and cuts their decompression time by a third to a half;
-  64 streams instead of 32 on 1 MB of Wikipedia text cost 1.1 % and cut it by 35 %. To decide before v1: the density
-  (4096 or 2048 tokens per stream) and the cap (32, 64 or more).
+  64 streams instead of 32 on 1 MB of Wikipedia text cost 1.1 % and cut it by 35 %. Still to decide before v1: the
+  density (4096 or 2048 tokens per stream); the cap is decided (32, see above).
 - Whether streams or blocks may share a warm-up prefix (better ratio, but less independent).
 - A per-segment choice between the model and Brotli for text the model predicts badly (base64, hex dumps).
 - A text mode for valid text in other encodings (Latin-1, UTF-16), which is binary today.
