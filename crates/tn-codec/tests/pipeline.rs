@@ -744,3 +744,149 @@ fn front_end_api_typed_errors_entries_verify_probe() {
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+/// Part of an archive: only the blocks that hold the chosen files are decoded, paths are
+/// re-rooted below the folder being looked at, "keep both" renames instead of refusing, and
+/// `test_file` decodes everything without writing.
+#[test]
+fn selected_entries_keep_both_and_test() {
+    use tn_codec::archive::{blocks_for, free_name, select_entries, ExtractOptions, RangeFilter};
+    use tn_codec::container::{Entry, EntryKind};
+    use tn_codec::files::{self, WriteOptions};
+    let mut prov = provider!();
+    let base = std::env::temp_dir().join(format!("tn-codec-select-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let src = base.join("lib");
+    std::fs::create_dir_all(src.join("sub/deeper")).unwrap();
+    let t = text(12_000);
+    let data: Vec<(&str, Vec<u8>)> = vec![
+        ("a.txt", t[..3000].as_bytes().to_vec()),
+        ("b.txt", t[3000..6000].as_bytes().to_vec()),
+        ("c.txt", t[6000..9000].as_bytes().to_vec()),
+        ("sub/d.txt", t[9000..11_000].as_bytes().to_vec()),
+        ("sub/deeper/f.txt", t[11_000..].as_bytes().to_vec()),
+        ("sub/e.bin", noise(2500, 3)),
+        ("empty.txt", Vec::new()),
+    ];
+    for (n, d) in &data {
+        std::fs::write(src.join(n), d).unwrap();
+    }
+    let p = Params { block_size: 2000, max_streams: 2, min_stream_tokens: 16, ..Default::default() };
+    let tnc = base.join("lib.tnc");
+    let w = WriteOptions { no_metadata: true, ..Default::default() };
+    files::compress_paths_with(std::slice::from_ref(&src), &tnc, w, &p, &mut prov, &Progress::new()).unwrap();
+    let idx = files::inspect_file(&tnc, false).unwrap();
+    let total_blocks = idx.blocks.len() as u64;
+    assert!(total_blocks >= 7, "{total_blocks}");
+    let read = |p: PathBuf| std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    let names = |dir: &std::path::Path| {
+        let mut v: Vec<String> = Vec::new();
+        fn walk(d: &std::path::Path, root: &std::path::Path, v: &mut Vec<String>) {
+            for e in std::fs::read_dir(d).unwrap() {
+                let p = e.unwrap().path();
+                v.push(p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"));
+                if p.is_dir() {
+                    walk(&p, root, v);
+                }
+            }
+        }
+        walk(dir, dir, &mut v);
+        v.sort();
+        v
+    };
+
+    // one file from the top: only its blocks are decoded
+    let d1 = base.join("one");
+    let prog = Progress::new();
+    let (st, rep) = files::extract_archive_selected(&tnc, &d1, &["lib/b.txt".to_string()], "", ExtractOptions::default(), &DecodeOptions::default(), &mut prov, &prog).unwrap();
+    assert_eq!(read(d1.join("lib/b.txt")), data[1].1);
+    assert_eq!(names(&d1), ["lib", "lib/b.txt"]);
+    assert_eq!(rep.files, 1);
+    assert!(st.blocks >= 2 && st.blocks <= 3, "3000 bytes span 2 or 3 blocks of 2000, not {} of {total_blocks}", st.blocks);
+    assert_eq!(st.original, prog.snapshot().total_bytes);
+    assert!(st.original < 7000, "{}", st.original);
+    assert_eq!(prog.snapshot().entry_path, "lib/b.txt");
+
+    // a folder chosen inside the folder "lib": paths lose the "lib/" prefix
+    let d2 = base.join("two");
+    files::extract_archive_selected(&tnc, &d2, &["lib/sub".to_string()], "lib", ExtractOptions::default(), &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap();
+    assert_eq!(names(&d2), ["sub", "sub/d.txt", "sub/deeper", "sub/deeper/f.txt", "sub/e.bin"]);
+    assert_eq!(read(d2.join("sub/e.bin")), data[5].1);
+    assert_eq!(read(d2.join("sub/deeper/f.txt")), data[4].1);
+
+    // everything below a folder, and two names at once
+    let d3 = base.join("three");
+    files::extract_archive_selected(&tnc, &d3, &[], "lib/sub", ExtractOptions::default(), &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap();
+    assert_eq!(names(&d3), ["d.txt", "deeper", "deeper/f.txt", "e.bin"]);
+    let d4 = base.join("four");
+    files::extract_archive_selected(&tnc, &d4, &["lib/empty.txt".to_string(), "lib/c.txt".to_string()], "lib", ExtractOptions::default(), &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap();
+    assert_eq!(names(&d4), ["c.txt", "empty.txt"]);
+    assert_eq!(read(d4.join("c.txt")), data[2].1);
+    // only an empty file: no block at all, no model needed
+    let d5 = base.join("five");
+    let (st, _) = files::extract_archive_selected(&tnc, &d5, &["lib/empty.txt".to_string()], "lib", ExtractOptions::default(), &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap();
+    assert_eq!((st.blocks, st.original, st.engine.is_none()), (0, 0, true));
+    assert_eq!(read(d5.join("empty.txt")), b"");
+    // nothing matches
+    let e = files::extract_archive_selected(&tnc, &base.join("six"), &["lib/nope".to_string()], "", ExtractOptions::default(), &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap_err();
+    assert!(format!("{e:#}").contains("matches"), "{e:#}");
+    assert!(!base.join("six").exists());
+
+    // the same file again: refused by default, kept both with `rename_existing`
+    let e = files::extract_archive_selected(&tnc, &d1, &["lib/b.txt".to_string()], "", ExtractOptions::default(), &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap_err();
+    assert!(format!("{e:#}").contains("exists"), "{e:#}");
+    std::fs::write(d1.join("lib/b.txt"), b"mine").unwrap();
+    let keep = ExtractOptions { rename_existing: true, ..Default::default() };
+    let (_, rep) = files::extract_archive_selected(&tnc, &d1, &["lib/b.txt".to_string()], "", keep, &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap();
+    assert_eq!(read(d1.join("lib/b.txt")), b"mine", "the existing file is left alone");
+    assert_eq!(read(d1.join("lib/b (2).txt")), data[1].1);
+    assert_eq!(rep.renamed, vec![("lib/b.txt".to_string(), d1.join("lib/b (2).txt"))]);
+    // whole archive with rename: every clash gets a new name, nothing is replaced
+    let (_, rep) = files::extract_archive(&tnc, &d2, keep, &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap();
+    assert!(rep.renamed.is_empty(), "d2 holds 'sub', not 'lib': {:?}", rep.renamed);
+    let (_, rep) = files::extract_archive(&tnc, &d2, keep, &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap();
+    assert_eq!(rep.renamed.len(), 7, "{:?}", rep.renamed);
+    assert_eq!(read(d2.join("lib/sub/e (2).bin")), data[5].1);
+    assert_eq!(free_name(&d2.join("lib/.hidden"), &|_| false), d2.join("lib/.hidden"));
+    std::fs::write(d2.join("lib/.hidden"), b"").unwrap();
+    assert_eq!(free_name(&d2.join("lib/.hidden"), &|_| false), d2.join("lib/.hidden (2)"));
+    assert_eq!(free_name(&d2.join("lib/a.txt"), &|p| p.ends_with("a (2).txt")), d2.join("lib/a (3).txt"));
+
+    // test: decodes everything, writes nothing; damage is found
+    let st = files::test_file(&tnc, &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap();
+    assert_eq!((st.blocks, st.original), (total_blocks, 12_000 + 2500));
+    let single = base.join("a.txt.tnc");
+    files::compress_file(&src.join("a.txt"), &single, false, &p, &mut prov, &Progress::new()).unwrap();
+    assert_eq!(files::test_file(&single, &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap().original, 3000);
+    let mut bytes = std::fs::read(&tnc).unwrap();
+    let at = idx.blocks[1].payload_pos as usize + 3;
+    bytes[at] ^= 0x40;
+    let broken = base.join("broken.tnc");
+    std::fs::write(&broken, &bytes).unwrap();
+    let e = files::test_file(&broken, &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap_err();
+    assert!(format!("{e:#}").contains("block 1"), "{e:#}");
+
+    // the pieces on their own
+    let f = |p: &str, size| Entry { kind: EntryKind::File, path: p.into(), size, ..Default::default() };
+    let d = |p: &str| Entry { kind: EntryKind::Dir, path: p.into(), ..Default::default() };
+    let table = vec![d("x"), f("x/a", 5), f("x/y/b", 0), f("x/y/c", 7), f("z", 3)];
+    let s = select_entries(&table, &["x/y".into()], "x").unwrap();
+    assert_eq!(s.entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["y/b", "y/c"]);
+    assert_eq!(s.ranges, vec![5..12]);
+    let s = select_entries(&table, &[], "").unwrap();
+    assert_eq!((s.entries.len(), s.ranges.clone()), (5, vec![0..5, 5..12, 12..15]));
+    assert_eq!(select_entries(&table, &["x".into()], "x").unwrap().entries.len(), 3, "the base folder means what is inside it, not itself");
+    assert!(select_entries(&table, &["xa".into()], "").is_err(), "a prefix of a name is not a folder");
+    assert_eq!(blocks_for(&[(0, 4), (4, 4), (8, 4), (12, 3)], &[5..9]), [false, true, true, false]);
+    let mut got = Vec::new();
+    {
+        let mut rf = RangeFilter::new(&mut got, vec![0..10, 20..30], vec![5..8, 22..25, 28..40]);
+        use std::io::Write;
+        let stream: Vec<u8> = (0..10u8).chain(20..30u8).collect();
+        rf.write_all(&stream[..7]).unwrap();
+        rf.write_all(&stream[7..]).unwrap();
+        assert!(rf.write_all(b"!").is_err(), "more than the blocks hold");
+    }
+    assert_eq!(got, [5, 6, 7, 22, 23, 24, 28, 29]);
+    std::fs::remove_dir_all(&base).unwrap();
+}

@@ -736,8 +736,23 @@ fn decode_streams(eng: &mut Engine, meta: &BlockMeta, payload: &[u8], bos: u32, 
 /// Decompress a `.tnc` file to `out`. Every block is checked against its checksum and the
 /// whole output against the BLAKE3 of the original. Errors say which block is affected.
 pub fn decompress<R: Read + Seek>(r: &mut R, out: &mut dyn Write, prov: &mut dyn ModelProvider, opts: &DecodeOptions, prog: &Progress) -> Result<DecompressStats> {
+    decompress_some(r, out, prov, opts, prog, None)
+}
+
+/// Decompress only the blocks with `keep[block index] == true` (blocks are independent, so
+/// the others are skipped without model work) and write their bytes to `out`, in file order.
+/// `keep` must have one entry per block. Every block of the file is still checked against
+/// its payload checksum before anything is decoded, and every decoded block against its
+/// block checksum; the BLAKE3 of the whole content is checked only when every block is kept.
+/// The statistics and the progress totals count the kept blocks only. Used to extract some
+/// entries of an archive (`files::extract_archive_selected`).
+pub fn decompress_blocks<R: Read + Seek>(r: &mut R, out: &mut dyn Write, prov: &mut dyn ModelProvider, opts: &DecodeOptions, prog: &Progress, keep: &[bool]) -> Result<DecompressStats> {
+    decompress_some(r, out, prov, opts, prog, Some(keep))
+}
+
+fn decompress_some<R: Read + Seek>(r: &mut R, out: &mut dyn Write, prov: &mut dyn ModelProvider, opts: &DecodeOptions, prog: &Progress, keep: Option<&[bool]>) -> Result<DecompressStats> {
     let mut model: Option<(ModelInfo, Arc<TextTokenizer>, Engine)> = None;
-    let res = decompress_inner(r, out, prov, opts, prog, &mut model);
+    let res = decompress_inner(r, out, prov, opts, prog, &mut model, keep);
     if let Some((_, _, e)) = model {
         if res.as_ref().map(|_| true).unwrap_or_else(is_cancelled) {
             prov.recycle(e);
@@ -749,13 +764,27 @@ pub fn decompress<R: Read + Seek>(r: &mut R, out: &mut dyn Write, prov: &mut dyn
     res
 }
 
-fn decompress_inner<R: Read + Seek>(r: &mut R, out: &mut dyn Write, prov: &mut dyn ModelProvider, opts: &DecodeOptions, prog: &Progress, model: &mut Option<(ModelInfo, Arc<TextTokenizer>, Engine)>) -> Result<DecompressStats> {
+#[allow(clippy::too_many_arguments)]
+fn decompress_inner<R: Read + Seek>(r: &mut R, out: &mut dyn Write, prov: &mut dyn ModelProvider, opts: &DecodeOptions, prog: &Progress, model: &mut Option<(ModelInfo, Arc<TextTokenizer>, Engine)>, keep: Option<&[bool]>) -> Result<DecompressStats> {
     let t_start = Instant::now();
     prog.set_phase(Phase::Scanning);
-    let idx = scan(r, true)?;
+    let mut idx = scan(r, true)?;
+    let mut whole = true;
+    if let Some(keep) = keep {
+        if keep.len() != idx.blocks.len() {
+            bail!("internal error: a selection of {} blocks for a file of {} blocks", keep.len(), idx.blocks.len());
+        }
+        whole = keep.iter().all(|k| *k);
+        let mut i = 0;
+        idx.blocks.retain(|_| {
+            i += 1;
+            keep[i - 1]
+        });
+    }
     let h = &idx.header;
-    prog.set_total(idx.trailer.original_size);
-    let mut st = DecompressStats { original: idx.trailer.original_size, compressed: idx.file_len, blocks: idx.blocks.len() as u64, tokens: idx.tokens(), max_streams: idx.max_streams(), ..Default::default() };
+    let original: u64 = if whole { idx.trailer.original_size } else { idx.blocks.iter().map(|b| b.meta.original_len).sum() };
+    prog.set_total(original);
+    let mut st = DecompressStats { original, compressed: idx.file_len, blocks: idx.blocks.len() as u64, tokens: idx.tokens(), max_streams: idx.max_streams(), ..Default::default() };
     prog.set_total_tokens(st.tokens);
     prog.set_total_blocks(st.blocks);
     let head_shift = h.predictor_value(container::KEY_ADAPTIVE_HEAD).map(|k| k as u32);
@@ -833,7 +862,7 @@ fn decompress_inner<R: Read + Seek>(r: &mut R, out: &mut dyn Write, prov: &mut d
     prog.set_phase(Phase::Verifying);
     let t = Instant::now();
     out.flush().context("writing the output")?;
-    if hasher.finalize().as_bytes()[..] != idx.trailer.checksum[..] {
+    if whole && hasher.finalize().as_bytes()[..] != idx.trailer.checksum[..] {
         return Err(FormatError::Corrupt("whole-file BLAKE3 mismatch although every block passed its checksum".into()).into());
     }
     prog.lap(Bucket::Host, t);

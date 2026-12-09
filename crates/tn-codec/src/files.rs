@@ -238,6 +238,69 @@ pub fn extract_archive(input: &Path, dest: &Path, xopts: ExtractOptions, opts: &
     Ok((st, report))
 }
 
+/// Extract some entries of an archive below `dest` (see `archive::select_entries` for what
+/// `paths` and `base` mean). Only the blocks that hold bytes of the chosen files are decoded
+/// (blocks are independent); the chosen files are checked against their own checksums and
+/// every decoded block against its block checksum, but the BLAKE3 of the whole content is
+/// not checked unless every block had to be decoded. Every payload checksum of the file is
+/// checked before anything is created. Same safety rules and clean-up as `extract_archive`.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_archive_selected(input: &Path, dest: &Path, paths: &[String], base: &str, xopts: ExtractOptions, opts: &DecodeOptions, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<(DecompressStats, ExtractReport)> {
+    let idx = inspect_file(input, true)?;
+    let Some(entries) = idx.trailer.entries.as_deref() else { return Err(CodecError::NotArchive { path: input.to_path_buf() }.into()) };
+    let sel = archive::select_entries(entries, paths, base)?;
+    let spans: Vec<(u64, u64)> = idx.blocks.iter().map(|b| (b.meta.original_offset, b.meta.original_len)).collect();
+    let keep = archive::blocks_for(&spans, &sel.ranges);
+    let kept: Vec<std::ops::Range<u64>> = spans.iter().zip(&keep).filter(|(_, k)| **k).map(|(&(o, l), _)| o..o + l).collect();
+    // the progress counts decoded bytes; name each chosen file over the decoded bytes up to its end
+    let decoded_before = |x: u64| kept.iter().map(|b| x.clamp(b.start, b.end) - b.start).sum::<u64>();
+    let mut shown = Vec::new();
+    let mut last = 0u64;
+    let files: Vec<&container::Entry> = sel.entries.iter().filter(|e| e.kind == container::EntryKind::File).collect();
+    let mut ranges = sel.ranges.iter();
+    for e in &files {
+        let end = if e.size > 0 { decoded_before(ranges.next().map(|r| r.end).unwrap_or(0)) } else { last };
+        shown.push((e.path.clone(), end.saturating_sub(last)));
+        last = last.max(end);
+    }
+    prog.set_entries(shown);
+    let f = File::open(input).with_context(|| format!("cannot open {}", input.display()))?;
+    let mut reader = BufReader::with_capacity(1 << 20, f);
+    let mut sink = ArchiveSink::new(dest, sel.entries, xopts)?;
+    let st = {
+        let mut filter = archive::RangeFilter::new(&mut sink, kept, sel.ranges);
+        pipeline::decompress_blocks(&mut reader, &mut filter, prov, opts, prog, &keep)?
+    };
+    let report = sink.finish()?;
+    Ok((st, report))
+}
+
+/// Decode a `.tnc` file completely and write nothing: checks every block checksum, the
+/// BLAKE3 of the whole content and, for an archive, every file's checksum and that the
+/// content matches the file table. The same pass as `WriteOptions::verify`. An error names
+/// what is wrong (the block, or the archive entry).
+pub fn test_file(input: &Path, opts: &DecodeOptions, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<DecompressStats> {
+    let f = File::open(input).with_context(|| format!("cannot open {}", input.display()))?;
+    let mut r = BufReader::with_capacity(1 << 20, f);
+    let entries = pipeline::scan(&mut r, true)?.trailer.entries;
+    r.seek(SeekFrom::Start(0))?;
+    decode_and_check(&mut r, entries.as_deref(), opts, prov, prog)
+}
+
+/// Decode `r` into nothing, checking an archive's content against `entries`.
+fn decode_and_check(r: &mut BufReader<File>, entries: Option<&[container::Entry]>, opts: &DecodeOptions, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<DecompressStats> {
+    match entries {
+        None => pipeline::decompress(r, &mut std::io::sink(), prov, opts, prog),
+        Some(entries) => {
+            archive::announce(prog, entries);
+            let mut sink = VerifySink::new(entries);
+            let st = pipeline::decompress(r, &mut sink, prov, opts, prog)?;
+            sink.finish()?;
+            Ok(st)
+        }
+    }
+}
+
 /// The header of a `.tnc` file (is it a single file or an archive, which model, ...).
 pub fn read_header(input: &Path) -> Result<Header> {
     let f = File::open(input).with_context(|| format!("cannot open {}", input.display()))?;

@@ -311,6 +311,10 @@ pub struct ExtractOptions {
     pub keep_special_mode_bits: bool,
     /// do not create symbolic links (always the case outside Unix)
     pub skip_links: bool,
+    /// "keep both": a file or link whose name is already used at the destination is created
+    /// under a free name instead (`notes.txt` -> `notes (2).txt`); the existing one is left
+    /// alone. Ignored when `overwrite` is set.
+    pub rename_existing: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -320,6 +324,136 @@ pub struct ExtractReport {
     pub links: u64,
     /// entries that were not created, with the reason
     pub skipped: Vec<String>,
+    /// entries created under another name (`ExtractOptions::rename_existing`): the entry's
+    /// path and where it was written
+    pub renamed: Vec<(String, PathBuf)>,
+}
+
+/// A free name for `path` in its folder: `notes.txt` -> `notes (2).txt`, `book.txt.tnc` ->
+/// `book (2).txt.tnc`, `README` -> `README (2)`. Also avoids `taken` (names promised to an
+/// earlier entry of the same run).
+pub fn free_name(path: &Path, taken: &dyn Fn(&Path) -> bool) -> PathBuf {
+    let used = |p: &Path| std::fs::symlink_metadata(p).is_ok() || taken(p);
+    if !used(path) {
+        return path.to_path_buf();
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    // keep double extensions together, but not a leading dot (".profile" -> ".profile (2)")
+    let (stem, ext) = match name.char_indices().skip(1).find(|(_, c)| *c == '.') {
+        Some((i, _)) => (&name[..i], &name[i..]),
+        None => (name.as_str(), ""),
+    };
+    for n in 2u64.. {
+        let candidate = path.with_file_name(format!("{stem} ({n}){ext}"));
+        if !used(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// The entries of an archive that a selection names, for extracting part of it.
+#[derive(Clone, Debug, Default)]
+pub struct Selected {
+    /// the chosen entries in table order, with their paths made relative to the base folder
+    pub entries: Vec<Entry>,
+    /// content byte ranges of the chosen files, in order (empty files have none)
+    pub ranges: Vec<std::ops::Range<u64>>,
+}
+
+/// Choose entries of `entries` (an archive's file table): `paths` names entries of the
+/// archive; a path that is a folder brings everything below it (whether or not the folder
+/// has an entry of its own). An empty `paths` means everything below `base`. `base` is a
+/// folder inside the archive ("" = the top): only entries below it are chosen, and their
+/// paths lose that prefix, so that `docs/a.txt` chosen in `docs` extracts as `a.txt`.
+pub fn select_entries(entries: &[Entry], paths: &[String], base: &str) -> Result<Selected> {
+    let base = base.trim_matches('/');
+    let below = |p: &str, dir: &str| dir.is_empty() || p.strip_prefix(dir).is_some_and(|r| r.starts_with('/'));
+    let mut out = Selected::default();
+    let mut offset = 0u64;
+    for e in entries {
+        let start = offset;
+        if e.kind == EntryKind::File {
+            offset += e.size;
+        }
+        if !below(&e.path, base) {
+            continue;
+        }
+        let chosen = paths.is_empty() || paths.iter().any(|s| {
+            let s = s.trim_matches('/');
+            e.path == s || below(&e.path, s)
+        });
+        if !chosen {
+            continue;
+        }
+        let rel = if base.is_empty() { e.path.clone() } else { e.path[base.len() + 1..].to_string() };
+        if e.kind == EntryKind::File && e.size > 0 {
+            out.ranges.push(start..start + e.size);
+        }
+        out.entries.push(Entry { path: rel, ..e.clone() });
+    }
+    if out.entries.is_empty() {
+        bail!("no entry of the archive matches the selection");
+    }
+    Ok(out)
+}
+
+/// Which blocks hold bytes of `ranges`: one flag per block of `blocks` (original offset and
+/// length of each block, in file order).
+pub fn blocks_for(blocks: &[(u64, u64)], ranges: &[std::ops::Range<u64>]) -> Vec<bool> {
+    blocks.iter().map(|&(off, len)| ranges.iter().any(|r| r.start < off + len && off < r.end)).collect()
+}
+
+/// Sits between a decoder that delivers the bytes of some blocks only (`decompress_blocks`)
+/// and an output that wants the bytes of some files only (an `ArchiveSink` made from
+/// `Selected::entries`): passes on exactly the bytes inside `ranges`.
+pub struct RangeFilter<'a> {
+    inner: &'a mut dyn Write,
+    /// content ranges of the decoded blocks, in order
+    blocks: Vec<std::ops::Range<u64>>,
+    wanted: Vec<std::ops::Range<u64>>,
+    /// index into `blocks` and content position of the next byte that arrives
+    block: usize,
+    pos: u64,
+}
+
+impl<'a> RangeFilter<'a> {
+    pub fn new(inner: &'a mut dyn Write, blocks: Vec<std::ops::Range<u64>>, wanted: Vec<std::ops::Range<u64>>) -> RangeFilter<'a> {
+        let pos = blocks.first().map(|b| b.start).unwrap_or(0);
+        RangeFilter { inner, blocks, wanted, block: 0, pos }
+    }
+}
+
+impl Write for RangeFilter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut rest = buf;
+        while !rest.is_empty() {
+            let Some(b) = self.blocks.get(self.block).cloned() else {
+                return Err(std::io::Error::other("more data than the selected blocks hold"));
+            };
+            if self.pos >= b.end {
+                self.block += 1;
+                if let Some(next) = self.blocks.get(self.block) {
+                    self.pos = next.start;
+                }
+                continue;
+            }
+            let n = (b.end - self.pos).min(rest.len() as u64) as usize;
+            let (start, end) = (self.pos, self.pos + n as u64);
+            for w in &self.wanted {
+                let (a, z) = (w.start.max(start), w.end.min(end));
+                if a < z {
+                    self.inner.write_all(&rest[(a - start) as usize..(z - start) as usize])?;
+                }
+            }
+            self.pos = end;
+            rest = &rest[n..];
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Why a path component cannot be created on Windows, or `None`.
@@ -392,7 +526,7 @@ impl ArchiveSink {
                     return Err(CodecError::UnsupportedName { entry: e.path.clone(), reason: why.to_string() }.into());
                 }
             }
-            if !opts.overwrite && e.kind != EntryKind::Dir {
+            if !opts.overwrite && !opts.rename_existing && e.kind != EntryKind::Dir {
                 let p = root.join(&e.path);
                 if std::fs::symlink_metadata(&p).is_ok() {
                     return Err(CodecError::OutputExists { path: p }.into());
@@ -446,6 +580,12 @@ impl ArchiveSink {
         if let Ok(md) = std::fs::symlink_metadata(&p) {
             if self.created_lower.contains(&lower) {
                 return Err(CodecError::UnsafeEntry { entry: rel.to_string(), reason: "it would overwrite a file created by an earlier entry (the names differ only by case on this file system)".into() }.into());
+            }
+            if self.opts.rename_existing && !self.opts.overwrite {
+                let free = free_name(&p, &|_| false);
+                self.report.renamed.push((rel.clone(), free.clone()));
+                self.created_lower.insert(lower);
+                return Ok(free);
             }
             if !self.opts.overwrite {
                 return Err(CodecError::OutputExists { path: p }.into());
