@@ -151,28 +151,47 @@ impl TextTokenizer {
             return Ok(vec![Piece { binary: false, start: run.start, len: run.len, tokens: ids }]);
         }
         // Repair. A byte-level BPE without an unknown token drops the characters it has no
-        // token for, so the decoded bytes are a subsequence of the text: align them and mark
-        // the bytes that have no counterpart.
+        // token for (and may then merge across the gap), so the decoded bytes are a
+        // subsequence of the text: align them byte by byte and mark the bytes that have no
+        // counterpart.
         let mut bad = vec![false; text.len()];
         let mut pos = 0;
-        for &id in &ids {
-            let tb = self.table.get(id);
-            if tb.is_empty() {
-                return Ok(whole_binary());
-            }
-            loop {
-                if text[pos..].starts_with(tb) {
-                    pos += tb.len();
-                    break;
+        let mut aligned = true;
+        'tokens: for &id in &ids {
+            for &b in self.table.get(id) {
+                while pos < text.len() && text[pos] != b {
+                    bad[pos] = true;
+                    pos += 1;
                 }
-                if pos >= text.len() {
-                    return Ok(whole_binary());
+                if pos == text.len() {
+                    aligned = false;
+                    break 'tokens;
                 }
-                bad[pos] = true;
                 pos += 1;
             }
         }
-        bad[pos..].iter_mut().for_each(|b| *b = true);
+        if aligned {
+            bad[pos..].iter_mut().for_each(|b| *b = true);
+        } else {
+            // The tokenizer altered something instead of dropping it: test every distinct
+            // character on its own. Pieces are verified below in any case.
+            let mut verdict: std::collections::HashMap<char, bool> = std::collections::HashMap::new();
+            let mut buf = [0u8; 4];
+            bad.iter_mut().for_each(|b| *b = false);
+            for (i, c) in s.char_indices() {
+                let v = match verdict.get(&c) {
+                    Some(&v) => v,
+                    None => {
+                        let v = self.encode_exact(c.encode_utf8(&mut buf).as_bytes())?.is_none();
+                        verdict.insert(c, v);
+                        v
+                    }
+                };
+                if v {
+                    bad[i..i + c.len_utf8()].iter_mut().for_each(|b| *b = true);
+                }
+            }
+        }
         // whole characters only, so that the text pieces stay valid UTF-8
         for (i, c) in s.char_indices() {
             let n = c.len_utf8();

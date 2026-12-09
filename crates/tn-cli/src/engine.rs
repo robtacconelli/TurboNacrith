@@ -22,7 +22,28 @@ pub struct CliProvider {
     dir: Option<PathBuf>,
     qm: Option<Arc<QModel>>,
     tk: Option<Arc<TextTokenizer>>,
+    /// the adapter chosen by the first probe (one probe per process)
+    gpu: Option<GpuInfo>,
+    /// engines handed back by the pipeline, reused by later requests of this process
+    pool: Vec<Pooled>,
+    /// what the engine currently lent to the pipeline was built for
+    lent: Option<EngineReq>,
 }
+
+#[derive(Clone)]
+struct GpuInfo {
+    name: String,
+    software: bool,
+    max_binding: u64,
+}
+
+struct Pooled {
+    req: EngineReq,
+    engine: Engine,
+}
+
+/// Idle engines kept (each holds device memory).
+const POOL: usize = 2;
 
 /// Resolve (and if needed download) the directory of `spec`.
 pub fn model_dir(flag: Option<&Path>, spec: &'static ModelSpec, quiet: bool) -> Result<PathBuf> {
@@ -33,7 +54,7 @@ pub fn model_dir(flag: Option<&Path>, spec: &'static ModelSpec, quiet: bool) -> 
 
 impl CliProvider {
     pub fn new(model_dir_flag: Option<PathBuf>, device: &str, quiet: bool) -> CliProvider {
-        CliProvider { model_dir_flag, device: device.to_string(), quiet, spec: None, dir: None, qm: None, tk: None }
+        CliProvider { model_dir_flag, device: device.to_string(), quiet, spec: None, dir: None, qm: None, tk: None, gpu: None, pool: Vec::new(), lent: None }
     }
 
     fn dir(&self) -> Result<&Path> {
@@ -59,15 +80,14 @@ impl CliProvider {
 
 /// Largest (rows per call, sequences) the wgpu kernels can be given under an adapter's
 /// buffer limits. Mirrors the buffer sizes of `tn_gpu::GpuBackend::new`.
-fn gpu_capacity(gpu: &tn_gpu::Gpu, m: &QModel, req: &EngineReq, max_batch: usize) -> (usize, usize) {
+fn gpu_capacity(max_binding: u64, m: &QModel, req: &EngineReq) -> (usize, usize) {
     let c = &m.cfg;
-    let binding = (gpu.limits.max_storage_buffer_binding_size as u64).min(gpu.limits.max_buffer_size);
-    let binding = binding - binding / 64; // margin
+    let binding = max_binding - max_binding / 64; // margin
     let per_row = (c.vocab * 4).max(c.n_heads * tn_gpu::W_MAX * 4).max(2 * c.mlp * 4) as u64;
     let max_rows = (binding / per_row).max(1) as usize;
     let kw = if req.att16 { 32 } else { 16 };
     let per_seq = |batch: usize| (c.n_layers * (req.window + batch + req.sinks) * c.n_kv * kw * 4) as u64;
-    let batch = max_batch.min(max_rows).max(1);
+    let batch = req.max_batch.min(max_rows).max(1);
     let seqs = (req.max_seqs as u64).min(binding / per_seq(batch)).min(max_rows as u64).max(1) as usize;
     (batch, seqs)
 }
@@ -78,15 +98,19 @@ impl ModelProvider for CliProvider {
             None => model_store::by_name(model_store::DEFAULT_MODEL)?,
             Some(h) => model_store::by_id(&h.model, &h.tokenizer_sha256)?,
         };
-        let dir = model_dir(self.model_dir_flag.as_deref(), spec, self.quiet)?;
-        // Compressed files are tied to the exact model files: check them on every run.
-        for name in [model_store::CONFIG, model_store::TOKENIZER, model_store::WEIGHTS] {
-            model_store::verify_file(&dir, spec, name)?;
+        let same = self.spec.map(|s| std::ptr::eq(s, spec)).unwrap_or(false) && self.dir.is_some();
+        if !same {
+            let dir = model_dir(self.model_dir_flag.as_deref(), spec, self.quiet)?;
+            // Compressed files are tied to the exact model files: check them on every run.
+            for name in [model_store::CONFIG, model_store::TOKENIZER, model_store::WEIGHTS] {
+                model_store::verify_file(&dir, spec, name)?;
+            }
+            self.spec = Some(spec);
+            self.dir = Some(dir);
+            self.qm = None;
+            self.tk = None;
+            self.pool.clear();
         }
-        self.spec = Some(spec);
-        self.dir = Some(dir);
-        self.qm = None;
-        self.tk = None;
         Ok(ModelInfo { id: spec.id(), tokenizer_sha256: spec.tokenizer_sha256(), bos: spec.bos })
     }
 
@@ -102,54 +126,89 @@ impl ModelProvider for CliProvider {
         let vocab = m.cfg.vocab;
         let lut = Arc::new(m.tables.voc_exp2.clone());
         let spec = self.device.to_lowercase();
-        let mk = |backend: Box<dyn tn_model::Backend>, max_seqs: usize, max_batch: usize| {
-            let name = backend.name();
-            Engine { backend, name, max_seqs, max_batch, vocab, cdf_lut: lut.clone(), device_cdf: true }
-        };
-        let cpu = |kernel: tn_cpu::gemm::Kernel| {
-            let (max_batch, max_seqs) = (req.max_batch.min(CPU_BATCH).max(1), req.max_seqs.max(1));
-            let opts = BackendOpts { window: req.window, sinks: req.sinks, att16: req.att16, max_batch, max_seqs };
-            mk(Box::new(tn_cpu::CpuBackend::new(m.clone(), kernel, opts)), max_seqs, max_batch)
-        };
-        if spec == "cpu" || spec == "cpu-simd" {
-            return Ok(cpu(tn_cpu::gemm::Kernel::Simd));
-        }
-        if spec == "cpu-scalar" {
-            return Ok(cpu(tn_cpu::gemm::Kernel::Scalar));
-        }
-        let (filter, manual) = if spec == "auto" {
-            (String::new(), false)
+        let (cpu_kernel, filter, manual) = if spec == "cpu" || spec == "cpu-simd" {
+            (Some(tn_cpu::gemm::Kernel::Simd), String::new(), false)
+        } else if spec == "cpu-scalar" {
+            (Some(tn_cpu::gemm::Kernel::Scalar), String::new(), false)
+        } else if spec == "auto" {
+            (None, String::new(), false)
         } else if let Some(rest) = spec.strip_prefix("gpu") {
             let mut parts = rest.split(':').filter(|s| !s.is_empty());
             let name = parts.next().unwrap_or("").to_string();
             if name == "manual" {
-                (String::new(), true)
+                (None, String::new(), true)
             } else {
-                (name, parts.any(|p| p == "manual"))
+                (None, name, parts.any(|p| p == "manual"))
             }
         } else {
             bail!("unknown device '{}' (use auto, cpu, gpu or gpu:<adapter name>)", self.device);
         };
-        // probe the adapter: its type decides `auto`, its limits decide the batch sizes
-        let probe = match tn_gpu::Gpu::new(&filter, manual) {
-            Ok(g) => g,
-            Err(e) if spec == "auto" => {
-                if !self.quiet {
-                    eprintln!("no usable GPU ({e}); using the CPU");
+        // probe the adapter once: its type decides `auto`, its limits decide the batch sizes
+        let mut cpu_kernel = cpu_kernel;
+        if cpu_kernel.is_none() && self.gpu.is_none() {
+            match tn_gpu::Gpu::new(&filter, manual) {
+                Ok(g) => {
+                    self.gpu = Some(GpuInfo {
+                        name: g.info.name.clone(),
+                        software: g.info.device_type == wgpu::DeviceType::Cpu,
+                        max_binding: (g.limits.max_storage_buffer_binding_size as u64).min(g.limits.max_buffer_size),
+                    })
                 }
-                return Ok(cpu(tn_cpu::gemm::Kernel::Simd));
+                Err(e) if spec == "auto" => {
+                    if !self.quiet {
+                        eprintln!("no usable GPU ({e}); using the CPU");
+                    }
+                    self.device = "cpu".into();
+                    cpu_kernel = Some(tn_cpu::gemm::Kernel::Simd);
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
-        };
-        if spec == "auto" && probe.info.device_type == wgpu::DeviceType::Cpu {
-            // a software rasterizer (lavapipe, WARP) is slower than the CPU backend
-            return Ok(cpu(tn_cpu::gemm::Kernel::Simd));
         }
-        let (max_batch, max_seqs) = gpu_capacity(&probe, &m, req, req.max_batch);
-        let adapter = probe.info.name.clone();
-        drop(probe);
+        if spec == "auto" && self.gpu.as_ref().map(|g| g.software).unwrap_or(false) {
+            // a software rasterizer (lavapipe, WARP) is slower than the CPU backend
+            cpu_kernel = Some(tn_cpu::gemm::Kernel::Simd);
+        }
+        let (max_batch, max_seqs) = match (&cpu_kernel, &self.gpu) {
+            (Some(_), _) => (req.max_batch.min(CPU_BATCH).max(1), req.max_seqs.max(1)),
+            (None, Some(g)) => gpu_capacity(g.max_binding, &m, req),
+            (None, None) => unreachable!(),
+        };
+        // an idle engine of this process that can do the job?
+        let fits = |p: &Pooled| {
+            p.req.window == req.window && p.req.sinks == req.sinks && p.req.att16 == req.att16 && p.req.max_pos >= req.max_pos && p.engine.max_batch >= max_batch && p.engine.max_seqs >= max_seqs
+        };
+        if let Some(i) = self.pool.iter().position(fits) {
+            let p = self.pool.remove(i);
+            let mut e = p.engine;
+            e.backend.reset();
+            self.lent = Some(p.req);
+            return Ok(e);
+        }
         let opts = BackendOpts { window: req.window, sinks: req.sinks, att16: req.att16, max_batch, max_seqs };
-        let g = tn_gpu::GpuBackend::new(m.clone(), opts, &adapter, manual)?;
-        Ok(mk(Box::new(g), max_seqs, max_batch))
+        let backend: Box<dyn tn_model::Backend> = match (cpu_kernel, &self.gpu) {
+            (Some(k), _) => Box::new(tn_cpu::CpuBackend::new(m.clone(), k, opts)),
+            (None, Some(g)) => match tn_gpu::GpuBackend::new(m.clone(), opts.clone(), &g.name, manual) {
+                Ok(b) => Box::new(b),
+                Err(e) if self.pool.is_empty() => return Err(e),
+                Err(_) => {
+                    // idle engines hold device memory: free them and try once more
+                    self.pool.clear();
+                    Box::new(tn_gpu::GpuBackend::new(m.clone(), opts, &g.name, manual)?)
+                }
+            },
+            (None, None) => unreachable!(),
+        };
+        let name = backend.name();
+        // the engine holds this model's position tables
+        self.lent = Some(EngineReq { max_pos: m.tables.rope_max_pos.saturating_sub(2), ..req.clone() });
+        Ok(Engine { backend, name, max_seqs, max_batch, vocab, cdf_lut: lut, device_cdf: true })
+    }
+
+    fn recycle(&mut self, engine: Engine) {
+        let Some(req) = self.lent.take() else { return };
+        self.pool.push(Pooled { req, engine });
+        while self.pool.len() > POOL {
+            self.pool.remove(0);
+        }
     }
 }

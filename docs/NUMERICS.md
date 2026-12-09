@@ -199,3 +199,36 @@ bit (`tn check prims|matmul|forward`). Where the study left a choice, the follow
   its effective position lo − S + i and quantized exactly like a fresh key.
 - Rule B, measured on CPU only: rotate the stored quantized K by (lo − S) and re-quantize.
 - The choice was made from measured bpb; see the research notebook.
+
+## Appendix A (draft): adaptive head, an optional integer stage after the logits
+
+Added by the codec work on 2026-12-09. Status: draft, **off by default**. It is selected per file by the PREDICTOR key
+`adaptive_head_shift` (docs/FORMAT.md). Reference implementation: `crates/tn-codec/src/head.rs`. Measured gain: see
+the research notebook.
+
+The adaptive head is Nacrith's "online bias" in integer form: a per-token bias on the logits, learned by gradient descent
+on the coded distribution while the stream is coded. It runs on the host, after the model and before `cdf_counts`, so it
+is the same code for every backend.
+
+**State.** One vector `A[j]`, j = 0..V-1, of signed 64-bit integers per stream. `A` is all zero at the start of every
+stream (so streams and blocks stay independent). Its unit is 2^-(24+k) nat, where k = `adaptive_head_shift`
+(1 <= k <= 24). The learning rate is 2^-k; k = 10 is the closest power of two to Nacrith's 0.001.
+
+**Per token**, with `L[j]` the model's Q.16 logits at this position and `t` the token to code:
+
+1. Biased logits: `L'[j] = clamp(L[j] + rnd_shift(A[j], 8 + k), -2^31, 2^31 - 1)`.
+   - `rnd_shift(v, s) = (v + 2^(s-1)) >> s` with an arithmetic shift (floor), as elsewhere in this document.
+   - The sum is formed in 64 bits before the clamp.
+2. Counts: `c = cdf_counts(L')` (step 8 above). The token is coded with `c`.
+3. Update: `A[j] = A[j] - c[j]` for every j, then `A[t] = A[t] + 2^24`.
+
+Step 3 is `bias += lr * (onehot(t) - p)` with `p[j] = c[j] / 2^24`: the gradient of the coded cost `-ln p[t]` with
+respect to the bias. With A in units of 2^-(24+k) nat the update is an exact integer and nothing is rounded when the
+state is updated; the only rounding is the shift in step 1.
+
+**Bounds.** The sum of `A` over j is always 0. `|A[j]| <= n * 2^24` after n tokens, so 64 bits hold for any stream the
+format allows (n <= 2^24 gives |A| <= 2^48). The decoder performs the same three steps with the decoded token.
+
+**Cost.** About 100,000 integer additions per token and 393 KB of state per stream. The counts must be computed on the
+host from the full logit row, so the on-device CDF (`Backend::forward_cdf`) cannot be used, and on the encoder side the
+rows of a stream are no longer independent (they are processed in order).

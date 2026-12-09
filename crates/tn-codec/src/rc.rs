@@ -150,10 +150,12 @@ impl<'a> Decoder<'a> {
     #[inline]
     pub fn consume(&mut self, cum: u32, freq: u32) {
         let r = self.range >> TOTAL_BITS;
-        self.code = self.code.wrapping_sub(r * cum as u64);
+        // r * cum <= code because cum <= target <= code / r
+        self.code -= r * cum as u64;
         self.range = r * freq as u64;
         while self.range < BOT {
-            self.code = (self.code << 8) | self.next_byte();
+            // the mask only matters for corrupt input (valid streams keep code < range)
+            self.code = ((self.code & (TOP - 1)) << 8) | self.next_byte();
             self.range <<= 8;
         }
     }
@@ -170,10 +172,8 @@ impl<'a> Decoder<'a> {
             }
             cum += c;
         }
-        if sym == counts.len() - 1 {
-            // also reached when the table is malformed; keep cum consistent with the scan
-            cum = counts[..sym].iter().fold(0u32, |a, &c| a.wrapping_add(c));
-        }
+        // cum <= target holds on every path (the scan stops before cum would pass target), so
+        // consume() cannot underflow even if the table does not sum to 2^24
         self.consume(cum, counts[sym]);
         sym
     }

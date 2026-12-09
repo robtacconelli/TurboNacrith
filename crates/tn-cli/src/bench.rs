@@ -11,8 +11,8 @@ pub enum BenchCmd {
     Codec {
         file: std::path::PathBuf,
         /// comma-separated stream counts (per block, upper bound)
-        #[arg(long, default_value = "1,8,32")]
-        streams: String,
+        #[arg(long = "stream-counts", default_value = "1,8,32")]
+        stream_counts: String,
         /// auto | cpu | gpu | gpu:<adapter name substring>
         #[arg(long, default_value = "auto")]
         device: String,

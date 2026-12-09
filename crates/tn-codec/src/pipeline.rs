@@ -113,6 +113,11 @@ pub trait ModelProvider {
     fn select(&mut self, want: Option<&Header>) -> Result<ModelInfo>;
     fn tokenizer(&mut self) -> Result<Arc<TextTokenizer>>;
     fn engine(&mut self, req: &EngineReq) -> Result<Engine>;
+    /// Hand an engine back after use so that it can serve a later request (creating a GPU
+    /// device is slow, and drivers limit how many a process may create). Default: drop it.
+    fn recycle(&mut self, engine: Engine) {
+        drop(engine);
+    }
 }
 
 // ---- stream layout ------------------------------------------------------------------------
@@ -399,6 +404,9 @@ pub fn compress(input: &mut dyn Read, input_len: Option<u64>, out: &mut dyn Writ
     out.flush()?;
     st.compressed += tb.len() as u64;
     st.code_secs = (t_start.elapsed().as_secs_f64() - st.setup_secs).max(0.0);
+    if let Some(e) = engine {
+        prov.recycle(e);
+    }
     Ok(st)
 }
 
@@ -668,5 +676,8 @@ pub fn decompress<R: Read + Seek>(r: &mut R, out: &mut dyn Write, prov: &mut dyn
         return Err(FormatError::Corrupt("whole-file BLAKE3 mismatch although every block passed its checksum".into()).into());
     }
     st.code_secs = t_code.elapsed().as_secs_f64();
+    if let Some((_, _, e)) = model {
+        prov.recycle(e);
+    }
     Ok(st)
 }

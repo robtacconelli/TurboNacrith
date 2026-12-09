@@ -151,6 +151,11 @@ fn binary_and_mixed_roundtrip() {
     }
     let (_, st) = roundtrip(&d, &p, &mut prov);
     assert!(st.text_bytes >= 2000 && st.binary_bytes >= 5 && st.binary_bytes < 20, "{st:?}");
+    // a dropped character inside a word: the tokenizer merges across the gap ("st\x04op" gives
+    // the token "stop"), the repair must still keep the text on both sides
+    let d = format!("{}st\u{4}op{}", &t[..700], &t[700..1400]).into_bytes();
+    let (_, st) = roundtrip(&d, &p, &mut prov);
+    assert!(st.text_bytes == d.len() as u64 - 1 && st.binary_bytes == 1, "{st:?}");
     // UTF-16 text is binary
     let utf16: Vec<u8> = t.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     let (_, st) = roundtrip(&utf16, &p, &mut prov);

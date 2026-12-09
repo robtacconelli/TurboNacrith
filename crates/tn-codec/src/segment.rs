@@ -9,6 +9,8 @@ pub const MIN_TEXT_RUN: usize = 64;
 /// Control-character gaps up to this length between text are bridged before short text runs
 /// are demoted.
 pub const MAX_BRIDGE_GAP: usize = 8;
+/// ... if the text touching the gap is at least this many times longer than the gap.
+pub const BRIDGE_TEXT_PER_GAP: usize = 16;
 /// Valid-UTF-8 non-text runs shorter than this are absorbed into adjacent text.
 pub const MIN_BINARY_RUN: usize = 64;
 /// A block boundary is moved back to the last newline within this many bytes.
@@ -92,12 +94,15 @@ pub fn segment(data: &[u8]) -> Vec<Run> {
         i += n;
     }
     // 2. bridge short control gaps that touch text (form feeds, escape codes, ...)
+    //    Only where text dominates: in UTF-16 or in binary data that happens to be valid
+    //    UTF-8, "text" and controls alternate every few bytes, and that must stay binary.
     let n = runs.len();
+    let snapshot: Vec<R> = runs.clone();
     for j in 0..n {
-        if runs[j].kind == Kind::Control && runs[j].len <= MAX_BRIDGE_GAP {
-            let left = j > 0 && runs[j - 1].kind == Kind::Text;
-            let right = j + 1 < n && runs[j + 1].kind == Kind::Text;
-            if left || right {
+        if snapshot[j].kind == Kind::Control && snapshot[j].len <= MAX_BRIDGE_GAP {
+            let left = if j > 0 && snapshot[j - 1].kind == Kind::Text { snapshot[j - 1].len } else { 0 };
+            let right = if j + 1 < n && snapshot[j + 1].kind == Kind::Text { snapshot[j + 1].len } else { 0 };
+            if left + right >= BRIDGE_TEXT_PER_GAP * snapshot[j].len {
                 runs[j].kind = Kind::Text;
             }
         }

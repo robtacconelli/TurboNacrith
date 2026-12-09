@@ -108,6 +108,144 @@ pub struct DecompressArgs {
 }
 
 #[derive(Subcommand)]
+pub enum GoldenCmd {
+    /// decode every golden file on every device and re-encode its original: all bytes must match
+    Check {
+        /// folder with MANIFEST, NAME.orig and NAME.tnc files
+        dir: PathBuf,
+        /// comma-separated devices (default: cpu and every wgpu adapter)
+        #[arg(long)]
+        devices: Option<String>,
+        /// only decode
+        #[arg(long)]
+        no_encode: bool,
+    },
+    /// (re)create the .tnc files of a folder from its MANIFEST and .orig files
+    Make {
+        dir: PathBuf,
+        #[arg(long, default_value = "cpu")]
+        device: String,
+    },
+}
+
+#[derive(clap::Parser)]
+#[command(no_binary_name = true)]
+struct ManifestFlags {
+    #[command(flatten)]
+    codec: CodecOpts,
+}
+
+/// MANIFEST lines: `name: compress flags`; `#` starts a comment.
+fn read_manifest(dir: &Path) -> Result<Vec<(String, Params)>> {
+    use clap::Parser;
+    let path = dir.join("MANIFEST");
+    let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (name, flags) = line.split_once(':').with_context(|| format!("MANIFEST line without ':': {line}"))?;
+        let f = ManifestFlags::try_parse_from(flags.split_whitespace()).map_err(|e| anyhow::anyhow!("MANIFEST entry {name}: {e}"))?;
+        let mut p = f.codec.params();
+        // golden bytes must not depend on the tool version
+        p.creator = Some("tn golden".to_string());
+        out.push((name.trim().to_string(), p));
+    }
+    Ok(out)
+}
+
+/// cpu + one `gpu:<name>` per wgpu adapter
+fn all_devices() -> Vec<String> {
+    let mut d = vec!["cpu".to_string()];
+    for a in tn_gpu::list_adapters() {
+        let name = a.split(" | ").next().unwrap_or("");
+        let short = name.split(['(', ':']).next().unwrap_or("").trim();
+        if !short.is_empty() {
+            d.push(format!("gpu:{short}"));
+        }
+    }
+    d
+}
+
+pub fn golden(model_dir: Option<PathBuf>, cmd: GoldenCmd) -> Result<()> {
+    match cmd {
+        GoldenCmd::Make { dir, device } => {
+            let mut prov = CliProvider::new(model_dir, &device, true);
+            for (name, p) in read_manifest(&dir)? {
+                let orig = std::fs::read(dir.join(format!("{name}.orig")))?;
+                let mut tnc = Vec::new();
+                let st = pipeline::compress(&mut &orig[..], Some(orig.len() as u64), &mut tnc, &p, &mut prov, &Progress::new())?;
+                std::fs::write(dir.join(format!("{name}.tnc")), &tnc)?;
+                println!("{name:<12} {:>6} B -> {:>5} B  {:>4} tokens, {} block(s), up to {} stream(s)", orig.len(), tnc.len(), st.tokens, st.blocks, st.max_streams);
+            }
+            Ok(())
+        }
+        GoldenCmd::Check { dir, devices, no_encode } => {
+            let entries = read_manifest(&dir)?;
+            let devices: Vec<String> = match devices {
+                Some(d) => d.split(',').map(|s| s.trim().to_string()).collect(),
+                None => all_devices(),
+            };
+            let mut failures = 0;
+            for dev in &devices {
+                let mut prov = CliProvider::new(model_dir.clone(), dev, true);
+                let t_dev = Instant::now();
+                let mut engine = String::new();
+                for (name, p) in &entries {
+                    let orig = std::fs::read(dir.join(format!("{name}.orig"))).with_context(|| format!("{name}.orig"))?;
+                    let tnc = std::fs::read(dir.join(format!("{name}.tnc"))).with_context(|| format!("{name}.tnc"))?;
+                    let t = Instant::now();
+                    let mut back = Vec::new();
+                    let dec = match pipeline::decompress(&mut Cursor::new(&tnc), &mut back, &mut prov, &DecodeOptions::default(), &Progress::new()) {
+                        Ok(st) => {
+                            if let Some(e) = st.engine {
+                                engine = e;
+                            }
+                            if back == orig {
+                                "decode OK".to_string()
+                            } else {
+                                failures += 1;
+                                "decode DIFFERS".to_string()
+                            }
+                        }
+                        Err(e) => {
+                            failures += 1;
+                            format!("decode FAILED ({e:#})")
+                        }
+                    };
+                    let td = t.elapsed().as_secs_f64();
+                    let enc = if no_encode {
+                        "encode skipped".to_string()
+                    } else {
+                        let mut again = Vec::new();
+                        match pipeline::compress(&mut &orig[..], Some(orig.len() as u64), &mut again, p, &mut prov, &Progress::new()) {
+                            Ok(_) if again == tnc => "encode identical".to_string(),
+                            Ok(_) => {
+                                failures += 1;
+                                "encode DIFFERS".to_string()
+                            }
+                            Err(e) => {
+                                failures += 1;
+                                format!("encode FAILED ({e:#})")
+                            }
+                        }
+                    };
+                    println!("{dev:<22} {name:<12} {dec:<10} {td:>6.1}s  {enc} {:>6.1}s", t.elapsed().as_secs_f64() - td);
+                }
+                println!("{dev:<22} done in {:.1}s on [{}]", t_dev.elapsed().as_secs_f64(), if engine.is_empty() { "no model needed" } else { &engine });
+            }
+            if failures > 0 {
+                bail!("{failures} golden check(s) failed");
+            }
+            println!("all golden files decode and re-encode identically on {} device(s)", devices.len());
+            Ok(())
+        }
+    }
+}
+
+#[derive(Subcommand)]
 pub enum ModelCmd {
     /// models this build knows
     List,
@@ -340,9 +478,11 @@ pub fn bench(model_dir: Option<PathBuf>, file: &Path, streams: &str, device: &st
     let mut enc = CliProvider::new(model_dir.clone(), device, true);
     let mut dec = CliProvider::new(model_dir, decode_device.unwrap_or(device), true);
     for n in streams.split(',').map(|s| s.trim().parse::<usize>()) {
-        let n = n.context("--streams takes a comma-separated list of counts")?;
+        let n = n.context("--stream-counts takes a comma-separated list of counts")?;
         let mut p = codec.params();
         p.max_streams = n;
+        // exactly n streams per block (when the block has that many tokens)
+        p.min_stream_tokens = 1;
         let mut tnc = Vec::new();
         let t = Instant::now();
         let st = pipeline::compress(&mut &data[..], Some(data.len() as u64), &mut tnc, &p, &mut enc, &Progress::new())?;

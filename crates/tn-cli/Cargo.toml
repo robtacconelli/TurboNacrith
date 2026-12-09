@@ -21,3 +21,6 @@ sha2.workspace = true
 directories.workspace = true
 ureq.workspace = true
 wgpu.workspace = true
+
+[dev-dependencies]
+tn-codec.workspace = true

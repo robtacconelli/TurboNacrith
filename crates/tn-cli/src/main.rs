@@ -36,6 +36,11 @@ enum Cmd {
         #[command(subcommand)]
         what: codec_cmd::ModelCmd,
     },
+    /// Golden files: decode / re-encode reference .tnc files on every backend
+    Golden {
+        #[command(subcommand)]
+        what: codec_cmd::GoldenCmd,
+    },
     /// Tokenize a file (bytes, CRLF kept) and print the token count / hash
     Tokens {
         file: PathBuf,
@@ -159,9 +164,10 @@ fn run() -> Result<()> {
         Cmd::Compress(a) => return codec_cmd::compress(cli.model_dir, a),
         Cmd::Decompress(a) => return codec_cmd::decompress(cli.model_dir, a),
         Cmd::Model { what } => return codec_cmd::model(cli.model_dir, what),
+        Cmd::Golden { what } => return codec_cmd::golden(cli.model_dir, what),
         Cmd::Info { file: Some(f), blocks, .. } => return codec_cmd::info(&f, blocks),
-        Cmd::Bench { what: bench::BenchCmd::Codec { file, streams, device, decode_device, codec, no_decode, save } } => {
-            return codec_cmd::bench(cli.model_dir, &file, &streams, &device, decode_device.as_deref(), &codec, no_decode, save.as_deref())
+        Cmd::Bench { what: bench::BenchCmd::Codec { file, stream_counts, device, decode_device, codec, no_decode, save } } => {
+            return codec_cmd::bench(cli.model_dir, &file, &stream_counts, &device, decode_device.as_deref(), &codec, no_decode, save.as_deref())
         }
         Cmd::Adapters => {
             for a in tn_gpu::list_adapters() {
@@ -175,7 +181,7 @@ fn run() -> Result<()> {
     let model = engine::model_dir(cli.model_dir.as_deref(), model_store::by_name(model_store::DEFAULT_MODEL)?, false)?;
     let cli = LegacyCli { model };
     match cmd {
-        Cmd::Compress(_) | Cmd::Decompress(_) | Cmd::Model { .. } => unreachable!(),
+        Cmd::Compress(_) | Cmd::Decompress(_) | Cmd::Model { .. } | Cmd::Golden { .. } => unreachable!(),
         Cmd::Tokens { file, out } => {
             let ids = tokenize(&cli.model, &file)?;
             let bytes: Vec<u8> = ids.iter().flat_map(|x| x.to_le_bytes()).collect();
