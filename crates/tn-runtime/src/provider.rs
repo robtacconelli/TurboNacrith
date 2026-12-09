@@ -9,6 +9,7 @@ use std::time::Instant;
 use tn_codec::container::Header;
 use tn_codec::pipeline::{Engine, EngineReq, ModelInfo, ModelProvider};
 use tn_codec::tokens::TextTokenizer;
+use tn_gpu::GpuError;
 use tn_model::{BackendOpts, QModel};
 
 /// Rows per call on the CPU (keeps the logit buffer and the progress steps small).
@@ -19,7 +20,7 @@ pub type CliProvider = LocalProvider;
 
 pub struct LocalProvider {
     model_dir_flag: Option<PathBuf>,
-    /// auto | cpu | cpu-scalar | gpu[:adapter-substring][:manual]
+    /// auto | cpu | cpu-scalar | gpu[:adapter-substring][:manual] | gpu#<n>
     device: String,
     hooks: Hooks,
     spec: Option<&'static ModelSpec>,
@@ -32,10 +33,35 @@ pub struct LocalProvider {
     pool: Vec<Pooled>,
     /// what the engine currently lent to the pipeline was built for
     lent: Option<EngineReq>,
+    /// the engine made or reused last
+    last: Option<EngineInfo>,
 }
+
+/// The engine a provider handed out last: what `auto` resolved to and the real batch limits
+/// (the adapter's buffer limits and memory can make them smaller than requested).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineInfo {
+    /// backend name as shown in results, e.g. `gpu: NVIDIA GeForce RTX 5060 (Vulkan, dot4I8Packed)` or `cpu-simd-avx2`
+    pub name: String,
+    pub is_gpu: bool,
+    /// sequences (streams) stepped together when decoding
+    pub max_seqs: usize,
+    /// rows per model call when compressing
+    pub max_batch: usize,
+    /// bytes of device memory the engine's buffers take (weights, key/value cache,
+    /// activations); 0 on the CPU
+    pub device_bytes: u64,
+}
+
+// A provider can be built on one thread and used on another (it is not `Sync`: one run at a time).
+const _: fn() = || {
+    fn is_send<T: Send>() {}
+    is_send::<LocalProvider>();
+};
 
 #[derive(Clone)]
 struct GpuInfo {
+    /// what selects this adapter again: its name, or `#n`
     name: String,
     software: bool,
     max_binding: u64,
@@ -44,6 +70,7 @@ struct GpuInfo {
 struct Pooled {
     req: EngineReq,
     engine: Engine,
+    info: EngineInfo,
 }
 
 /// Idle engines kept (each holds device memory).
@@ -57,7 +84,7 @@ pub fn model_dir(flag: Option<&Path>, spec: &'static ModelSpec, hooks: &Hooks) -
 }
 
 impl LocalProvider {
-    /// `device`: a `DeviceInfo::id` from [`crate::devices`] (`auto`, `cpu`, `gpu:<adapter name>`).
+    /// `device`: a `DeviceInfo::id` from [`crate::devices`] (`auto`, `cpu`, `gpu:<adapter name>`, `gpu#<n>`).
     /// Messages go to stderr unless `quiet`.
     pub fn new(model_dir_flag: Option<PathBuf>, device: &str, quiet: bool) -> LocalProvider {
         LocalProvider::with_hooks(model_dir_flag, device, Hooks::from_quiet(quiet))
@@ -65,7 +92,23 @@ impl LocalProvider {
 
     /// Like `new`, with the messages, download progress and cancellation routed through `hooks`.
     pub fn with_hooks(model_dir_flag: Option<PathBuf>, device: &str, hooks: Hooks) -> LocalProvider {
-        LocalProvider { model_dir_flag, device: device.to_string(), hooks, spec: None, dir: None, qm: None, tk: None, gpu: None, pool: Vec::new(), lent: None }
+        LocalProvider { model_dir_flag, device: device.to_string(), hooks, spec: None, dir: None, qm: None, tk: None, gpu: None, pool: Vec::new(), lent: None, last: None }
+    }
+
+    /// Route the model download's progress and cancellation to the `Progress` of the next
+    /// run (a `Progress` belongs to one run; the provider lives for the application).
+    pub fn set_progress(&mut self, progress: Option<Arc<tn_codec::Progress>>) {
+        self.hooks.progress = progress;
+    }
+
+    /// The engine handed out last, `None` before the first run that needed the model.
+    pub fn last_engine(&self) -> Option<&EngineInfo> {
+        self.last.as_ref()
+    }
+
+    /// Drop the idle engines (they hold device memory) and keep the loaded model.
+    pub fn release_engines(&mut self) {
+        self.pool.clear();
     }
 
     fn dir(&self) -> Result<&Path> {
@@ -142,6 +185,9 @@ impl ModelProvider for LocalProvider {
             (Some(tn_cpu::gemm::Kernel::Scalar), String::new(), false)
         } else if spec == "auto" {
             (None, String::new(), false)
+        } else if let Some(n) = spec.strip_prefix("gpu#") {
+            // the n-th adapter of `tn_runtime::devices()` / `tn devices`
+            (None, format!("#{n}"), false)
         } else if let Some(rest) = spec.strip_prefix("gpu") {
             let mut parts = rest.split(':').filter(|s| !s.is_empty());
             let name = parts.next().unwrap_or("").to_string();
@@ -151,7 +197,7 @@ impl ModelProvider for LocalProvider {
                 (None, name, parts.any(|p| p == "manual"))
             }
         } else {
-            bail!("unknown device '{}' (use auto, cpu, gpu or gpu:<adapter name>)", self.device);
+            bail!("unknown device '{}' (use auto, cpu, gpu, gpu:<adapter name> or gpu#<number in the device list>)", self.device);
         };
         // probe the adapter once: its type decides `auto`, its limits decide the batch sizes
         let mut cpu_kernel = cpu_kernel;
@@ -159,7 +205,7 @@ impl ModelProvider for LocalProvider {
             match tn_gpu::Gpu::new(&filter, manual) {
                 Ok(g) => {
                     self.gpu = Some(GpuInfo {
-                        name: g.info.name.clone(),
+                        name: if filter.starts_with('#') { filter.clone() } else { g.info.name.clone() },
                         software: g.info.device_type == wgpu::DeviceType::Cpu,
                         max_binding: (g.limits.max_storage_buffer_binding_size as u64).min(g.limits.max_buffer_size),
                     })
@@ -176,7 +222,7 @@ impl ModelProvider for LocalProvider {
             // a software rasterizer (lavapipe, WARP) is slower than the CPU backend
             cpu_kernel = Some(tn_cpu::gemm::Kernel::Simd);
         }
-        let (max_batch, max_seqs) = match (&cpu_kernel, &self.gpu) {
+        let (max_batch, mut max_seqs) = match (&cpu_kernel, &self.gpu) {
             (Some(_), _) => (req.max_batch.min(CPU_BATCH).max(1), req.max_seqs.max(1)),
             (None, Some(g)) => gpu_capacity(g.max_binding, &m, req),
             (None, None) => unreachable!(),
@@ -190,18 +236,28 @@ impl ModelProvider for LocalProvider {
             let mut e = p.engine;
             e.backend.reset();
             self.lent = Some(p.req);
+            self.last = Some(p.info);
             return Ok(e);
         }
-        let opts = BackendOpts { window: req.window, sinks: req.sinks, att16: req.att16, max_batch, max_seqs };
-        let backend: Box<dyn tn_model::Backend> = match (cpu_kernel, &self.gpu) {
-            (Some(k), _) => Box::new(tn_cpu::CpuBackend::new(m.clone(), k, opts)),
-            (None, Some(g)) => match tn_gpu::GpuBackend::new(m.clone(), opts.clone(), &g.name, manual) {
-                Ok(b) => Box::new(b),
-                Err(e) if self.pool.is_empty() => return Err(e),
-                Err(_) => {
+        let mut device_bytes = 0;
+        let backend: Box<dyn tn_model::Backend + Send> = match (cpu_kernel, self.gpu.clone()) {
+            (Some(k), _) => Box::new(tn_cpu::CpuBackend::new(m.clone(), k, BackendOpts { window: req.window, sinks: req.sinks, att16: req.att16, max_batch, max_seqs })),
+            (None, Some(g)) => loop {
+                let opts = BackendOpts { window: req.window, sinks: req.sinks, att16: req.att16, max_batch, max_seqs };
+                match tn_gpu::GpuBackend::new(m.clone(), opts, &g.name, manual) {
+                    Ok(b) => {
+                        device_bytes = b.gpu.allocated_bytes();
+                        break Box::new(b);
+                    }
                     // idle engines hold device memory: free them and try once more
-                    self.pool.clear();
-                    Box::new(tn_gpu::GpuBackend::new(m.clone(), opts, &g.name, manual)?)
+                    Err(_) if !self.pool.is_empty() => self.pool.clear(),
+                    // Not enough device memory for this many sequences: decoding works with
+                    // fewer (the streams are stepped in several groups), only slower.
+                    Err(e) if matches!(e.downcast_ref::<GpuError>(), Some(GpuError::OutOfMemory)) && max_seqs > 1 => {
+                        self.hooks.say(&format!("not enough GPU memory to step {max_seqs} streams together; trying {}", max_seqs / 2));
+                        max_seqs /= 2;
+                    }
+                    Err(e) => return Err(e.context(format!("cannot create the engine on {}", g.name))),
                 }
             },
             (None, None) => unreachable!(),
@@ -209,12 +265,16 @@ impl ModelProvider for LocalProvider {
         let name = backend.name();
         // an engine serves any position
         self.lent = Some(EngineReq { max_pos: usize::MAX, ..req.clone() });
+        self.last = Some(EngineInfo { name: name.clone(), is_gpu: cpu_kernel.is_none(), max_seqs, max_batch, device_bytes });
         Ok(Engine { backend, name, max_seqs, max_batch, vocab, cdf_lut: lut, device_cdf: true })
     }
 
     fn recycle(&mut self, engine: Engine) {
         let Some(req) = self.lent.take() else { return };
-        self.pool.push(Pooled { req, engine });
+        // an engine whose device reported an error is not reused
+        // (the pipeline only returns engines after a success or a cancellation)
+        let Some(info) = self.last.clone() else { return };
+        self.pool.push(Pooled { req, engine, info });
         while self.pool.len() > POOL {
             self.pool.remove(0);
         }

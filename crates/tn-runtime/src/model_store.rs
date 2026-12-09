@@ -7,7 +7,7 @@
 //! Only the cache location is filled automatically on first use; an explicit directory
 //! must already hold the files (or use `tn model download --model-dir DIR`).
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -104,21 +104,56 @@ impl ModelSpec {
     }
 }
 
+/// What can be wrong with the model, as a value (`ModelError::of(&err)`); `Display` gives a
+/// neutral sentence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelError {
+    /// The file was written with a model this build has no registry entry for.
+    Unknown { repo: String, revision: String, weights_sha256: String },
+    /// A model directory chosen by the user lacks files. Nothing is downloaded into a
+    /// directory the user chose; `chosen_by` is `--model-dir` or `$VARIABLE`.
+    Missing { dir: PathBuf, files: Vec<String>, chosen_by: String },
+    /// A model file is not the pinned one (compressed files are tied to the exact bytes).
+    Mismatch { path: PathBuf, expected_sha256: String, found_sha256: String },
+    /// The download failed, was interrupted, or delivered other bytes than the pinned ones.
+    Download { url: String, reason: String },
+}
+
+impl ModelError {
+    pub fn of(e: &anyhow::Error) -> Option<&ModelError> {
+        e.chain().find_map(|c| c.downcast_ref::<ModelError>())
+    }
+}
+
+impl std::fmt::Display for ModelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ModelError::Unknown { repo, revision, weights_sha256 } => write!(
+                f,
+                "the file was written with model {repo} at revision {revision} (weights sha256 {weights_sha256}), which this build does not know; known models: {}",
+                REGISTRY.iter().map(|m| format!("{} @ {}", m.repo, &m.revision[..8])).collect::<Vec<_>>().join(", ")
+            ),
+            ModelError::Missing { dir, files, chosen_by } => write!(f, "model directory {} (from {chosen_by}) lacks {}", dir.display(), files.join(", ")),
+            ModelError::Mismatch { path, expected_sha256, found_sha256 } => {
+                write!(f, "{} is not the pinned model file (sha256 {found_sha256} instead of {expected_sha256}); compressed files are tied to the exact model files", path.display())
+            }
+            ModelError::Download { url, reason } => write!(f, "download of {url} failed: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for ModelError {}
+
 pub fn by_name(name: &str) -> Result<&'static ModelSpec> {
     REGISTRY.iter().find(|m| m.name == name).ok_or_else(|| anyhow!("unknown model '{name}' (known: {})", REGISTRY.iter().map(|m| m.name).collect::<Vec<_>>().join(", ")))
 }
 
 /// The registry entry a file header asks for.
 pub fn by_id(id: &ModelId, tokenizer_sha256: &[u8; 32]) -> Result<&'static ModelSpec> {
-    REGISTRY.iter().find(|m| m.id() == *id && m.tokenizer_sha256() == *tokenizer_sha256).ok_or_else(|| {
-        anyhow!(
-            "the file was written with model {} at revision {} (weights sha256 {}), which this build does not know; known models: {}",
-            id.repo,
-            id.revision,
-            tn_codec::container::hex(&id.weights_sha256),
-            REGISTRY.iter().map(|m| format!("{} @ {}", m.repo, &m.revision[..8])).collect::<Vec<_>>().join(", ")
-        )
-    })
+    REGISTRY
+        .iter()
+        .find(|m| m.id() == *id && m.tokenizer_sha256() == *tokenizer_sha256)
+        .ok_or_else(|| ModelError::Unknown { repo: id.repo.clone(), revision: id.revision.clone(), weights_sha256: tn_codec::container::hex(&id.weights_sha256) }.into())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,14 +208,7 @@ pub fn verify_file(dir: &Path, spec: &ModelSpec, name: &str) -> Result<()> {
     let path = dir.join(name);
     let got = sha256_file(&path)?;
     if got != unhex32(f.sha256) {
-        bail!(
-            "{} does not match {} at revision {} (sha256 {} instead of {}). Compressed files are tied to exact model files: restore them with `tn model download`",
-            path.display(),
-            spec.repo,
-            &spec.revision[..8],
-            tn_codec::container::hex(&got),
-            f.sha256
-        );
+        return Err(ModelError::Mismatch { path, expected_sha256: f.sha256.to_string(), found_sha256: tn_codec::container::hex(&got) }.into());
     }
     Ok(())
 }
@@ -211,7 +239,7 @@ fn download_file_part(spec: &ModelSpec, dir: &Path, name: &str, hooks: &Hooks, b
     let url = file_url(spec, name);
     let part = dir.join(format!("{name}.part"));
     let resp = ureq::get(&url).header("User-Agent", concat!("turbonacrith/", env!("CARGO_PKG_VERSION"))).call();
-    let mut resp = resp.map_err(|e| anyhow!("download of {url} failed: {e}"))?;
+    let mut resp = resp.map_err(|e| ModelError::Download { url: url.clone(), reason: e.to_string() })?;
     let mut reader = resp.body_mut().as_reader();
     let mut out = std::fs::File::create(&part).with_context(|| format!("create {}", part.display()))?;
     let mut h = Sha256::new();
@@ -219,7 +247,7 @@ fn download_file_part(spec: &ModelSpec, dir: &Path, name: &str, hooks: &Hooks, b
     let mut done = 0u64;
     let mut last = std::time::Instant::now();
     loop {
-        let n = reader.read(&mut buf).map_err(|e| anyhow!("download of {url} interrupted: {e}"))?;
+        let n = reader.read(&mut buf).map_err(|e| ModelError::Download { url: url.clone(), reason: format!("interrupted: {e}") })?;
         if n == 0 {
             break;
         }
@@ -249,7 +277,11 @@ fn download_file_part(spec: &ModelSpec, dir: &Path, name: &str, hooks: &Hooks, b
     let digest = h.finalize();
     if done != f.size || digest.as_slice() != unhex32(f.sha256) {
         let _ = std::fs::remove_file(&part);
-        bail!("downloaded {name} does not match the pinned revision ({done} bytes, sha256 {}; expected {} bytes, sha256 {})", tn_codec::container::hex(digest.as_slice()), f.size, f.sha256);
+        return Err(ModelError::Download {
+            url,
+            reason: format!("{name} does not match the pinned revision ({done} bytes, sha256 {}; expected {} bytes, sha256 {})", tn_codec::container::hex(digest.as_slice()), f.size, f.sha256),
+        }
+        .into());
     }
     std::fs::rename(&part, dir.join(name)).with_context(|| format!("rename {}", part.display()))?;
     Ok(())
@@ -267,7 +299,7 @@ pub fn ensure(dir: &Path, source: DirSource, spec: &ModelSpec, hooks: &Hooks) ->
             DirSource::Env(v) => format!("${v}"),
             DirSource::Cache => unreachable!(),
         };
-        bail!("model directory {} (from {how}) lacks {}. Run `tn model download --model-dir {}` or point to a complete folder", dir.display(), missing.join(", "), dir.display());
+        return Err(ModelError::Missing { dir: dir.to_path_buf(), files: missing.iter().map(|s| s.to_string()).collect(), chosen_by: how }.into());
     }
     hooks.say(&format!("Model {} (revision {}) is not installed: downloading to {}", spec.repo, &spec.revision[..8], dir.display()));
     let total: u64 = missing.iter().map(|n| spec.file(n).size).sum();

@@ -11,7 +11,6 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::sync::Arc;
 use tn_model::ints::{self, Dy};
 use tn_model::{Backend, BackendOpts, QModel, Row};
-use wgpu::util::DeviceExt;
 
 pub use kernels::Kernels;
 
@@ -63,7 +62,42 @@ pub fn list_adapters() -> Vec<String> {
         .collect()
 }
 
+/// A device failure reported by wgpu outside an error scope. Without a handler wgpu panics
+/// on these; `Gpu` records the first one instead and every later call on that device returns
+/// it (`err.downcast_ref::<GpuError>()`). A `Gpu` that reported one must be dropped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GpuError {
+    /// a buffer could not be allocated (device memory exhausted)
+    OutOfMemory,
+    /// the device went away (driver reset, adapter removed); the text is the driver's reason
+    DeviceLost(String),
+    /// any other error raised by the device (a validation or internal error: a bug)
+    Device(String),
+    /// no adapter of this machine matches the requested name or index
+    NoAdapter(String),
+}
+
+impl std::fmt::Display for GpuError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GpuError::OutOfMemory => write!(f, "the GPU ran out of memory"),
+            GpuError::DeviceLost(why) => write!(f, "the GPU device was lost ({why})"),
+            GpuError::Device(what) => write!(f, "GPU device error: {what}"),
+            GpuError::NoAdapter(which) if which.is_empty() => write!(f, "no GPU adapter found"),
+            GpuError::NoAdapter(which) => write!(f, "no adapter matching '{which}'"),
+        }
+    }
+}
+
+impl std::error::Error for GpuError {}
+
+type Fault = Arc<std::sync::Mutex<Option<GpuError>>>;
+
 pub struct Gpu {
+    /// first device error seen by the uncaptured-error or device-lost callbacks
+    fault: Fault,
+    /// bytes of all buffers created through `buf` / `buf_init`
+    allocated: std::sync::atomic::AtomicU64,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub info: wgpu::AdapterInfo,
@@ -73,20 +107,27 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    /// Pick the first adapter whose name contains `filter` (case-insensitive); with an empty
-    /// filter, prefer a real GPU over a CPU implementation.
+    /// Pick the first adapter whose name contains `filter` (case-insensitive), or the n-th
+    /// enumerated adapter for a filter `#n`; with an empty filter, prefer a real GPU over a
+    /// CPU implementation.
     pub fn new(filter: &str, force_manual_dot: bool) -> Result<Gpu> {
         let inst = instance();
         let ads = pollster::block_on(inst.enumerate_adapters(wgpu::Backends::PRIMARY));
         let f = filter.to_lowercase();
-        let mut cands: Vec<wgpu::Adapter> = ads.into_iter().filter(|a| a.get_info().name.to_lowercase().contains(&f)).collect();
+        // `#n`: the n-th adapter of the enumeration (`adapter_infos` order), for machines where
+        // one card is listed under two APIs or two cards share a name
+        let mut cands: Vec<wgpu::Adapter> = match f.strip_prefix('#').map(|n| n.parse::<usize>()) {
+            Some(Ok(n)) => ads.into_iter().nth(n).into_iter().collect(),
+            Some(Err(_)) => Vec::new(),
+            None => ads.into_iter().filter(|a| a.get_info().name.to_lowercase().contains(&f)).collect(),
+        };
         cands.sort_by_key(|a| match a.get_info().device_type {
             wgpu::DeviceType::DiscreteGpu => 0,
             wgpu::DeviceType::IntegratedGpu => 1,
             wgpu::DeviceType::Cpu => 3,
             _ => 2,
         });
-        let adapter = cands.into_iter().next().ok_or_else(|| anyhow!("no adapter matching '{filter}'"))?;
+        let adapter = cands.into_iter().next().ok_or_else(|| GpuError::NoAdapter(filter.to_string()))?;
         let info = adapter.get_info();
         let limits = adapter.limits();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -101,7 +142,38 @@ impl Gpu {
         .context("request_device")?;
         let lf = inst.wgsl_language_features();
         let native_dot = !force_manual_dot && lf.contains(wgpu::WgslLanguageFeatures::Packed4x8IntegerDotProduct);
-        Ok(Gpu { device, queue, info, native_dot, limits })
+        // Record device errors instead of letting wgpu's default handler panic.
+        let fault: Fault = Arc::default();
+        let slot = fault.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            let g = match &e {
+                wgpu::Error::OutOfMemory { .. } => GpuError::OutOfMemory,
+                other => GpuError::Device(other.to_string()),
+            };
+            slot.lock().unwrap().get_or_insert(g);
+        }));
+        let slot = fault.clone();
+        device.set_device_lost_callback(move |reason, why| {
+            // `Destroyed` is the normal end of a device (it was dropped)
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                *slot.lock().unwrap() = Some(GpuError::DeviceLost(why));
+            }
+        });
+        Ok(Gpu { fault, allocated: Default::default(), device, queue, info, native_dot, limits })
+    }
+
+    /// Bytes of the long-lived buffers created on this device (weights, key/value cache,
+    /// activations); the short-lived staging buffers of read-backs are not counted.
+    pub fn allocated_bytes(&self) -> u64 {
+        self.allocated.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `Err(GpuError)` once the device reported an error (see [`GpuError`]).
+    pub fn check(&self) -> Result<()> {
+        match self.fault.lock().unwrap().clone() {
+            Some(e) => Err(e.into()),
+            None => Ok(()),
+        }
     }
 
     pub fn name(&self) -> String {
@@ -113,10 +185,26 @@ impl Gpu {
         if bytes.is_empty() {
             return self.buf(label, 16, usage);
         }
-        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytes, usage })
+        // `create_buffer_init` of wgpu panics when the buffer could not be allocated; here an
+        // allocation failure is recorded by the uncaptured-error handler and reported by `check`.
+        let align = wgpu::COPY_BUFFER_ALIGNMENT - 1;
+        let size = ((bytes.len() as u64 + align) & !align).max(wgpu::COPY_BUFFER_ALIGNMENT);
+        self.allocated.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: true });
+        match buffer.get_mapped_range_mut(..) {
+            Ok(mut map) => map.slice(..bytes.len()).copy_from_slice(bytes),
+            Err(e) => {
+                self.fault.lock().unwrap().get_or_insert(GpuError::Device(format!("buffer '{label}' could not be mapped: {e:?}")));
+            }
+        }
+        buffer.unmap();
+        buffer
     }
 
     pub fn buf(&self, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        if label != "staging" {
+            self.allocated.fetch_add(size.max(16), std::sync::atomic::Ordering::Relaxed);
+        }
         self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size.max(16), usage, mapped_at_creation: false })
     }
 
@@ -139,7 +227,10 @@ impl Gpu {
         sl.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| anyhow!("poll: {e:?}"))?;
+        let polled = self.device.poll(wgpu::PollType::wait_indefinitely());
+        // a recorded device error explains whatever failed after it
+        self.check()?;
+        polled.map_err(|e| anyhow!("poll: {e:?}"))?;
         rx.recv()?.map_err(|e| anyhow!("map: {e:?}"))?;
         let v = sl.get_mapped_range().map_err(|e| anyhow!("{e:?}"))?.to_vec();
         st.unmap();
@@ -147,7 +238,9 @@ impl Gpu {
     }
 
     pub fn wait(&self) -> Result<()> {
-        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| anyhow!("poll: {e:?}"))?;
+        let polled = self.device.poll(wgpu::PollType::wait_indefinitely());
+        self.check()?;
+        polled.map_err(|e| anyhow!("poll: {e:?}"))?;
         Ok(())
     }
 }
@@ -205,6 +298,8 @@ struct Act {
 struct GemmCall {
     bg: wgpu::BindGroup,
     ncols: usize,
+    /// bind group of the fused RMSNorm + GEMV variant (inputs: residual and gamma)
+    nbg: Option<wgpu::BindGroup>,
 }
 
 struct LayerBgs {
@@ -239,6 +334,9 @@ pub struct GpuBackend {
     pub small_max: usize,
     /// rows up to which the GEMV-style kernel is used
     pub gemv_max: usize,
+    /// rows up to which RMSNorm is fused into the GEMV (<= 4; default 0: measured no gain, the
+    /// redundant per-workgroup norm costs as much as the saved dispatch)
+    pub fuse_max: usize,
 }
 
 impl GpuBackend {
@@ -313,7 +411,15 @@ impl GpuBackend {
             let bg = k.bg(&k.gemm_small, &[&act.call, &pb, &act.xq, &act.xs, w, s, out, &act.xl, &wsb]);
             keep.push(pb);
             keep.push(wsb);
-            GemmCall { bg, ncols: n }
+            GemmCall { bg, ncols: n, nbg: None }
+        };
+        // GEMV with the preceding RMSNorm fused in (used for few rows)
+        let fuse_norm = |keep: &mut Vec<wgpu::Buffer>, gc: &mut GemmCall, w: &wgpu::Buffer, s: &wgpu::Buffer, wsum: &[i32], kk: usize, out: &wgpu::Buffer, f: i32, g: &tn_model::quant::QGamma| {
+            let pb = uni(Params { k4: (kk / 4) as u32, ncols: wsum.len() as u32, f, mode: 0, ..base });
+            let wsb = gpu.storage_ro("wsum", wsum);
+            let gb = gpu.storage_ro("gamma", &g.g);
+            gc.nbg = Some(k.bg(&k.gemm_vn[0].1, &[&act.call, &pb, &act.res, &gb, w, s, out, &wsb]));
+            keep.extend([pb, wsb, gb]);
         };
         let norm_bg = |keep: &mut Vec<wgpu::Buffer>, g: &tn_model::quant::QGamma| {
             let gb = gpu.storage_ro("gamma", &g.g);
@@ -331,7 +437,7 @@ impl GpuBackend {
             for q in [&lw.wqkv, &lw.wo, &lw.wgu, &lw.wd] {
                 mats.push((gpu.storage_ro("w", &q.packed()), gpu.storage_ro("ws", &dy_words(&q.s)), q.row_sums(), q.k));
             }
-            let lb = LayerBgs {
+            let mut lb = LayerBgs {
                 norm1: norm_bg(&mut keep, &lw.g1),
                 qkv: gemm_call(&mut keep, &mats[0].0, &mats[0].1, &mats[0].2, mats[0].3, &act.y, false, ints::FX),
                 post: k.bg(&k.qkv_post, &[&act.call, &pl, &act.rows, &act.y, &rope, &act.qq, &act.qs, &act.kc, &act.ksc, &act.vc, &act.ksink, &vscale]),
@@ -349,6 +455,8 @@ impl GpuBackend {
                 swiglu: k.bg(&k.swiglu, &[&act.call, &pl, &act.y, &silu, &act.xq, &act.xs, &act.xl]),
                 d: gemm_call(&mut keep, &mats[3].0, &mats[3].1, &mats[3].2, mats[3].3, &act.res, true, ints::FR),
             };
+            fuse_norm(&mut keep, &mut lb.qkv, &mats[0].0, &mats[0].1, &mats[0].2, mats[0].3, &act.y, ints::FX, &lw.g1);
+            fuse_norm(&mut keep, &mut lb.gu, &mats[2].0, &mats[2].1, &mats[2].2, mats[2].3, &act.y, ints::FX, &lw.g2);
             for (w, s, _, _) in mats {
                 keep.push(w);
                 keep.push(s);
@@ -357,7 +465,8 @@ impl GpuBackend {
             layers.push(lb);
         }
         let normf = norm_bg(&mut keep, &m.gf);
-        let head = gemm_call(&mut keep, &emb_w, &head_s, &m.emb.row_sums(), h, &act.lp, false, ints::FL);
+        let mut head = gemm_call(&mut keep, &emb_w, &head_s, &m.emb.row_sums(), h, &act.lp, false, ints::FL);
+        fuse_norm(&mut keep, &mut head, &emb_w, &head_s, &m.emb.row_sums(), h, &act.lp, ints::FL, &m.gf);
         let voc_lut = gpu.storage_ro("voc_exp2", &m.tables.voc_exp2);
         let pl0 = uni(base);
         let cdf_bg = k.bg(&k.cdf, &[&act.call, &pl0, &act.lp, &voc_lut, &act.qry, &act.ans]);
@@ -370,7 +479,9 @@ impl GpuBackend {
         } else {
             None
         };
-        Ok(GpuBackend { gpu, m, opts, k, act, embed_bg, layers, normf, head, cdf_bg, rope, prof, _keep: keep, gemv_max: std::env::var("TN_GEMV_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16), small_max: std::env::var("TN_SMALL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16) })
+        // buffer allocation failures (out of memory) are reported here, not by a panic
+        gpu.check()?;
+        Ok(GpuBackend { gpu, m, opts, k, act, embed_bg, layers, normf, head, cdf_bg, rope, prof, _keep: keep, fuse_max: std::env::var("TN_FUSE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(4), gemv_max: std::env::var("TN_GEMV_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16), small_max: std::env::var("TN_SMALL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16) })
     }
 
     fn gemm<'a>(&'a self, d: &mut Vec<Disp<'a>>, name: &'static str, g: &'a GemmCall, n: usize) {
@@ -383,6 +494,18 @@ impl GpuBackend {
             d.push(Disp { name, pipe: &self.k.gemm_small.pipeline, bg: &g.bg, wg: [(g.ncols / 4) as u32, n.div_ceil(8) as u32, 1] });
         } else {
             d.push(Disp { name, pipe: &self.k.gemm_tiled.pipeline, bg: &g.bg, wg: [(g.ncols / 64) as u32, n.div_ceil(64) as u32, 1] });
+        }
+    }
+
+    /// RMSNorm (bind group `nb`) followed by the GEMM `g`; fused into one dispatch for few rows.
+    fn norm_gemm<'a>(&'a self, d: &mut Vec<Disp<'a>>, name: &'static str, nb: &'a wgpu::BindGroup, g: &'a GemmCall, n: usize) {
+        if let (Some(nbg), true) = (&g.nbg, n <= self.fuse_max) {
+            let r = self.k.gemm_vn.iter().map(|x| x.0).find(|&r| r >= n).unwrap();
+            let kk = &self.k.gemm_vn.iter().find(|x| x.0 == r).unwrap().1;
+            d.push(Disp { name, pipe: &kk.pipeline, bg: nbg, wg: [(g.ncols / 16) as u32, n.div_ceil(r) as u32, 1] });
+        } else {
+            d.push(Disp { name: "rmsnorm", pipe: &self.k.rmsnorm.pipeline, bg: nb, wg: [n as u32, 1, 1] });
+            self.gemm(d, name, g, n);
         }
     }
 
@@ -406,22 +529,21 @@ impl GpuBackend {
         let mut d: Vec<Disp> = Vec::with_capacity(16 * c.n_layers + 8);
         d.push(Disp { name: "embed", pipe: &k.embed.pipeline, bg: &self.embed_bg, wg: [nn, 1, 1] });
         for lb in &self.layers {
-            d.push(Disp { name: "rmsnorm", pipe: &k.rmsnorm.pipeline, bg: &lb.norm1, wg: [nn, 1, 1] });
-            self.gemm(&mut d, "gemm_qkv", &lb.qkv, n);
+            self.norm_gemm(&mut d, "gemm_qkv", &lb.norm1, &lb.qkv, n);
             d.push(Disp { name: "qkv_post", pipe: &k.qkv_post.pipeline, bg: &lb.post, wg: [nn, (c.n_heads + 2 * c.n_kv) as u32, 1] });
             let ag = [nn, c.n_kv as u32, maxch() as u32];
-            d.push(Disp { name: "att_score", pipe: &k.att_score.pipeline, bg: &lb.att, wg: ag });
-            d.push(Disp { name: "att_exp", pipe: &k.att_exp.pipeline, bg: &lb.att, wg: ag });
-            d.push(Disp { name: "att_pv", pipe: &k.att_pv.pipeline, bg: &lb.att, wg: ag });
+            let (ksc, kex) = if n <= self.gemv_max { (&k.att_score, &k.att_exp) } else { (&k.att_score64, &k.att_exp64) };
+            d.push(Disp { name: "att_score", pipe: &ksc.pipeline, bg: &lb.att, wg: ag });
+            d.push(Disp { name: "att_exp", pipe: &kex.pipeline, bg: &lb.att, wg: ag });
+            let kpv = if n <= self.gemv_max || std::env::var_os("TN_PV256").is_some() { &k.att_pv } else { &k.att_pv64 };
+            d.push(Disp { name: "att_pv", pipe: &kpv.pipeline, bg: &lb.att, wg: ag });
             d.push(Disp { name: "att_out", pipe: &k.att_out.pipeline, bg: &lb.att_out, wg: [nn, 1, 1] });
             self.gemm(&mut d, "gemm_o", &lb.o, n);
-            d.push(Disp { name: "rmsnorm", pipe: &k.rmsnorm.pipeline, bg: &lb.norm2, wg: [nn, 1, 1] });
-            self.gemm(&mut d, "gemm_gu", &lb.gu, n);
+            self.norm_gemm(&mut d, "gemm_gu", &lb.norm2, &lb.gu, n);
             d.push(Disp { name: "swiglu", pipe: &k.swiglu.pipeline, bg: &lb.swiglu, wg: [nn, 1, 1] });
             self.gemm(&mut d, "gemm_down", &lb.d, n);
         }
-        d.push(Disp { name: "rmsnorm", pipe: &k.rmsnorm.pipeline, bg: &self.normf, wg: [nn, 1, 1] });
-        self.gemm(&mut d, "gemm_head", &self.head, n);
+        self.norm_gemm(&mut d, "gemm_head", &self.normf, &self.head, n);
         d
     }
 
@@ -572,6 +694,7 @@ impl Backend for GpuBackend {
             return Ok(());
         }
         self.check_rows(rows)?;
+        self.gpu.check()?;
         let bytes = self.run(rows, if out.is_some() { Out::Logits } else { Out::None })?;
         if let (Some(o), Some(b)) = (out, bytes) {
             o[..n * self.m.cfg.vocab].copy_from_slice(bytemuck::cast_slice(&b));
@@ -585,6 +708,7 @@ impl Backend for GpuBackend {
             return Ok(());
         }
         self.check_rows(rows)?;
+        self.gpu.check()?;
         let b = self.run(rows, Out::Cdf(&queries[..n]))?.unwrap();
         let w: &[u32] = bytemuck::cast_slice(&b);
         for i in 0..n {

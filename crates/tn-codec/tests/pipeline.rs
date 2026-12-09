@@ -624,3 +624,123 @@ fn archive_roundtrip_and_extraction_safety() {
     assert!(!jail2.join("good.txt").exists());
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+/// What a front end relies on: errors as values, the current file of an archive in the
+/// progress snapshots, the read-back check before the output is kept, and `probe`.
+#[test]
+fn front_end_api_typed_errors_entries_verify_probe() {
+    use std::sync::{Arc, Mutex};
+    use tn_codec::archive::ExtractOptions;
+    use tn_codec::files::{self, WriteOptions};
+    use tn_codec::CodecError;
+    let part = |p: &PathBuf| PathBuf::from(format!("{}.part", p.display()));
+    let mut prov = provider!();
+    let base = std::env::temp_dir().join(format!("tn-codec-frontend-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let src = base.join("docs");
+    std::fs::create_dir_all(&src).unwrap();
+    let t = text(9000);
+    std::fs::write(src.join("a.txt"), &t[..3000]).unwrap();
+    std::fs::write(src.join("b.txt"), &t[3000..6000]).unwrap();
+    std::fs::write(src.join("c.txt"), &t[6000..]).unwrap();
+    std::fs::write(src.join("empty.txt"), b"").unwrap();
+    std::fs::write(src.join("z.bin"), noise(2000, 5)).unwrap();
+    let p = Params { block_size: 2000, max_streams: 2, min_stream_tokens: 16, ..Default::default() };
+
+    // probe: text and other data without compressing; random bytes are "dense"
+    let pr = files::probe(std::slice::from_ref(&src)).unwrap();
+    assert_eq!((pr.files, pr.total_bytes, pr.sampled_bytes), (5, 11_000, 11_000));
+    assert_eq!((pr.text_bytes, pr.other_bytes, pr.dense_bytes), (9000, 2000, 2000), "{pr:?}");
+
+    // compress with the read-back check: the snapshots name every file, in both passes
+    let tnc = base.join("docs.tnc");
+    let prog = Arc::new(Progress::new());
+    let seen: Arc<Mutex<Vec<(u64, u64, u64, String)>>> = Arc::default();
+    let s2 = seen.clone();
+    prog.set_callback(move |s| {
+        let mut v = s2.lock().unwrap();
+        let item = (s.pass, s.entry_index, s.entry_count, s.entry_path.clone());
+        if v.last() != Some(&item) {
+            v.push(item);
+        }
+    });
+    let w = WriteOptions { overwrite: false, verify: true, ..Default::default() };
+    let (st, _) = files::compress_paths_with(std::slice::from_ref(&src), &tnc, w, &p, &mut prov, &prog).unwrap();
+    assert_eq!(st.original, 11_000);
+    assert!(tnc.exists() && !part(&tnc).exists());
+    let seen = seen.lock().unwrap().clone();
+    for pass in [0, 1] {
+        let names: Vec<&str> = seen.iter().filter(|x| x.0 == pass).map(|x| x.3.as_str()).collect();
+        assert!(names.iter().all(|n| n.starts_with("docs/")), "{names:?}");
+        for f in ["docs/z.bin", "docs/a.txt", "docs/b.txt", "docs/c.txt"] {
+            assert!(names.contains(&f), "pass {pass}: {f} never shown in {names:?}");
+        }
+        assert!(!names.contains(&"docs/empty.txt"), "an empty file is never the current one");
+    }
+    assert!(seen.iter().all(|x| x.2 == 5 && x.1 < 5), "{seen:?}");
+    let snap = prog.snapshot();
+    assert_eq!((snap.pass, snap.done_bytes, snap.total_bytes), (1, 11_000, 11_000));
+    // reset: the same object follows another run
+    prog.cancel();
+    prog.reset();
+    let z = prog.snapshot();
+    assert!(!z.cancel_requested && z.done_bytes == 0 && z.entry_count == 0 && z.pass == 0 && z.model_ns == 0);
+
+    // no_metadata: the archive depends only on names and contents, not on times or
+    // permission bits, and it is not the archive that stores them
+    let plain = WriteOptions { overwrite: true, no_metadata: true, ..Default::default() };
+    let (m1, m2) = (base.join("m1.tnc"), base.join("m2.tnc"));
+    files::compress_paths_with(std::slice::from_ref(&src), &m1, plain, &p, &mut prov, &Progress::new()).unwrap();
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_234_567_890);
+    std::fs::File::options().write(true).open(src.join("b.txt")).unwrap().set_modified(old).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(src.join("c.txt"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    files::compress_paths_with(std::slice::from_ref(&src), &m2, plain, &p, &mut prov, &Progress::new()).unwrap();
+    let (b1, b2) = (std::fs::read(&m1).unwrap(), std::fs::read(&m2).unwrap());
+    assert!(b1 == b2, "an archive without metadata must not change with times or modes");
+    let kept = std::fs::read(&tnc).unwrap();
+    assert!(b1.len() < kept.len() && b1 != kept, "the default archive stores times and modes");
+    let idx = files::inspect_file(&m1, false).unwrap();
+    assert!(idx.trailer.entries.as_ref().unwrap().iter().all(|e| e.mtime.is_none() && e.unix_mode.is_none() && e.win_attr.is_none()));
+    // the CREATOR default is the library's own name, whoever calls it
+    assert_eq!(idx.header.creator.as_deref(), Some(tn_codec::CREATOR));
+    assert_eq!(Params::default().creator.as_deref(), Some(tn_codec::CREATOR));
+
+    // a single file: verified too, no entries
+    let one = base.join("a.tnc");
+    files::compress_file_with(&src.join("a.txt"), &one, w, &p, &mut prov, &prog).unwrap();
+    assert_eq!(prog.snapshot().entry_count, 0);
+
+    // errors are values
+    let e = files::compress_paths_with(std::slice::from_ref(&src), &tnc, w, &p, &mut prov, &Progress::new()).unwrap_err();
+    assert_eq!(CodecError::of(&e), Some(&CodecError::OutputExists { path: tnc.clone() }));
+    assert!(!format!("{e:#}").contains("--"), "no command-line wording in library messages: {e:#}");
+    let e = files::compress_paths(&[src.clone(), base.join("other/../docs")], &base.join("dup.tnc"), false, &p, &mut prov, &Progress::new()).unwrap_err();
+    assert_eq!(CodecError::of(&e), Some(&CodecError::DuplicateInput { name: "docs".into() }));
+    assert!(!base.join("dup.tnc").exists() && !part(&base.join("dup.tnc")).exists());
+    let e = files::compress_paths(&[], &base.join("none.tnc"), false, &p, &mut prov, &Progress::new()).unwrap_err();
+    assert_eq!(CodecError::of(&e), Some(&CodecError::NoInput));
+    let e = files::decompress_file(&tnc, &base.join("x"), false, &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap_err();
+    assert_eq!(CodecError::of(&e), Some(&CodecError::IsArchive { path: tnc.clone() }));
+    let e = files::extract_archive(&one, &base.join("y"), ExtractOptions::default(), &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap_err();
+    assert_eq!(CodecError::of(&e), Some(&CodecError::NotArchive { path: one.clone() }));
+    let dest = base.join("out");
+    let prog = Progress::new();
+    files::extract_archive(&tnc, &dest, ExtractOptions::default(), &DecodeOptions::default(), &mut prov, &prog).unwrap();
+    assert_eq!((prog.snapshot().entry_count, prog.snapshot().entry_path.as_str()), (5, "docs/c.txt"));
+    let e = files::extract_archive(&tnc, &dest, ExtractOptions::default(), &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap_err();
+    assert!(matches!(CodecError::of(&e), Some(CodecError::OutputExists { path }) if path.starts_with(&dest)), "{e:#}");
+    // a link in the way is named
+    #[cfg(unix)]
+    {
+        let jail = base.join("jail");
+        std::fs::create_dir_all(&jail).unwrap();
+        std::os::unix::fs::symlink(&base, jail.join("docs")).unwrap();
+        let e = files::extract_archive(&tnc, &jail, ExtractOptions { overwrite: true, ..Default::default() }, &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap_err();
+        assert_eq!(CodecError::of(&e), Some(&CodecError::BlockedPath { path: jail.join("docs") }), "{e:#}");
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}

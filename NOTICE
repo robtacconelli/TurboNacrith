@@ -1,0 +1,28 @@
+TurboNacrith (portable Rust implementation)
+Copyright 2026 TurboNacrith Contributors
+
+This product is derived from Nacrith-GPU
+(https://github.com/robtacconelli/Nacrith-GPU),
+Copyright 2025 Nacrith Contributors, licensed under the Apache License 2.0,
+through TurboNacrith (https://github.com/robtacconelli/TurboNacrith), its
+Python and CUDA successor.
+
+Taken over from Nacrith-GPU and TurboNacrith, re-implemented in Rust:
+  - the compression method: SmolLM2-135M as the predictor of the next token,
+    a 2^24-precision cumulative distribution, arithmetic (range) coding of the
+    token streams, the optional online adaptive head, a sliding context
+    window, several token streams coded in parallel;
+  - the segmentation of the input into text and binary runs
+    (crates/tn-codec/src/segment.rs, after compressor.py and
+    parallel/compressor.py of Nacrith-GPU and turbonacrith/segment.py).
+
+New in this implementation: the integer-only inference engine with identical
+results on every device (crates/tn-model, tn-cpu, tn-gpu), the .tnc container
+(docs/FORMAT.md) and the range coder (docs/CODER.md).
+
+The SmolLM2-135M model (HuggingFaceTB/SmolLM2-135M, Apache License 2.0) is
+not distributed with this software; it is downloaded on first use, at a pinned
+revision, and verified by its SHA-256.
+
+Third-party Rust crates used by this software are listed in Cargo.lock; each
+is distributed under its own license.

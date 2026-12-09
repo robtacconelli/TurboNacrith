@@ -1,2 +1,5 @@
 /target
 *.bin
+# golden originals are committed whatever their extension
+!tests/golden/**
+/bench-results

@@ -6,6 +6,8 @@
 //! files under a destination directory, following the extraction-safety rules.
 
 use crate::container::{path_problem, Entry, EntryKind};
+use crate::error::CodecError;
+use crate::progress::Progress;
 use crate::pipeline::ContentSource;
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
@@ -31,6 +33,19 @@ pub struct Collected {
     pub total_bytes: u64,
     /// what was left out and why
     pub skipped: Vec<String>,
+}
+
+impl Collected {
+    /// Forget modification times, Unix permission bits and Windows attributes: what is left
+    /// (kinds, names, link targets, contents) is the same on every system, so the archive
+    /// is too. Used by `WriteOptions::no_metadata` and by the golden archive.
+    pub fn strip_metadata(&mut self) {
+        for it in self.items.iter_mut() {
+            it.entry.mtime = None;
+            it.entry.unix_mode = None;
+            it.entry.win_attr = None;
+        }
+    }
 }
 
 fn mtime_of(md: &std::fs::Metadata) -> Option<(i64, u32)> {
@@ -121,11 +136,14 @@ pub fn collect(inputs: &[PathBuf]) -> Result<Collected> {
     for input in inputs {
         let abs = std::path::absolute(input).with_context(|| format!("cannot resolve {}", input.display()))?;
         let name = match abs.components().next_back() {
-            Some(Component::Normal(n)) => n.to_str().with_context(|| format!("{}: the name is not valid Unicode", input.display()))?.to_string(),
-            _ => bail!("{}: cannot add a file system root or '..' to an archive; name a folder", input.display()),
+            Some(Component::Normal(n)) => match n.to_str() {
+                Some(n) => n.to_string(),
+                None => return Err(CodecError::BadInput { path: input.clone(), reason: "the name is not valid Unicode".into() }.into()),
+            },
+            _ => return Err(CodecError::BadInput { path: input.clone(), reason: "cannot add a file system root or '..' to an archive; name a folder".into() }.into()),
         };
         if !tops.insert(name.clone()) {
-            bail!("two inputs are both named '{name}'; an archive cannot hold both at its top level");
+            return Err(CodecError::DuplicateInput { name }.into());
         }
         walk(input, &name, &mut out)?;
     }
@@ -138,6 +156,73 @@ pub fn collect(inputs: &[PathBuf]) -> Result<Collected> {
     };
     out.items.sort_by_cached_key(|p| (rank(p.entry.kind), if p.entry.kind == EntryKind::File { extension(&p.entry.path) } else { String::new() }, p.entry.path.clone()));
     Ok(out)
+}
+
+/// Tell `prog` which files the content stream is made of, so that its snapshots name the
+/// file at the current position (`Snapshot::entry_path`, `entry_index`, `entry_count`).
+/// `compress_paths` and `extract_archive` do this themselves; call it when you drive
+/// `pipeline::compress_content` / `pipeline::decompress` directly.
+pub fn announce<'a>(prog: &Progress, entries: impl IntoIterator<Item = &'a Entry>) {
+    prog.set_entries(entries.into_iter().filter(|e| e.kind == EntryKind::File).map(|e| (e.path.clone(), e.size)));
+}
+
+/// Output of a decoding pass that only checks: the content must be exactly the files of
+/// `entries`, each with its recorded checksum. Nothing is written. Call `finish` at the end.
+pub struct VerifySink {
+    /// (path, size, xxh3) of the files, in order
+    files: Vec<(String, u64, u64)>,
+    next: usize,
+    left: u64,
+    hasher: Xxh3,
+}
+
+impl VerifySink {
+    pub fn new(entries: &[Entry]) -> VerifySink {
+        let files: Vec<(String, u64, u64)> = entries.iter().filter(|e| e.kind == EntryKind::File).map(|e| (e.path.clone(), e.size, e.xxh3)).collect();
+        let left = files.first().map(|f| f.1).unwrap_or(0);
+        VerifySink { files, next: 0, left, hasher: Xxh3::new() }
+    }
+
+    /// Close every file that is complete (also the empty ones).
+    fn settle(&mut self) -> Result<()> {
+        while self.next < self.files.len() && self.left == 0 {
+            if self.hasher.digest() != self.files[self.next].2 {
+                return Err(CodecError::EntryChecksum { entry: self.files[self.next].0.clone() }.into());
+            }
+            self.hasher = Xxh3::new();
+            self.next += 1;
+            self.left = self.files.get(self.next).map(|f| f.1).unwrap_or(0);
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        self.settle()?;
+        if self.next != self.files.len() {
+            bail!("the archive's content is shorter than its file table");
+        }
+        Ok(())
+    }
+}
+
+impl Write for VerifySink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut rest = buf;
+        while !rest.is_empty() {
+            self.settle().map_err(std::io::Error::other)?;
+            if self.next == self.files.len() {
+                return Err(std::io::Error::other(anyhow::anyhow!("the archive's content is longer than its file table")));
+            }
+            let n = self.left.min(rest.len() as u64) as usize;
+            self.hasher.update(&rest[..n]);
+            self.left -= n as u64;
+            rest = &rest[n..];
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The content stream of an archive: the files of `items` one after the other. Sizes and
@@ -300,17 +385,17 @@ impl ArchiveSink {
     pub fn new(root: &Path, entries: Vec<Entry>, opts: ExtractOptions) -> Result<ArchiveSink> {
         for e in &entries {
             if let Some(why) = path_problem(&e.path) {
-                bail!("unsafe archive entry '{}': {why}", e.path.escape_debug());
+                return Err(CodecError::UnsafeEntry { entry: e.path.clone(), reason: why.to_string() }.into());
             }
             if cfg!(windows) {
                 if let Some(why) = e.path.split('/').find_map(windows_name_problem) {
-                    bail!("archive entry '{}' cannot be created on Windows: {why}", e.path);
+                    return Err(CodecError::UnsupportedName { entry: e.path.clone(), reason: why.to_string() }.into());
                 }
             }
             if !opts.overwrite && e.kind != EntryKind::Dir {
                 let p = root.join(&e.path);
                 if std::fs::symlink_metadata(&p).is_ok() {
-                    bail!("{} exists (use --force to overwrite)", p.display());
+                    return Err(CodecError::OutputExists { path: p }.into());
                 }
             }
         }
@@ -338,7 +423,7 @@ impl ArchiveSink {
             p.push(c);
             match std::fs::symlink_metadata(&p) {
                 Ok(md) if md.file_type().is_dir() => {}
-                Ok(_) => bail!("refusing to extract through {}: it is not a directory (a link or a file)", p.display()),
+                Ok(_) => return Err(CodecError::BlockedPath { path: p }.into()),
                 Err(_) => {
                     std::fs::create_dir(&p).with_context(|| format!("cannot create directory {}", p.display()))?;
                     self.created_dirs.push(p.clone());
@@ -360,10 +445,10 @@ impl ArchiveSink {
         let lower = rel.to_lowercase();
         if let Ok(md) = std::fs::symlink_metadata(&p) {
             if self.created_lower.contains(&lower) {
-                bail!("archive entry '{rel}' would overwrite a file created by an earlier entry (names differ only by case on this file system)");
+                return Err(CodecError::UnsafeEntry { entry: rel.to_string(), reason: "it would overwrite a file created by an earlier entry (the names differ only by case on this file system)".into() }.into());
             }
             if !self.opts.overwrite {
-                bail!("{} exists (use --force to overwrite)", p.display());
+                return Err(CodecError::OutputExists { path: p }.into());
             }
             if md.file_type().is_dir() {
                 bail!("{} is a directory; the archive has a file of that name", p.display());
@@ -395,7 +480,7 @@ impl ArchiveSink {
         let (f, i, _, p) = self.current.take().expect("a file is open");
         let e = &self.entries[i];
         if self.hasher.digest() != e.xxh3 {
-            bail!("archive entry '{}': checksum mismatch after decoding", e.path);
+            return Err(CodecError::EntryChecksum { entry: e.path.clone() }.into());
         }
         if let Some(t) = e.mtime.and_then(system_time) {
             let _ = f.set_modified(t);

@@ -72,9 +72,14 @@ impl Phase {
 /// of the run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bucket {
-    /// inside `Backend::forward*`: the model, including the device round trip
+    /// Inside `Backend::forward*`: the model, including the device round trip. With the
+    /// default settings this also contains the search of the coder's interval in the 2^24
+    /// CDF, which the backend does itself (on the GPU or in the CPU kernels) so that only
+    /// three integers per token come back.
     Model,
-    /// range coder and (if enabled) adaptive head on the host
+    /// Range coder on the host, and the CDF and adaptive head when the head is enabled.
+    /// With the default settings this is a few tens of nanoseconds per token, against
+    /// milliseconds for the model: a display will show it as 0 % on every device.
     Coder,
     /// reading, segmentation, tokenization, Brotli, checksums, writing
     Host,
@@ -119,7 +124,10 @@ pub struct Progress {
     host_ns: AtomicU64,
     load_ns: AtomicU64,
     cancel: AtomicBool,
+    pass: AtomicU64,
     engine: Mutex<String>,
+    /// files of an archive: (content offset where the file ends, path)
+    entries: Mutex<Vec<(u64, String)>>,
     callback: Mutex<Option<Callback>>,
     has_callback: AtomicBool,
 }
@@ -152,6 +160,16 @@ pub struct Snapshot {
     pub host_ns: u64,
     /// time downloading and loading the model and creating the device
     pub load_ns: u64,
+    /// 0 during the run itself; 1 during the read-back check that `WriteOptions::verify`
+    /// adds after compressing (the counters and totals above start again for that pass)
+    pub pass: u64,
+    /// Archives only: number of files, and the index (from 0) and path of the file at the
+    /// current position `done_bytes` of the content. Several places of a block are worked on
+    /// at once (one per stream), so this is the file the progress bar is passing, not the
+    /// only one being worked on. `entry_count` is 0 for a single file.
+    pub entry_count: u64,
+    pub entry_index: u64,
+    pub entry_path: String,
     /// cancellation was requested
     pub cancel_requested: bool,
     /// backend name once the model is ready, empty before
@@ -218,6 +236,55 @@ impl Progress {
         self.blocks.fetch_add(1, Ordering::Relaxed);
         self.notify();
     }
+    /// The files of an archive in content order, as (path, size): lets snapshots name the
+    /// file at the current position. An empty list (the default) means a single file.
+    pub fn set_entries(&self, files: impl IntoIterator<Item = (String, u64)>) {
+        let mut end = 0u64;
+        let list: Vec<(u64, String)> = files
+            .into_iter()
+            .map(|(path, size)| {
+                end += size;
+                (end, path)
+            })
+            .collect();
+        *self.entries.lock().unwrap() = list;
+    }
+    /// Start a further pass over the same data (the read-back check after compressing):
+    /// the done counters go back to 0, the time buckets and the cancel flag are kept.
+    pub fn begin_pass(&self) {
+        for a in [&self.done_bytes, &self.tokens, &self.total_tokens, &self.blocks, &self.total_blocks] {
+            a.store(0, Ordering::Relaxed);
+        }
+        self.pass.fetch_add(1, Ordering::Relaxed);
+        self.notify();
+    }
+    /// Forget a finished or cancelled run, so that the object can follow another one:
+    /// clears the cancel flag, counters, totals, time buckets and the file list. The
+    /// callback stays.
+    pub fn reset(&self) {
+        for a in [
+            &self.total_bytes,
+            &self.done_bytes,
+            &self.total_tokens,
+            &self.tokens,
+            &self.total_blocks,
+            &self.blocks,
+            &self.steps,
+            &self.aux_done,
+            &self.aux_total,
+            &self.model_ns,
+            &self.coder_ns,
+            &self.host_ns,
+            &self.load_ns,
+            &self.pass,
+        ] {
+            a.store(0, Ordering::Relaxed);
+        }
+        self.phase.store(Phase::Idle as u8, Ordering::Relaxed);
+        self.cancel.store(false, Ordering::Release);
+        self.engine.lock().unwrap().clear();
+        self.entries.lock().unwrap().clear();
+    }
     pub fn set_engine(&self, name: &str) {
         *self.engine.lock().unwrap() = name.to_string();
     }
@@ -254,10 +321,29 @@ impl Progress {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        let done_bytes = self.done_bytes.load(Ordering::Relaxed);
+        let (entry_count, entry_index, entry_path) = {
+            let e = self.entries.lock().unwrap();
+            if e.is_empty() {
+                (0, 0, String::new())
+            } else {
+                // the first file that ends after the current position (empty files are passed over)
+                let mut i = e.partition_point(|(end, _)| *end <= done_bytes).min(e.len() - 1);
+                // at the very end: the last file that has content
+                while i > 0 && e[i].0 == e[i - 1].0 {
+                    i -= 1;
+                }
+                (e.len() as u64, i as u64, e[i].1.clone())
+            }
+        };
         Snapshot {
             phase: self.phase(),
             total_bytes: self.total_bytes.load(Ordering::Relaxed),
-            done_bytes: self.done_bytes.load(Ordering::Relaxed),
+            done_bytes,
+            pass: self.pass.load(Ordering::Relaxed),
+            entry_count,
+            entry_index,
+            entry_path,
             total_tokens: self.total_tokens.load(Ordering::Relaxed),
             tokens: self.tokens.load(Ordering::Relaxed),
             total_blocks: self.total_blocks.load(Ordering::Relaxed),

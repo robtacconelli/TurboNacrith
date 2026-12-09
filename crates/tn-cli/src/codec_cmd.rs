@@ -63,7 +63,6 @@ impl CodecOpts {
             att16: self.att16,
             adaptive_head: self.adaptive_head,
             blob_quality: self.binary_quality,
-            creator: Some(concat!("tn ", env!("CARGO_PKG_VERSION")).to_string()),
             ..Default::default()
         }
     }
@@ -85,6 +84,16 @@ pub struct CompressArgs {
     /// overwrite the output file
     #[arg(short, long)]
     pub force: bool,
+    /// decode the result again and compare before keeping it (costs a full decompression)
+    #[arg(long)]
+    pub verify: bool,
+    /// archives: store no modification times, permission bits or attributes, so the same
+    /// folder gives the same bytes on every system
+    #[arg(long)]
+    pub no_meta: bool,
+    /// also write the result (sizes, times, engine) as one JSON object to this file
+    #[arg(long, value_name = "FILE")]
+    pub stats_json: Option<PathBuf>,
     /// no progress line
     #[arg(short, long)]
     pub quiet: bool,
@@ -105,6 +114,9 @@ pub struct DecompressArgs {
     /// overwrite the output file
     #[arg(short, long)]
     pub force: bool,
+    /// also write the result (sizes, times, engine) as one JSON object to this file
+    #[arg(long, value_name = "FILE")]
+    pub stats_json: Option<PathBuf>,
     /// no progress line
     #[arg(short, long)]
     pub quiet: bool,
@@ -193,11 +205,7 @@ fn golden_encode(orig: &GoldenOrig, p: &Params, prov: &mut CliProvider) -> Resul
         GoldenOrig::File(data) => pipeline::compress(&mut &data[..], Some(data.len() as u64), &mut tnc, p, prov, &Progress::new())?,
         GoldenOrig::Dir(d) => {
             let mut found = tn_codec::archive::collect(std::slice::from_ref(d))?;
-            for it in found.items.iter_mut() {
-                it.entry.mtime = None;
-                it.entry.unix_mode = None;
-                it.entry.win_attr = None;
-            }
+            found.strip_metadata();
             let mut src = tn_codec::archive::ArchiveSource::new(found.items);
             pipeline::compress_content(&mut src, None, &mut tnc, p, prov, &Progress::new())?
         }
@@ -361,7 +369,8 @@ pub fn compress(model_dir: Option<PathBuf>, a: CompressArgs) -> Result<()> {
     let mut prov = CliProvider::new(model_dir, &a.device, a.quiet);
     let prog = Arc::new(Progress::new());
     let ui = ProgressUi::start("Compressing", prog.clone(), !a.quiet);
-    let res = files::compress_paths(&a.inputs, &output, a.force, &a.codec.params(), &mut prov, &prog);
+    let w = files::WriteOptions { overwrite: a.force, verify: a.verify, no_metadata: a.no_meta };
+    let res = files::compress_paths_with(&a.inputs, &output, w, &a.codec.params(), &mut prov, &prog);
     ui.finish(res.is_ok());
     let (st, skipped) = res?;
     let wall = t0.elapsed().as_secs_f64();
@@ -390,9 +399,64 @@ pub fn compress(model_dir: Option<PathBuf>, a: CompressArgs) -> Result<()> {
         fmt_time(st.setup_secs),
         fmt_time(st.code_secs),
         commas((st.tokens as f64 / st.code_secs.max(1e-9)).round() as u64),
-        st.engine.map(|e| format!(" on {e}")).unwrap_or_default()
+        st.engine.as_ref().map(|e| format!(" on {e}")).unwrap_or_default()
     );
+    if a.verify {
+        println!("  verified    the file was decoded again and matches the input");
+    }
+    let snap = prog.snapshot();
+    println!("{}", split_line(&snap));
+    if let Some(path) = &a.stats_json {
+        let mut j = stats_json("compress", st.original, st.compressed, st.tokens, st.blocks, st.max_streams, st.engine.as_deref(), wall, st.setup_secs, st.code_secs, &snap);
+        j["text_bytes"] = st.text_bytes.into();
+        j["binary_bytes"] = st.binary_bytes.into();
+        j["stream_bytes"] = st.stream_bytes.into();
+        j["blob_bytes"] = st.blob_bytes.into();
+        j["entries"] = st.entries.into();
+        j["verified"] = a.verify.into();
+        j["blake3"] = hex(&st.blake3).into();
+        std::fs::write(path, format!("{j}\n")).with_context(|| format!("cannot write {}", path.display()))?;
+    }
     Ok(())
+}
+
+/// The machine-readable result of a run (`--stats-json`). Times in seconds; the `*_secs`
+/// buckets are those of `Progress` (with `--verify` they include the second pass).
+#[allow(clippy::too_many_arguments)]
+fn stats_json(op: &str, original: u64, compressed: u64, tokens: u64, blocks: u64, max_streams: usize, engine: Option<&str>, wall: f64, setup: f64, code: f64, s: &tn_codec::Snapshot) -> serde_json::Value {
+    serde_json::json!({
+        "op": op,
+        "tn_version": env!("CARGO_PKG_VERSION"),
+        "original_bytes": original,
+        "compressed_bytes": compressed,
+        "bpb": bpb(compressed, original),
+        "tokens": tokens,
+        "blocks": blocks,
+        "max_streams": max_streams,
+        "engine": engine,
+        "wall_secs": wall,
+        "setup_secs": setup,
+        "code_secs": code,
+        "tokens_per_sec": if code > 0.0 { tokens as f64 / code } else { 0.0 },
+        "model_secs": s.model_ns as f64 / 1e9,
+        "coder_secs": s.coder_ns as f64 / 1e9,
+        "host_secs": s.host_ns as f64 / 1e9,
+        "load_secs": s.load_ns as f64 / 1e9,
+        "model_calls": s.steps,
+    })
+}
+
+/// Where the time went (the buckets of `Progress`).
+fn split_line(s: &tn_codec::Snapshot) -> String {
+    let run = (s.model_ns + s.coder_ns + s.host_ns).max(1) as f64;
+    let pct = |ns: u64| 100.0 * ns as f64 / run;
+    format!(
+        "  where       model {:.1}%, range coder {:.2}%, host (reading, tokenizer, Brotli, checksums, writing) {:.1}%; {} model call(s)",
+        pct(s.model_ns),
+        pct(s.coder_ns),
+        pct(s.host_ns),
+        commas(s.steps)
+    )
 }
 
 pub fn decompress(model_dir: Option<PathBuf>, a: DecompressArgs) -> Result<()> {
@@ -433,8 +497,15 @@ pub fn decompress(model_dir: Option<PathBuf>, a: DecompressArgs) -> Result<()> {
         fmt_time(st.setup_secs),
         fmt_time(st.code_secs),
         commas((st.tokens as f64 / st.code_secs.max(1e-9)).round() as u64),
-        st.engine.map(|e| format!(" on {e}")).unwrap_or_default()
+        st.engine.as_ref().map(|e| format!(" on {e}")).unwrap_or_default()
     );
+    let snap = prog.snapshot();
+    println!("{}", split_line(&snap));
+    if let Some(path) = &a.stats_json {
+        let mut j = stats_json("decompress", st.original, st.compressed, st.tokens, st.blocks, st.max_streams, st.engine.as_deref(), wall, st.setup_secs, st.code_secs, &snap);
+        j["checksums_verified"] = true.into();
+        std::fs::write(path, format!("{j}\n")).with_context(|| format!("cannot write {}", path.display()))?;
+    }
     Ok(())
 }
 

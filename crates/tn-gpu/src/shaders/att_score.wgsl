@@ -1,8 +1,8 @@
 var<workgroup> qe: array<i32, 192>;     // [GROUP][64] query elements
 var<workgroup> qw: array<u32, 96>;      // [GROUP][KW] packed query words
-var<workgroup> red3: array<i32, 192>;
+var<workgroup> red3: array<i32, 384>;   // [GROUP][128]
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) t: u32) {
     let r = wid.x;
     let g = wid.y;
@@ -11,18 +11,20 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     let row = rows[r];
     let ks = keys_of(row);
     if (ch * CH >= ks.nk) { return; }
-    for (var i = 0u; i < GROUP; i++) {
-        let h = g * GROUP + i;
-        let qb = (r * NH + h) * KW;
-        if (ATT16) { qe[i * 64u + t] = sext16(qq[qb + t / 2u], (t & 1u) != 0u); }
-        else { qe[i * 64u + t] = sext8(qq[qb + t / 4u], t % 4u); }
-        if (t < KW) { qw[i * KW + t] = qq[qb + t]; }
+    if (t < 64u) {
+        for (var i = 0u; i < GROUP; i++) {
+            let h = g * GROUP + i;
+            let qb = (r * NH + h) * KW;
+            if (ATT16) { qe[i * 64u + t] = sext16(qq[qb + t / 2u], (t & 1u) != 0u); }
+            else { qe[i * 64u + t] = sext8(qq[qb + t / 4u], t % 4u); }
+            if (t < KW) { qw[i * KW + t] = qq[qb + t]; }
+        }
     }
     workgroupBarrier();
     var qsd: array<Dy, 3>;
     for (var i = 0u; i < GROUP; i++) { qsd[i] = dy_load(qs[r * NH + g * GROUP + i]); }
     var mx = array<i32, 3>(I32_MIN, I32_MIN, I32_MIN);
-    for (var jj = t; jj < CH; jj += 64u) {
+    for (var jj = t; jj < CH; jj += 128u) {
         let j = ch * CH + jj;
         if (j >= ks.nk) { break; }
         var s3: array<i32, 3>;
@@ -84,13 +86,13 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             mx[i] = max(mx[i], s3[i]);
         }
     }
-    for (var i = 0u; i < GROUP; i++) { red3[i * 64u + t] = mx[i]; }
+    for (var i = 0u; i < GROUP; i++) { red3[i * 128u + t] = mx[i]; }
     workgroupBarrier();
-    for (var s = 32u; s > 0u; s >>= 1u) {
+    for (var s = 64u; s > 0u; s >>= 1u) {
         if (t < s) {
-            for (var i = 0u; i < GROUP; i++) { red3[i * 64u + t] = max(red3[i * 64u + t], red3[i * 64u + t + s]); }
+            for (var i = 0u; i < GROUP; i++) { red3[i * 128u + t] = max(red3[i * 128u + t], red3[i * 128u + t + s]); }
         }
         workgroupBarrier();
     }
-    if (t < GROUP) { cmax[ch_base(r, g * GROUP + t) + ch] = red3[t * 64u]; }
+    if (t < GROUP) { cmax[ch_base(r, g * GROUP + t) + ch] = red3[t * 128u]; }
 }

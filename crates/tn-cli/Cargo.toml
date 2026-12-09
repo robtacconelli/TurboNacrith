@@ -18,6 +18,7 @@ clap.workspace = true
 anyhow.workspace = true
 tokenizers.workspace = true
 rayon.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 tn-codec.workspace = true

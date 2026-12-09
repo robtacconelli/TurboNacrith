@@ -31,6 +31,30 @@ fn text(o: &Output) -> String {
     format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
 }
 
+/// Every file of the golden folder must be in git: a file that an ignore rule keeps out
+/// (`*.bin` once hid `archive.dir/src/blob.bin`) makes the golden check fail on every
+/// fresh checkout while it passes here. `scripts/check_fresh_clone.sh` runs the whole
+/// golden check from a fresh clone.
+#[test]
+fn golden_folder_is_completely_tracked_by_git() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let git = |args: &[&str]| Command::new("git").arg("-C").arg(&root).args(args).output();
+    match git(&["rev-parse", "--is-inside-work-tree"]) {
+        Ok(o) if o.status.success() => {}
+        _ => {
+            eprintln!("SKIPPED: not a git checkout (or git is not installed)");
+            return;
+        }
+    }
+    let o = git(&["ls-files", "--others", "--", "tests/golden"]).unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let untracked = String::from_utf8_lossy(&o.stdout);
+    assert!(untracked.trim().is_empty(), "files of tests/golden that git does not track (ignored or never added):\n{untracked}");
+    // and the folder is not empty in git
+    let o = git(&["ls-files", "--", "tests/golden"]).unwrap();
+    assert!(String::from_utf8_lossy(&o.stdout).lines().count() >= 20);
+}
+
 #[test]
 fn golden_files_decode_and_reencode_on_every_backend() {
     let Some(model) = std::env::var_os("TURBONACRITH_MODEL_DIR") else {
