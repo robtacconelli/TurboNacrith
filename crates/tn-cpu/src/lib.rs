@@ -4,6 +4,7 @@
 //! matrix products for the AVX2 path. Both give identical bits.
 
 pub mod gemm;
+pub mod simd;
 
 use anyhow::{bail, Result};
 use gemm::Kernel;
@@ -129,6 +130,69 @@ pub fn attend(q: &[i16], qs: Dy, keys: &[KeyRef], sv: &[Dy], pb: u32, lut: &[u32
     }
 }
 
+/// = ints::att_prob(e, d, pb) (floor((e 2^pb + floor(d/2)) / d)) via an f64 quotient estimate
+/// and an exact integer fix-up (numerator < 2^34 and the estimate is within 1 of the quotient).
+#[inline(always)]
+fn att_prob_fast(e: u32, d: u64, inv: f64, pb: u32) -> u32 {
+    let n = ((e as u64) << pb) + d / 2;
+    let mut q = (n as f64 * inv) as u64;
+    if q * d > n {
+        q -= 1;
+    } else if (q + 1) * d <= n {
+        q += 1;
+    }
+    q as u32
+}
+
+/// Scratch of `attend_group`.
+#[derive(Default)]
+pub struct AttScratch {
+    raw: Vec<i64>,
+    sc: Vec<i32>,
+    pub keys: Vec<simd::KeyPtr>,
+    /// use the vector kernels (Kernel::Simd)
+    pub vec: bool,
+}
+
+/// Attention of the G query heads of one KV group over `scr.keys`, bit-identical to `attend`
+/// per head. P.V is accumulated in i32: sum_j p_j <= 2^pb + nk/2, so |sum p v| <=
+/// (2^16 + 1024) * 127 (int8) or (2^15 + 1024) * 32767 (int16) < 2^31.
+#[allow(clippy::too_many_arguments)]
+pub fn attend_group(q: &[i16], qs: &[Dy], sv: &[Dy], pb: u32, wide: bool, lut: &[u32], scr: &mut AttScratch, out: &mut [i32]) {
+    let g = qs.len();
+    let nk = scr.keys.len();
+    scr.raw.resize(g * nk, 0);
+    scr.sc.resize(g * nk, 0);
+    simd::qk_raw(q, g, &scr.keys, wide, &mut scr.raw, scr.vec);
+    for h in 0..g {
+        let mut mx = i32::MIN;
+        for j in 0..nk {
+            let s = ints::apply64(scr.raw[h * nk + j], qs[h].mul(scr.keys[j].ks), FS - 3);
+            scr.sc[h * nk + j] = s;
+            mx = mx.max(s);
+        }
+        let row = &mut scr.sc[h * nk..(h + 1) * nk];
+        let mut sum = 0u32;
+        for x in row.iter_mut() {
+            let e = ints::att_weight(mx.wrapping_sub(*x) as u32, lut);
+            sum += e;
+            *x = e as i32;
+        }
+        let d = sum as u64;
+        let inv = 1.0 / d as f64;
+        for x in row.iter_mut() {
+            *x = att_prob_fast(*x as u32, d, inv, pb) as i32;
+        }
+    }
+    let mut acc = vec![[0i32; 64]; g];
+    simd::pv(&scr.sc, g, &scr.keys, &mut acc, scr.vec);
+    for h in 0..g {
+        for c in 0..64 {
+            out[h * 64 + c] = ints::apply64(acc[h][c] as i64, sv[c], FX - pb as i32);
+        }
+    }
+}
+
 /// Quantized rotated key at RoPE row `cs` from the Q.16 pre-RoPE vector (rule A).
 fn key_from_q16(x: &[i32], cs: &[i32], att16: bool, c: &ints::RowConsts, out: &mut [i16; 64]) -> Dy {
     if att16 {
@@ -242,14 +306,29 @@ impl CpuBackend {
 
         let prof = std::env::var_os("TN_PROFILE").is_some();
         let t0 = std::time::Instant::now();
+        let mut st: Vec<(&str, f64)> = Vec::new();
+        let mut tl = std::time::Instant::now();
+        let mut mark = |name: &'static str| {
+            if prof {
+                let e = tl.elapsed().as_secs_f64();
+                match st.iter_mut().find(|x| x.0 == name) {
+                    Some(x) => x.1 += e,
+                    None => st.push((name, e)),
+                }
+                tl = std::time::Instant::now();
+            }
+        };
         for l in 0..nl {
             let lw = &m.layers[l];
             let vsc = if att16 { &lw.v16 } else { &lw.v8 };
             // --- attention block
             norm(&res, &lw.g1, &mut xq, &mut xs);
+            mark("norm");
             self.matmul(&xq, n, &lw.wqkv, &mut acc);
+            mark("gemm_qkv");
             let qkvd = c.qkv_dim();
             epilogue(&acc, &xs, &lw.wqkv.s, FX, &mut y[..n * qkvd]);
+            mark("epilogue");
             // rope + quant; write K/V
             {
                 type Ptrs = (P<i16>, P<Dy>, P<i16>, P<i32>, P<Dy>, P<i16>);
@@ -304,17 +383,18 @@ impl CpuBackend {
                     }
                 });
             }
+            mark("qkv_post");
             // attention
             {
                 let kv = &self.kv;
+                let use_vec = self.kernel == Kernel::Simd;
                 let window = self.opts.window;
                 let (qq, qs) = (&qq, &qs);
-                att.par_chunks_mut(64).enumerate().for_each(|(i, o)| {
-                    let (r, hh) = (i / nh, i % nh);
+                att.par_chunks_mut(64 * group).enumerate().for_each_init(|| AttScratch { vec: use_vec, ..Default::default() }, |scr, (i, o)| {
+                    let (r, g) = (i / nkv, i % nkv);
                     let row = rows[r];
                     let s = kv[row.seq as usize].as_ref().unwrap();
                     let pos = row.pos as usize;
-                    let g = hh / group;
                     let (nsk, lo) = tn_model::key_range(pos, window, ns);
                     let mut sinks = vec![([0i16; 64], Dy::ZERO); nsk];
                     for (i, sk) in sinks.iter_mut().enumerate() {
@@ -345,28 +425,41 @@ impl CpuBackend {
                             }
                         }
                     }
-                    let mut keys = Vec::with_capacity(pos + 1 - lo + nsk);
-                    for (i, sk) in sinks.iter().enumerate() {
-                        let so = (l * ns + i) * nkv + g;
-                        keys.push(KeyRef { k: &sk.0, ks: sk.1, v: &s.sv[so * 64..so * 64 + 64] });
+                    scr.keys.clear();
+                    for (j, sk) in sinks.iter().enumerate() {
+                        let so = (l * ns + j) * nkv + g;
+                        scr.keys.push(simd::KeyPtr { k: sk.0.as_ptr(), ks: sk.1, v: s.sv[so * 64..].as_ptr() });
                     }
-                    for p in lo..=pos {
-                        let off = (l * cap + p % cap) * nkv + g;
-                        keys.push(KeyRef { k: &s.k[off * 64..off * 64 + 64], ks: s.ks[off], v: &s.v[off * 64..off * 64 + 64] });
+                    let mut sl = lo % cap;
+                    for _ in lo..=pos {
+                        let off = (l * cap + sl) * nkv + g;
+                        scr.keys.push(simd::KeyPtr { k: s.k[off * 64..off * 64 + 64].as_ptr(), ks: s.ks[off], v: s.v[off * 64..off * 64 + 64].as_ptr() });
+                        sl += 1;
+                        if sl == cap {
+                            sl = 0;
+                        }
                     }
-                    attend(&qq[r * qd + hh * 64..r * qd + hh * 64 + 64], qs[r * nh + hh], &keys, &vsc.s[g * 64..g * 64 + 64], pb, &m.tables.att_exp2, o);
+                    let h0 = r * nh + g * group;
+                    attend_group(&qq[h0 * 64..(h0 + group) * 64], &qs[h0..h0 + group], &vsc.s[g * 64..g * 64 + 64], pb, att16, &m.tables.att_exp2, scr, o);
                 });
             }
+            mark("attention");
             xq[..n * qd].par_chunks_mut(qd).zip(xs.par_iter_mut()).enumerate().for_each(|(r, (o, s))| {
                 *s = ints::att_out_quant(&att[r * qd..(r + 1) * qd], consts.inv32767, o);
             });
+            mark("rowquant");
             self.matmul(&xq, n, &lw.wo, &mut acc);
+            mark("gemm_o");
             epilogue_add(&acc, &xs, &lw.wo.s, &mut res);
+            mark("epilogue");
 
             // --- MLP block
             norm(&res, &lw.g2, &mut xq, &mut xs);
+            mark("norm");
             self.matmul(&xq, n, &lw.wgu, &mut acc);
+            mark("gemm_gu");
             epilogue(&acc, &xs, &lw.wgu.s, FX, &mut y[..n * 2 * mlp]);
+            mark("epilogue");
             {
                 let y = &y;
                 xq[..n * mlp].par_chunks_mut(mlp).zip(xs.par_iter_mut()).enumerate().for_each(|(r, (o, s))| {
@@ -375,18 +468,26 @@ impl CpuBackend {
                     *s = ints::swiglu_quant(&yr[..mlp], &yr[mlp..], &m.tables.silu, consts.inv32767, &mut tmp, o);
                 });
             }
+            mark("swiglu");
             self.matmul(&xq, n, &lw.wd, &mut acc);
+            mark("gemm_down");
             epilogue_add(&acc, &xs, &lw.wd.s, &mut res);
+            mark("epilogue");
         }
 
         let t1 = std::time::Instant::now();
         // final norm + head: logits Q.16 (the CDF is computed by the caller, tn_model::ints::cdf_counts)
         norm(&res, &m.gf, &mut xq, &mut xs);
+        mark("norm");
         self.matmul(&xq, n, &m.emb, &mut acc);
+        mark("gemm_head");
         let mut lg = vec![0i32; n * voc];
         epilogue(&acc, &xs, &m.head_s, FL, &mut lg);
+        mark("epilogue");
         if prof {
-            eprintln!("layers {:?} head {:?}", t1 - t0, t1.elapsed());
+            let tot: f64 = st.iter().map(|x| x.1).sum();
+            let parts: Vec<String> = st.iter().map(|(k, v)| format!("{k} {:.2}", v * 1e3)).collect();
+            eprintln!("cpu n={n}: layers {:?} head {:?} | ms: {} | total {:.2}", t1 - t0, t1.elapsed(), parts.join(", "), tot * 1e3);
         }
         if let Some(o) = out {
             o[..n * voc].copy_from_slice(&lg);
