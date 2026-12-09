@@ -67,9 +67,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     var g = slot - NH;
     let is_v = g >= NKV;
     if (is_v) { g -= NKV; }
-    let idx = ((p.layer * p.seqs + row.seq) * p.cap + row.pos % p.cap) * NKV + g;
+    let idx = (row.seq * p.cap + row.pos % p.cap) * NKV + g;
     let is_sink = row.pos < p.sinks;
-    let sidx = NLAYERS * p.seqs * p.cap * NKV + ((p.layer * p.seqs + row.seq) * p.sinks + row.pos) * NKV + g;
+    let sidx = p.seqs * p.cap * NKV + (row.seq * p.sinks + row.pos) * NKV + g;
     if (is_v) {
         if (c < KW) {
             let w = pack_word(c);
@@ -80,7 +80,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         if (c < KW) { kc[idx * KW + c] = pack_word(c); }
         if (c == 0u) { ksc[idx] = dy_pack(s); }
         if (is_sink) {
-            ksink[(((p.layer * p.seqs + row.seq) * p.sinks + row.pos) * NKV + g) * 64u + c] = x;
+            ksink[((row.seq * p.sinks + row.pos) * NKV + g) * 64u + c] = x;
         }
     }
 }

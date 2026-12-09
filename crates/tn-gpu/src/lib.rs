@@ -289,10 +289,11 @@ struct Act {
     csum: wgpu::Buffer,
     pacc: wgpu::Buffer,
     lp: wgpu::Buffer,
-    kc: wgpu::Buffer,
-    ksc: wgpu::Buffer,
-    vc: wgpu::Buffer,
-    ksink: wgpu::Buffer,
+    /// per layer (one buffer each keeps every binding under the 2 GiB limit)
+    kc: Vec<wgpu::Buffer>,
+    ksc: Vec<wgpu::Buffer>,
+    vc: Vec<wgpu::Buffer>,
+    ksink: Vec<wgpu::Buffer>,
 }
 
 struct GemmCall {
@@ -308,6 +309,7 @@ struct LayerBgs {
     post: wgpu::BindGroup,
     att: wgpu::BindGroup,
     att_out: wgpu::BindGroup,
+    att_row: wgpu::BindGroup,
     o: GemmCall,
     norm2: wgpu::BindGroup,
     gu: GemmCall,
@@ -337,6 +339,8 @@ pub struct GpuBackend {
     /// rows up to which RMSNorm is fused into the GEMV (<= 4; default 0: measured no gain, the
     /// redundant per-workgroup norm costs as much as the saved dispatch)
     pub fuse_max: usize,
+    /// rows up to which attention runs as one workgroup per row (att_row)
+    pub att_row_max: usize,
 }
 
 impl GpuBackend {
@@ -354,10 +358,14 @@ impl GpuBackend {
         if lp_bytes > gpu.limits.max_storage_buffer_binding_size as u64 {
             bail!("max_batch too large for this adapter's storage binding size");
         }
-        // ring slots, then a sink region [layer][seq][sink] (V copies; sink K lives in ksink)
+        // per layer: ring slots [seq][slot][kv], then a sink region [seq][sink][kv] (V copies;
+        // sink K lives in ksink)
         let kw = if opts.att16 { 32 } else { 16 }; // u32 words per 64-element head vector
-        let heads = (nl * opts.max_seqs * (cap + opts.sinks) * c.n_kv) as u64;
+        let heads = (opts.max_seqs * (cap + opts.sinks) * c.n_kv) as u64;
         let kv_words = heads * kw;
+        if kv_words * 4 > gpu.limits.max_storage_buffer_binding_size as u64 {
+            bail!("KV cache of one layer ({} MB) exceeds this adapter's storage binding size; use fewer streams", kv_words * 4 >> 20);
+        }
         let act = Act {
             rows: gpu.buf("rows", (nmax * 12) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
             call: gpu.buf("call", 16, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
@@ -375,10 +383,10 @@ impl GpuBackend {
             csum: gpu.storage_rw("csum", (nmax * c.n_heads * maxch() * 4) as u64),
             pacc: gpu.storage_rw("pacc", (nmax * c.n_heads * maxch() * 64 * 4) as u64),
             lp: gpu.storage_rw("lp", lp_bytes),
-            kc: gpu.storage_rw("kc", kv_words * 4),
-            ksc: gpu.storage_rw("ksc", heads * 8),
-            vc: gpu.storage_rw("vc", kv_words * 4),
-            ksink: gpu.storage_rw("ksink", ((nl * opts.max_seqs * opts.sinks.max(1) * kvd) * 4) as u64),
+            kc: (0..nl).map(|_| gpu.storage_rw("kc", kv_words * 4)).collect(),
+            ksc: (0..nl).map(|_| gpu.storage_rw("ksc", heads * 8)).collect(),
+            vc: (0..nl).map(|_| gpu.storage_rw("vc", kv_words * 4)).collect(),
+            ksink: (0..nl).map(|_| gpu.storage_rw("ksink", ((opts.max_seqs * opts.sinks.max(1) * kvd) * 4) as u64)).collect(),
         };
         let mut keep = Vec::new();
         let uni = |p: Params| gpu.buf_init("p", &[p], wgpu::BufferUsages::UNIFORM);
@@ -440,15 +448,22 @@ impl GpuBackend {
             let mut lb = LayerBgs {
                 norm1: norm_bg(&mut keep, &lw.g1),
                 qkv: gemm_call(&mut keep, &mats[0].0, &mats[0].1, &mats[0].2, mats[0].3, &act.y, false, ints::FX),
-                post: k.bg(&k.qkv_post, &[&act.call, &pl, &act.rows, &act.y, &rope, &act.qq, &act.qs, &act.kc, &act.ksc, &act.vc, &act.ksink, &vscale]),
+                post: k.bg(&k.qkv_post, &[&act.call, &pl, &act.rows, &act.y, &rope, &act.qq, &act.qs, &act.kc[l], &act.ksc[l], &act.vc[l], &act.ksink[l], &vscale]),
                 att: k.bg(
                     &k.att_score,
                     &[
-                        &act.call, &pl, &act.rows, &act.qq, &act.qs, &act.kc, &act.ksc, &act.vc, &act.ksink, &att_lut, &act.sc, &rope, &vscale,
+                        &act.call, &pl, &act.rows, &act.qq, &act.qs, &act.kc[l], &act.ksc[l], &act.vc[l], &act.ksink[l], &att_lut, &act.sc, &rope, &vscale,
                         &act.cmax, &act.csum, &act.pacc,
                     ],
                 ),
                 att_out: k.bg(&k.att_out, &[&act.call, &pl, &act.rows, &vscale, &act.pacc, &act.xq, &act.xs, &act.xl]),
+                att_row: k.bg(
+                    &k.att_row,
+                    &[
+                        &act.call, &pl, &act.rows, &act.qq, &act.qs, &act.kc[l], &act.ksc[l], &act.vc[l], &act.ksink[l], &att_lut, &act.sc, &rope, &vscale,
+                        &act.cmax, &act.csum, &act.pacc, &act.xq, &act.xs, &act.xl,
+                    ],
+                ),
                 o: gemm_call(&mut keep, &mats[1].0, &mats[1].1, &mats[1].2, mats[1].3, &act.res, true, ints::FR),
                 norm2: norm_bg(&mut keep, &lw.g2),
                 gu: gemm_call(&mut keep, &mats[2].0, &mats[2].1, &mats[2].2, mats[2].3, &act.y, false, ints::FX),
@@ -481,7 +496,7 @@ impl GpuBackend {
         };
         // buffer allocation failures (out of memory) are reported here, not by a panic
         gpu.check()?;
-        Ok(GpuBackend { gpu, m, opts, k, act, embed_bg, layers, normf, head, cdf_bg, rope, prof, _keep: keep, fuse_max: std::env::var("TN_FUSE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(4), gemv_max: std::env::var("TN_GEMV_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16), small_max: std::env::var("TN_SMALL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16) })
+        Ok(GpuBackend { gpu, m, opts, k, act, embed_bg, layers, normf, head, cdf_bg, rope, prof, _keep: keep, att_row_max: std::env::var("TN_ATT_ROW").ok().and_then(|v| v.parse().ok()).unwrap_or(0), fuse_max: std::env::var("TN_FUSE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(4), gemv_max: std::env::var("TN_GEMV_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16), small_max: std::env::var("TN_SMALL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16) })
     }
 
     fn gemm<'a>(&'a self, d: &mut Vec<Disp<'a>>, name: &'static str, g: &'a GemmCall, n: usize) {
@@ -532,6 +547,14 @@ impl GpuBackend {
             self.norm_gemm(&mut d, "gemm_qkv", &lb.norm1, &lb.qkv, n);
             d.push(Disp { name: "qkv_post", pipe: &k.qkv_post.pipeline, bg: &lb.post, wg: [nn, (c.n_heads + 2 * c.n_kv) as u32, 1] });
             let ag = [nn, c.n_kv as u32, maxch() as u32];
+            if n <= self.att_row_max {
+                d.push(Disp { name: "att_row", pipe: &k.att_row.pipeline, bg: &lb.att_row, wg: [nn, 1, 1] });
+                self.gemm(&mut d, "gemm_o", &lb.o, n);
+                self.norm_gemm(&mut d, "gemm_gu", &lb.norm2, &lb.gu, n);
+                d.push(Disp { name: "swiglu", pipe: &k.swiglu.pipeline, bg: &lb.swiglu, wg: [nn, 1, 1] });
+                self.gemm(&mut d, "gemm_down", &lb.d, n);
+                continue;
+            }
             let (ksc, kex) = if n <= self.gemv_max { (&k.att_score, &k.att_exp) } else { (&k.att_score64, &k.att_exp64) };
             d.push(Disp { name: "att_score", pipe: &ksc.pipeline, bg: &lb.att, wg: ag });
             d.push(Disp { name: "att_exp", pipe: &kex.pipeline, bg: &lb.att, wg: ag });

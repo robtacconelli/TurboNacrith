@@ -30,7 +30,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         var s3: array<i32, 3>;
         if (j < ks.nsk) {
             // sink: rotate the pre-RoPE K to position lo - nsk + j and quantize (= a fresh key)
-            let sb = (((p.layer * p.seqs + row.seq) * p.sinks + j) * NKV + g) * 64u;
+            let sb = ((row.seq * p.sinks + j) * NKV + g) * 64u;
             let ro = (r * (1u + p.sinks) + 1u + j) * 64u;   // RoPE row of position lo - nsk + j
             var kt: array<i32, 64>;
             var amax = 0u;

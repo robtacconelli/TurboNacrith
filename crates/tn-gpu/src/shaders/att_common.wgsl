@@ -35,9 +35,9 @@ fn keys_of(row: Row) -> Keys {
 // head-vector index (in units of KW words) of key j
 fn kv_index(row: Row, ks: Keys, g: u32, j: u32) -> u32 {
     if (j < ks.nsk) {
-        return NLAYERS * p.seqs * p.cap * NKV + ((p.layer * p.seqs + row.seq) * p.sinks + j) * NKV + g;
+        return p.seqs * p.cap * NKV + (row.seq * p.sinks + j) * NKV + g;
     }
-    return ((p.layer * p.seqs + row.seq) * p.cap + (ks.lo + j - ks.nsk) % p.cap) * NKV + g;
+    return (row.seq * p.cap + (ks.lo + j - ks.nsk) % p.cap) * NKV + g;
 }
 
 fn sext16(w: u32, hi: bool) -> i32 {

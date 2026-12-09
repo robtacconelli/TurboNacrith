@@ -34,6 +34,8 @@ pub struct Kernels {
     pub att_pv64: Kernel,
     pub att_pv: Kernel,
     pub att_out: Kernel,
+    /// whole attention of a row in one workgroup (few rows)
+    pub att_row: Kernel,
     pub gemm_small: Kernel,
     pub cdf: Kernel,
     /// gemm_v with R = 1, 2, 4, 8 rows per workgroup
@@ -401,6 +403,17 @@ impl Kernels {
                 &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_out.wgsl")),
                 "att_out",
                 &[(0, U), (1, U), (2, Ro), (12, Ro), (15, Rw), (16, Rw), (17, Rw), (18, Rw)],
+            ),
+            att_row: build(
+                gpu,
+                &h,
+                &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_row.wgsl")),
+                "att_row",
+                &{
+                    let mut b = att_b.clone();
+                    b.extend([(16, Rw), (17, Rw), (18, Rw)]);
+                    b
+                },
             ),
             gemm_small: build(gpu, &h, include_str!("shaders/gemm_small.wgsl"), "gemm_small", &gemm_b),
             cdf: build(gpu, &h, include_str!("shaders/cdf.wgsl"), "cdf", &seq(&[U, U, Rw, Ro, Ro, Rw])),
