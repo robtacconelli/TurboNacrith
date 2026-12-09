@@ -431,9 +431,11 @@ impl GpuBackend {
             self.norm_gemm(&mut d, "gemm_qkv", &lb.norm1, &lb.qkv, n);
             d.push(Disp { name: "qkv_post", pipe: &k.qkv_post.pipeline, bg: &lb.post, wg: [nn, (c.n_heads + 2 * c.n_kv) as u32, 1] });
             let ag = [nn, c.n_kv as u32, maxch() as u32];
-            d.push(Disp { name: "att_score", pipe: &k.att_score.pipeline, bg: &lb.att, wg: ag });
-            d.push(Disp { name: "att_exp", pipe: &k.att_exp.pipeline, bg: &lb.att, wg: ag });
-            d.push(Disp { name: "att_pv", pipe: &k.att_pv.pipeline, bg: &lb.att, wg: ag });
+            let (ksc, kex) = if n <= self.gemv_max { (&k.att_score, &k.att_exp) } else { (&k.att_score64, &k.att_exp64) };
+            d.push(Disp { name: "att_score", pipe: &ksc.pipeline, bg: &lb.att, wg: ag });
+            d.push(Disp { name: "att_exp", pipe: &kex.pipeline, bg: &lb.att, wg: ag });
+            let kpv = if n <= self.gemv_max || std::env::var_os("TN_PV256").is_some() { &k.att_pv } else { &k.att_pv64 };
+            d.push(Disp { name: "att_pv", pipe: &kpv.pipeline, bg: &lb.att, wg: ag });
             d.push(Disp { name: "att_out", pipe: &k.att_out.pipeline, bg: &lb.att_out, wg: [nn, 1, 1] });
             self.gemm(&mut d, "gemm_o", &lb.o, n);
             self.norm_gemm(&mut d, "gemm_gu", &lb.norm2, &lb.gu, n);

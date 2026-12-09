@@ -28,6 +28,10 @@ pub struct Kernels {
     pub qkv_post: Kernel,
     pub att_score: Kernel,
     pub att_exp: Kernel,
+    /// 64-thread variants (two keys per thread): faster for large batches
+    pub att_score64: Kernel,
+    pub att_exp64: Kernel,
+    pub att_pv64: Kernel,
     pub att_pv: Kernel,
     pub att_out: Kernel,
     pub gemm_small: Kernel,
@@ -387,6 +391,9 @@ impl Kernels {
             qkv_post: build(gpu, &h, include_str!("shaders/qkv_post.wgsl"), "qkv_post", &seq(&[U, U, Ro, Ro, Ro, Rw, Rw, Rw, Rw, Rw, Rw, Ro])),
             att_score: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_score.wgsl")), "att_score", &att_b),
             att_exp: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_exp.wgsl")), "att_exp", &att_b),
+            att_exp64: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_exp64.wgsl")), "att_exp", &att_b),
+            att_pv64: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_pv64.wgsl")), "att_pv", &att_b),
+            att_score64: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_score64.wgsl")), "att_score", &att_b),
             att_pv: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_pv.wgsl")), "att_pv", &att_b),
             att_out: build(
                 gpu,
