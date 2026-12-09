@@ -88,6 +88,9 @@ pub struct CompressArgs {
     /// decode the result again and compare before keeping it (costs a full decompression)
     #[arg(long)]
     pub verify: bool,
+    /// also write the result (sizes, times, engine) as one JSON object to this file
+    #[arg(long, value_name = "FILE")]
+    pub stats_json: Option<PathBuf>,
     /// no progress line
     #[arg(short, long)]
     pub quiet: bool,
@@ -108,6 +111,9 @@ pub struct DecompressArgs {
     /// overwrite the output file
     #[arg(short, long)]
     pub force: bool,
+    /// also write the result (sizes, times, engine) as one JSON object to this file
+    #[arg(long, value_name = "FILE")]
+    pub stats_json: Option<PathBuf>,
     /// no progress line
     #[arg(short, long)]
     pub quiet: bool,
@@ -394,13 +400,51 @@ pub fn compress(model_dir: Option<PathBuf>, a: CompressArgs) -> Result<()> {
         fmt_time(st.setup_secs),
         fmt_time(st.code_secs),
         commas((st.tokens as f64 / st.code_secs.max(1e-9)).round() as u64),
-        st.engine.map(|e| format!(" on {e}")).unwrap_or_default()
+        st.engine.as_ref().map(|e| format!(" on {e}")).unwrap_or_default()
     );
     if a.verify {
         println!("  verified    the file was decoded again and matches the input");
     }
-    println!("{}", split_line(&prog.snapshot()));
+    let snap = prog.snapshot();
+    println!("{}", split_line(&snap));
+    if let Some(path) = &a.stats_json {
+        let mut j = stats_json("compress", st.original, st.compressed, st.tokens, st.blocks, st.max_streams, st.engine.as_deref(), wall, st.setup_secs, st.code_secs, &snap);
+        j["text_bytes"] = st.text_bytes.into();
+        j["binary_bytes"] = st.binary_bytes.into();
+        j["stream_bytes"] = st.stream_bytes.into();
+        j["blob_bytes"] = st.blob_bytes.into();
+        j["entries"] = st.entries.into();
+        j["verified"] = a.verify.into();
+        j["blake3"] = hex(&st.blake3).into();
+        std::fs::write(path, format!("{j}\n")).with_context(|| format!("cannot write {}", path.display()))?;
+    }
     Ok(())
+}
+
+/// The machine-readable result of a run (`--stats-json`). Times in seconds; the `*_secs`
+/// buckets are those of `Progress` (with `--verify` they include the second pass).
+#[allow(clippy::too_many_arguments)]
+fn stats_json(op: &str, original: u64, compressed: u64, tokens: u64, blocks: u64, max_streams: usize, engine: Option<&str>, wall: f64, setup: f64, code: f64, s: &tn_codec::Snapshot) -> serde_json::Value {
+    serde_json::json!({
+        "op": op,
+        "tn_version": env!("CARGO_PKG_VERSION"),
+        "original_bytes": original,
+        "compressed_bytes": compressed,
+        "bpb": bpb(compressed, original),
+        "tokens": tokens,
+        "blocks": blocks,
+        "max_streams": max_streams,
+        "engine": engine,
+        "wall_secs": wall,
+        "setup_secs": setup,
+        "code_secs": code,
+        "tokens_per_sec": if code > 0.0 { tokens as f64 / code } else { 0.0 },
+        "model_secs": s.model_ns as f64 / 1e9,
+        "coder_secs": s.coder_ns as f64 / 1e9,
+        "host_secs": s.host_ns as f64 / 1e9,
+        "load_secs": s.load_ns as f64 / 1e9,
+        "model_calls": s.steps,
+    })
 }
 
 /// Where the time went (the buckets of `Progress`).
@@ -454,9 +498,15 @@ pub fn decompress(model_dir: Option<PathBuf>, a: DecompressArgs) -> Result<()> {
         fmt_time(st.setup_secs),
         fmt_time(st.code_secs),
         commas((st.tokens as f64 / st.code_secs.max(1e-9)).round() as u64),
-        st.engine.map(|e| format!(" on {e}")).unwrap_or_default()
+        st.engine.as_ref().map(|e| format!(" on {e}")).unwrap_or_default()
     );
-    println!("{}", split_line(&prog.snapshot()));
+    let snap = prog.snapshot();
+    println!("{}", split_line(&snap));
+    if let Some(path) = &a.stats_json {
+        let mut j = stats_json("decompress", st.original, st.compressed, st.tokens, st.blocks, st.max_streams, st.engine.as_deref(), wall, st.setup_secs, st.code_secs, &snap);
+        j["checksums_verified"] = true.into();
+        std::fs::write(path, format!("{j}\n")).with_context(|| format!("cannot write {}", path.display()))?;
+    }
     Ok(())
 }
 

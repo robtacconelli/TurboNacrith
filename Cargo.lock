@@ -1779,6 +1779,7 @@ dependencies = [
  "anyhow",
  "clap",
  "rayon",
+ "serde_json",
  "tn-codec",
  "tn-cpu",
  "tn-gpu",

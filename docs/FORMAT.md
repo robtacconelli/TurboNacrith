@@ -328,8 +328,13 @@ but a different encoder version may produce different (equally valid) blob bytes
   of which the model identification is 104 and the tokenizer hash 36). On a small file that is visible in the
   whole-file ratio. A compact form is possible (revision as 20 raw bytes, a registry id instead of repository + hashes)
   at the cost of being less self-describing.
-- **Block size and stream count defaults** (4 MiB, 32 streams, one stream per 4096 tokens): see the measurements in the
-  research notebook. Every stream start costs context.
+- **Block size and stream count defaults** (4 MiB, at most 32 streams, one stream per 4096 tokens). These are encoder
+  policy, not format: the header only carries upper bounds, and a decoder that cannot step all streams of a block
+  together steps them in groups. Every stream start costs about 30 bytes of context (20 to 38 measured) plus 4 bytes
+  of metadata, and streams are what makes decompression fast. Measured (research notebook, 2026-12-09): one stream
+  per 2048 tokens costs 1.4 to 1.8 % on 50 to 150 KB texts and cuts their decompression time by a third to a half;
+  64 streams instead of 32 on 1 MB of Wikipedia text cost 1.1 % and cut it by 35 %. To decide before v1: the density
+  (4096 or 2048 tokens per stream) and the cap (32, 64 or more).
 - Whether streams or blocks may share a warm-up prefix (better ratio, but less independent).
 - A per-segment choice between the model and Brotli for text the model predicts badly (base64, hex dumps).
 - A text mode for valid text in other encodings (Latin-1, UTF-16), which is binary today.

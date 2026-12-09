@@ -30,17 +30,20 @@ are missing there, `tn` says so. Weights are quantized when the model is loaded 
 ## Compress
 
 ```sh
-tn compress book.txt                          # -> book.txt.tnc   (-o FILE, --force, --quiet)
+tn compress book.txt                          # -> book.txt.tnc   (-o FILE, --force, --quiet, --verify)
 tn decompress book.txt.tnc                    # -> book.txt       (checks every block and the BLAKE3 of the whole file)
 tn compress project/                          # a folder (or several inputs with -o) -> project.tnc, a tar-style archive
 tn decompress project.tnc -o somewhere/       # extracts below somewhere/ (default: the current folder)
 tn info book.txt.tnc --blocks                 # header, sizes, per-block layout, archive listing; verifies checksums
-tn devices                                    # values for --device
+tn devices                                    # values for --device; --speed measures each one for a few seconds
 tn bench codec alice29.txt --device gpu --decode-device cpu --stream-counts 1,8,32   # sizes, times, cross-backend round trip
 tn golden check tests/golden                  # golden files: decode + re-encode on cpu and every wgpu adapter
+scripts/bench_suite.sh --dry-run              # the timing session: files x devices x stream counts x repetitions -> JSON lines + summary
 ```
 
-- `--device auto|cpu|gpu|gpu:<adapter name>`: `auto` takes the GPU unless the only adapter is a software rasterizer.
+- `--device auto|cpu|gpu|gpu:<adapter name>|gpu#<n>`: `auto` takes the GPU unless the only adapter is a software
+  rasterizer. If the GPU has too little free memory for all streams of a block, fewer are decoded together (slower).
+- `--verify`: decode the result again and compare before keeping it (costs a full decompression).
 - `--streams N` (default 32) and `--min-stream-tokens T` (default 4096): a block is split into one stream per T tokens,
   at most N. Streams are decoded together, so more streams decode faster; each stream start costs about 30 bytes
   on English text. `--streams 1` gives the smallest file and the slowest decompression.
@@ -96,8 +99,50 @@ See the end of this file for the measured numbers.
 
 Not done yet: Metal / DX12 / AMD / Intel testing (planned in DESIGN.md), freezing the format and the numerics.
 
-Tests: `cargo test --release -p tn-codec -p tn-cli` (needs `TURBONACRITH_MODEL_DIR`; the golden test takes about
-4 minutes because of lavapipe; `TN_GOLDEN_DEVICES=cpu,gpu:nvidia` restricts it).
+Tests: `cargo test --release -p tn-codec -p tn-cli -p tn-runtime` (needs `TURBONACRITH_MODEL_DIR`; the golden test
+takes about 7 minutes because of the scalar CPU kernels and lavapipe; `TN_GOLDEN_DEVICES=cpu,gpu:nvidia` restricts
+it). `cargo test --release -p tn-runtime --test gpu_errors -- --ignored` fills the memory of the GPU to check that
+running out of it is an error and not a crash.
+
+## Compression results (2026-12-09)
+
+Sizes are deterministic: the file is byte-identical whichever device wrote it (NVIDIA through Vulkan, the CPU,
+lavapipe), and every row below was decoded on another device than the one that wrote it. LLM only, int8 attention,
+window 2048 + 4 sinks. bpb = file bytes x 8 / original bytes, for the whole `.tnc` file.
+
+| input | bytes | streams | `.tnc` bytes | bpb | token streams alone | xz -9e |
+|---|---|---|---|---|---|---|
+| alice29.txt | 152,089 | 1 | 17,943 | 0.9438 | 17,599 | 48,536 |
+| | | 8 | 18,163 | 0.9554 | 17,793 | |
+| | | 10 (default rule) | 18,253 | 0.9601 | 17,876 | |
+| | | 32 | 19,028 | 1.0009 | 18,562 | |
+| enwik8, first 1 MB | 1,000,000 | 1 | 104,737 | 0.8379 | 104,393 | |
+| | | 32 (default rule) | 105,869 | 0.8470 | 105,402 | |
+| | | 64 | 107,066 | 0.8565 | 106,472 | |
+| sample_50k.txt | 51,200 | 2 (default rule) | 4,367 | 0.6823 | 4,023 | 18,072 |
+| sample_3k.txt | 3,072 | 1 | 584 | 1.5208 | 247 | 1,600 |
+| 300 KB of an ELF binary | 300,000 | 1 | 40,477 | 1.0794 | 686 + 39,423 Brotli | 35,740 |
+| text + binary + random, mixed | 144,196 | 5 | 24,094 | 1.3367 | 8,362 + 15,355 Brotli | 44,700 |
+| folder: 10 files, 5 folders, 1 link | 101,477 | 4 | 14,123 | 1.1134 | 7,973 + 5,379 Brotli | 27,644 (tar + xz) |
+
+Reference, 1 stream, raw stream: the CUDA float engine gives 17,572 B on alice29 with the LLM alone, the integer
+engine 17,599 B (+0.15 %, the price of bit-exact portability). The container adds 344 B (header 226 B). Each extra
+stream costs about 30 B. The optional adaptive head gains 0.10 % (k=10) to 0.58 % (k=5) on alice29 and needs the
+logits on the host (compression about 3 times slower on the GPU), so it is off by default.
+
+Timings, **indicative only**: they were taken on a machine shared with other jobs, CPU figures vary by a factor
+of two with the load. Official timings come from one session of `scripts/bench_suite.sh` on an idle machine.
+alice29.txt, wall time of the `tn` command including about 2 s of model load, RTX 5060 (Vulkan) and Ryzen 7 5700
+(16 threads):
+
+| streams | GPU compress | GPU decompress | CPU compress | CPU decompress |
+|---|---|---|---|---|
+| 1 | 11.8 s | 3m52s | 3m36s | 16m10s |
+| 8 | 11.0 s | 40.8 s | 4m30s | 7m39s |
+| 10 (default rule) | 9.8 s | 34.8 s | 3m46s | 6m01s |
+| 32 | 7.0 s | 18.0 s | 2m02s | 4m04s |
+
+enwik8 first 1 MB on the GPU: compress 55 to 70 s; decompress 4m44s with 8 streams, 2m16s with 32, 1m28s with 64.
 
 ## Speed (numerics-1, 2026-12-09)
 
