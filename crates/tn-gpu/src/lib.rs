@@ -18,7 +18,9 @@ pub use kernels::Kernels;
 /// Longest attention window the GPU kernels support (workgroup score buffer).
 pub const W_MAX: usize = 2048;
 /// keys per attention chunk (att_common.wgsl CH) and chunks per row
-const MAXCH: usize = W_MAX / 128;
+fn maxch() -> usize {
+    W_MAX / kernels::att_ch()
+}
 
 fn instance() -> wgpu::Instance {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
@@ -257,9 +259,9 @@ impl GpuBackend {
             qry: gpu.storage_rw("qry", (nmax * 8) as u64),
             ans: gpu.storage_rw("ans", (nmax * 16) as u64),
             sc: gpu.storage_rw("sc", (nmax * c.n_heads * W_MAX * 4) as u64),
-            cmax: gpu.storage_rw("cmax", (nmax * c.n_heads * MAXCH * 4) as u64),
-            csum: gpu.storage_rw("csum", (nmax * c.n_heads * MAXCH * 4) as u64),
-            pacc: gpu.storage_rw("pacc", (nmax * c.n_heads * MAXCH * 64 * 4) as u64),
+            cmax: gpu.storage_rw("cmax", (nmax * c.n_heads * maxch() * 4) as u64),
+            csum: gpu.storage_rw("csum", (nmax * c.n_heads * maxch() * 4) as u64),
+            pacc: gpu.storage_rw("pacc", (nmax * c.n_heads * maxch() * 64 * 4) as u64),
             lp: gpu.storage_rw("lp", lp_bytes),
             kc: gpu.storage_rw("kc", kv_words * 4),
             ksc: gpu.storage_rw("ksc", heads * 8),
@@ -393,7 +395,7 @@ impl GpuBackend {
             d.push(Disp { name: "rmsnorm", pipe: &k.rmsnorm.pipeline, bg: &lb.norm1, wg: [nn, 1, 1] });
             self.gemm(&mut d, "gemm_qkv", &lb.qkv, n);
             d.push(Disp { name: "qkv_post", pipe: &k.qkv_post.pipeline, bg: &lb.post, wg: [nn, (c.n_heads + 2 * c.n_kv) as u32, 1] });
-            let ag = [nn, c.n_kv as u32, MAXCH as u32];
+            let ag = [nn, c.n_kv as u32, maxch() as u32];
             d.push(Disp { name: "att_score", pipe: &k.att_score.pipeline, bg: &lb.att, wg: ag });
             d.push(Disp { name: "att_exp", pipe: &k.att_exp.pipeline, bg: &lb.att, wg: ag });
             d.push(Disp { name: "att_pv", pipe: &k.att_pv.pipeline, bg: &lb.att, wg: ag });

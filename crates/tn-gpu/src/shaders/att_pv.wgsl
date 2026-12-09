@@ -59,24 +59,32 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     let nkg = 64u / KW;
     let w = t % KW;
     let kg = t / KW;
-    var a: array<i32, 12>;
-    for (var i = 0u; i < 12u; i++) { a[i] = 0; }
+    var a0 = 0; var a1 = 0; var a2 = 0; var a3 = 0;
+    var b0 = 0; var b1 = 0; var b2 = 0; var b3 = 0;
+    var c0 = 0; var c1 = 0; var c2 = 0; var c3 = 0;
     for (var jj = kg; jj < jn; jj += nkg) {
         let vw = vc[kix[jj] * KW + w];
-        for (var i = 0u; i < GROUP; i++) {
-            let pj = psh[i * CH + jj];
-            if (ATT16) {
-                a[i * 4u] += pj * sext16(vw, false);
-                a[i * 4u + 1u] += pj * sext16(vw, true);
-            } else {
-                a[i * 4u] += pj * sext8(vw, 0u);
-                a[i * 4u + 1u] += pj * sext8(vw, 1u);
-                a[i * 4u + 2u] += pj * sext8(vw, 2u);
-                a[i * 4u + 3u] += pj * sext8(vw, 3u);
-            }
+        let p0 = psh[jj];
+        let p1 = psh[CH + jj];
+        let p2 = psh[2u * CH + jj];
+        var v0: i32; var v1: i32; var v2 = 0; var v3 = 0;
+        if (ATT16) {
+            v0 = sext16(vw, false);
+            v1 = sext16(vw, true);
+        } else {
+            v0 = sext8(vw, 0u);
+            v1 = sext8(vw, 1u);
+            v2 = sext8(vw, 2u);
+            v3 = sext8(vw, 3u);
         }
+        a0 += p0 * v0; a1 += p0 * v1; a2 += p0 * v2; a3 += p0 * v3;
+        b0 += p1 * v0; b1 += p1 * v1; b2 += p1 * v2; b3 += p1 * v3;
+        c0 += p2 * v0; c1 += p2 * v1; c2 += p2 * v2; c3 += p2 * v3;
     }
-    for (var i = 0u; i < 12u; i++) { part[t * 12u + i] = a[i]; }
+    let o = t * 12u;
+    part[o] = a0; part[o + 1u] = a1; part[o + 2u] = a2; part[o + 3u] = a3;
+    part[o + 4u] = b0; part[o + 5u] = b1; part[o + 6u] = b2; part[o + 7u] = b3;
+    part[o + 8u] = c0; part[o + 9u] = c1; part[o + 10u] = c2; part[o + 11u] = c3;
     workgroupBarrier();
     // thread t = channel c: sum the nkg key groups (exact i32: every partial is bounded by the total bound)
     var cpw = 4u;

@@ -43,7 +43,12 @@ fn dy_const(name: &str, d: Dy) -> String {
 }
 
 /// Constants and dot4 prepended to every shader.
-const ATT: &str = include_str!("shaders/att_common.wgsl");
+const ATT_SRC: &str = include_str!("shaders/att_common.wgsl");
+
+/// Keys per attention chunk (one workgroup per row x KV group x chunk); 64 or 128.
+pub fn att_ch() -> usize {
+    std::env::var("TN_ATT_CH").ok().and_then(|v| v.parse().ok()).filter(|&c| c == 64 || c == 128).unwrap_or(128)
+}
 
 /// Register-tiled W8A16 GEMM for large batches: 64x64 output tile, 256 threads, 4x4 outputs per
 /// thread (rows ty*4.., columns tx*4..), K staged through k-major workgroup memory 16 words at a
@@ -308,13 +313,13 @@ impl Kernels {
             rmsnorm: build(gpu, &h, include_str!("shaders/rmsnorm.wgsl"), "rmsnorm", &seq(&[U, U, Ro, Ro, Rw, Rw, Rw])),
             swiglu: build(gpu, &h, include_str!("shaders/swiglu.wgsl"), "swiglu", &seq(&[U, U, Ro, Ro, Rw, Rw, Rw])),
             qkv_post: build(gpu, &h, include_str!("shaders/qkv_post.wgsl"), "qkv_post", &seq(&[U, U, Ro, Ro, Ro, Rw, Rw, Rw, Rw, Rw, Rw, Ro])),
-            att_score: build(gpu, &h, &format!("{ATT}\n{}", include_str!("shaders/att_score.wgsl")), "att_score", &att_b),
-            att_exp: build(gpu, &h, &format!("{ATT}\n{}", include_str!("shaders/att_exp.wgsl")), "att_exp", &att_b),
-            att_pv: build(gpu, &h, &format!("{ATT}\n{}", include_str!("shaders/att_pv.wgsl")), "att_pv", &att_b),
+            att_score: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_score.wgsl")), "att_score", &att_b),
+            att_exp: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_exp.wgsl")), "att_exp", &att_b),
+            att_pv: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_pv.wgsl")), "att_pv", &att_b),
             att_out: build(
                 gpu,
                 &h,
-                &format!("{ATT}\n{}", include_str!("shaders/att_out.wgsl")),
+                &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_out.wgsl")),
                 "att_out",
                 &[(0, U), (1, U), (2, Ro), (12, Ro), (15, Rw), (16, Rw), (17, Rw), (18, Rw)],
             ),
