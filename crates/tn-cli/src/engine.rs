@@ -62,7 +62,8 @@ impl CliProvider {
     }
 
     fn qmodel(&mut self, max_pos: usize) -> Result<Arc<QModel>> {
-        let need = (max_pos + 2).next_power_of_two().max(4096);
+        // rows beyond the table are computed on demand (`Tables::rope_at`)
+        let need = (max_pos + 2).next_power_of_two().clamp(4096, 65536);
         if let Some(m) = &self.qm {
             if m.tables.rope_max_pos >= need {
                 return Ok(m.clone());
@@ -199,8 +200,8 @@ impl ModelProvider for CliProvider {
             (None, None) => unreachable!(),
         };
         let name = backend.name();
-        // the engine holds this model's position tables
-        self.lent = Some(EngineReq { max_pos: m.tables.rope_max_pos.saturating_sub(2), ..req.clone() });
+        // an engine serves any position
+        self.lent = Some(EngineReq { max_pos: usize::MAX, ..req.clone() });
         Ok(Engine { backend, name, max_seqs, max_batch, vocab, cdf_lut: lut, device_cdf: true })
     }
 
