@@ -14,6 +14,7 @@
 
 var<workgroup> sh: array<u32, W_MAX>;
 var<workgroup> qsh: array<i32, 64>;
+var<workgroup> part: array<i32, 256>;
 
 const I32_MIN: i32 = -2147483647 - 1;
 
@@ -129,11 +130,14 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     }
     workgroupBarrier();
 
-    // P.V: thread t owns channel t; |acc| <= (2^PB + nk/2) * QMAXV < 2^31
-    let c = t;
-    let wc = word_of(c);
-    var acc = 0;
-    for (var j = 0u; j < nk; j++) {
+    // P.V: thread t owns word w = t % KW of the V head vector (4 or 2 channels) and keys
+    // j = kg mod (64 / KW). Every partial sum is exact in i32: |sum| <= (2^PB + nk/2) * QMAXV < 2^31.
+    let nkg = 64u / KW;
+    let w = t % KW;
+    let kg = t / KW;
+    var a4: array<i32, 4>;
+    for (var b = 0u; b < 4u; b++) { a4[b] = 0; }
+    for (var j = kg; j < nk; j += nkg) {
         let pj = bitcast<i32>(sh[j]);
         if (pj == 0) { continue; }
         var idx: u32;
@@ -142,8 +146,26 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
         } else {
             idx = (kbase + (lo + j - nsk) % p.cap) * NKV + g;
         }
-        acc += pj * elem(vc[idx * KW + wc], c);
+        let vw = vc[idx * KW + w];
+        if (ATT16) {
+            a4[0] += pj * sext16(vw, false);
+            a4[1] += pj * sext16(vw, true);
+        } else {
+            a4[0] += pj * sext8(vw, 0u);
+            a4[1] += pj * sext8(vw, 1u);
+            a4[2] += pj * sext8(vw, 2u);
+            a4[3] += pj * sext8(vw, 3u);
+        }
     }
+    for (var b = 0u; b < 4u; b++) { part[t * 4u + b] = a4[b]; }
+    workgroupBarrier();
+    let c = t;
+    var cpw = 4u;
+    if (ATT16) { cpw = 2u; }
+    let wc = c / cpw;
+    let bc = c % cpw;
+    var acc = 0;
+    for (var k = 0u; k < nkg; k++) { acc += part[(k * KW + wc) * 4u + bc]; }
     let sv = vscale[(p.layer * NKV + g) * 64u + c].xy;
     att[r * QD + h * 64u + c] = apply(acc, dy_load(sv), FX - bitcast<i32>(PB));
 }
