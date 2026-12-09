@@ -83,6 +83,35 @@ impl CpuBackend {
     }
 }
 
+impl CpuBackend {
+    /// out[r][j] = apply64(x w, xs[r] ws[j], f) (add = false) or
+    /// out[r][j] = res_add(out[r][j], apply64(x w, xs[r] ws[j], FR)) (add = true).
+    /// The SIMD path fuses the epilogue into the GEMM; the scalar path keeps the separate passes.
+    #[allow(clippy::too_many_arguments)]
+    fn linear(&self, x: &[i16], n: usize, w: &QMat, ws: &[Dy], xs: &[Dy], f: i32, add: bool, out: &mut [i32], acc: &mut Vec<i64>) {
+        let m = ws.len();
+        match self.kernel {
+            Kernel::Scalar => {
+                self.matmul(x, n, w, acc);
+                if add {
+                    epilogue_add(acc, xs, ws, &mut out[..n * m]);
+                } else {
+                    epilogue(acc, xs, ws, f, &mut out[..n * m]);
+                }
+            }
+            Kernel::Simd => {
+                let p = P(out.as_mut_ptr());
+                let p = &p;
+                // SAFETY: each (r, j) is visited once
+                gemm::gemm_simd_sink(&x[..n * w.k], &w.q, n, w.n, w.k, &|r, j, a| unsafe {
+                    let o = p.0.add(r * m + j);
+                    *o = if add { ints::res_add(*o, ints::apply64(a, xs[r].mul(ws[j]), FR)) } else { ints::apply64(a, xs[r].mul(ws[j]), f) };
+                });
+            }
+        }
+    }
+}
+
 /// y[r][j] = apply64(acc[r][j], xs[r] * ws[j], f)
 fn epilogue(acc: &[i64], xs: &[Dy], ws: &[Dy], f: i32, out: &mut [i32]) {
     let m = ws.len();
@@ -396,10 +425,9 @@ impl CpuBackend {
             // --- attention block
             norm(&res, &lw.g1, &mut xq, &mut xs);
             mark("norm");
-            self.matmul(&xq, n, &lw.wqkv, &mut acc);
+            self.linear(&xq, n, &lw.wqkv, &lw.wqkv.s, &xs, FX, false, &mut y, &mut acc);
             mark("gemm_qkv");
             let qkvd = c.qkv_dim();
-            epilogue(&acc, &xs, &lw.wqkv.s, FX, &mut y[..n * qkvd]);
             mark("epilogue");
             // rope + quant; write K/V
             {
@@ -522,17 +550,15 @@ impl CpuBackend {
                 *s = ints::att_out_quant(&att[r * qd..(r + 1) * qd], consts.inv32767, o);
             });
             mark("rowquant");
-            self.matmul(&xq, n, &lw.wo, &mut acc);
+            self.linear(&xq, n, &lw.wo, &lw.wo.s, &xs, FR, true, &mut res, &mut acc);
             mark("gemm_o");
-            epilogue_add(&acc, &xs, &lw.wo.s, &mut res);
             mark("epilogue");
 
             // --- MLP block
             norm(&res, &lw.g2, &mut xq, &mut xs);
             mark("norm");
-            self.matmul(&xq, n, &lw.wgu, &mut acc);
+            self.linear(&xq, n, &lw.wgu, &lw.wgu.s, &xs, FX, false, &mut y, &mut acc);
             mark("gemm_gu");
-            epilogue(&acc, &xs, &lw.wgu.s, FX, &mut y[..n * 2 * mlp]);
             mark("epilogue");
             {
                 let y = &y;
@@ -543,9 +569,8 @@ impl CpuBackend {
                 });
             }
             mark("swiglu");
-            self.matmul(&xq, n, &lw.wd, &mut acc);
+            self.linear(&xq, n, &lw.wd, &lw.wd.s, &xs, FR, true, &mut res, &mut acc);
             mark("gemm_down");
-            epilogue_add(&acc, &xs, &lw.wd.s, &mut res);
             mark("epilogue");
         }
 
@@ -553,10 +578,9 @@ impl CpuBackend {
         // final norm + head: logits Q.16 (the CDF is computed by the caller, tn_model::ints::cdf_counts)
         norm(&res, &m.gf, &mut xq, &mut xs);
         mark("norm");
-        self.matmul(&xq, n, &m.emb, &mut acc);
-        mark("gemm_head");
         let mut lg = vec![0i32; n * voc];
-        epilogue(&acc, &xs, &m.head_s, FL, &mut lg);
+        self.linear(&xq, n, &m.emb, &m.head_s, &xs, FL, false, &mut lg, &mut acc);
+        mark("gemm_head");
         mark("epilogue");
         if prof {
             let tot: f64 = st.iter().map(|x| x.1).sum();
