@@ -37,7 +37,10 @@ crates/
              ints.rs = the definition of every integer operation (scalar Rust)
   tn-cpu     CPU backend: scalar reference + AVX2 (vpmaddwd) matmul, rayon threads
   tn-gpu     wgpu backend: WGSL kernels (shaders/*.wgsl), each a line-by-line mirror of ints.rs
-  tn-cli     `tn` binary: tokens, logits, check, bench, adapters, info
+  tn-codec   the compressor: range coder (rc.rs), .tnc container (container.rs), text/binary
+             segmentation, exact tokenization, pipeline (compress / decompress), adaptive head.
+             Depends only on the `Backend` trait, not on a backend.
+  tn-cli     `tn` binary: compress, decompress, info, model, golden, tokens, logits, check, bench, adapters
 ```
 
 API (`tn_model::Backend`): `forward(rows: &[Row{seq,pos,token}], out)` appends tokens to per-sequence KV caches and
@@ -62,6 +65,39 @@ above. Both are exact, so the switch point does not change results.
 
 `dot4I8Packed` (WGSL packed_4x8_integer_dot_product) is used when the instance reports it. Otherwise a manual
 sign-extend-and-multiply `dot4` is substituted. Both are the same integer function by definition, and checks run both.
+
+## Compression pipeline (tn-codec)
+
+Formats: [FORMAT.md](FORMAT.md) (container), [CODER.md](CODER.md) (range coder).
+
+```
+compress:    read a block (<= block size, cut at a newline)
+             -> segment: text (valid UTF-8) / binary             segment.rs
+             -> tokenize the text and check that the token bytes reproduce it exactly;
+                what does not survive goes to binary              tokens.rs
+             -> split the tokens into N contiguous streams
+             -> per stream: BOS, then batched model calls (prefill), counts, range coder
+             -> binary bytes: Brotli or raw                       blob.rs
+             -> block = metadata + checksums + payload
+decompress:  scan the whole file (structure + payload checksums) before loading the model
+             -> per block: all streams advance one token per model call (N rows per call)
+             -> rebuild the bytes from the segments, check xxh3 per block and BLAKE3 at the end
+```
+
+- The predictor is the LLM alone: counts = `cdf_counts(logits)`. With no adaptive head the counts and the coder query
+  are computed on the device (`Backend::forward_cdf`): encoding asks for the interval of the known token, decoding sends
+  the coder's target (a function of the coder state only) and gets back the token and its interval. No logit row is
+  read back.
+- The optional adaptive head (NUMERICS.md appendix A) needs the full logit row on the host and makes the rows of a stream
+  sequential on the encoder side as well.
+- Losslessness never depends on the tokenizer library: a token is defined as a byte string, and the decoder only
+  concatenates byte strings.
+- Memory is bounded by the block size (default 4 MiB of input per block) plus the KV caches (25 MB per stream on the
+  GPU with int8 attention). Compression writes sequentially; decompression needs a seekable input for the scan.
+- `ModelProvider` (pipeline.rs) is the seam between the codec and the application: it resolves the model named in a
+  header (registry: repository, revision, SHA-256), and builds an engine for a request (window, sinks, attention
+  variant, number of sequences, rows per call). The CLI implements it with model download, device selection and engine
+  reuse; tests implement it with a deterministic mock model.
 
 ## Batch invariance
 
