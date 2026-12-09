@@ -8,9 +8,9 @@
 @group(0) @binding(6) var<storage, read_write> xl: array<u32>;
 
 const NG: u32 = HIDDEN / 4u;
-const GPT: u32 = (NG + 63u) / 64u;
+const GPT: u32 = (NG + 255u) / 256u;
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let r = wid.x;
     if (r >= call.n) { return; }
@@ -19,7 +19,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     var ss = vec2<u32>(0u, 0u);
     var amax = vec2<u32>(0u, 0u);
     for (var i = 0u; i < GPT; i++) {
-        let g = lid + 64u * i;
+        let g = lid + 256u * i;
         for (var b = 0u; b < 4u; b++) {
             var m = vec2<u32>(0u, 0u);
             var ng = false;
@@ -35,13 +35,13 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             amax = max64(amax, m);
         }
     }
-    ss = wg_add_64(lid, ss);
-    amax = wg_max_64(lid, amax);
+    ss = wg256_add_64(lid, ss);
+    amax = wg256_max_64(lid, amax);
     let rms = isqrt64(add64(div64_32(ss, HIDDEN), vec2<u32>(EPS_INT, 0u)));
     let k = sat_sub_u32(bitlen64(amax), 16u);
     let am = rsr64(amax, k).x;
     for (var i = 0u; i < GPT; i++) {
-        let g = lid + 64u * i;
+        let g = lid + 256u * i;
         if (g < NG) {
             let q0 = quant16_64(ym[4u * i], yn[4u * i], k, am);
             let q1 = quant16_64(ym[4u * i + 1u], yn[4u * i + 1u], k, am);

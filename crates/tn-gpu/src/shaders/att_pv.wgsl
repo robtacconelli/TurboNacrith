@@ -1,23 +1,34 @@
 var<workgroup> psh: array<i32, 384>;    // [GROUP][CH] probabilities
+var<workgroup> kix: array<u32, 128>;    // [CH] head-vector index of each key
 var<workgroup> part: array<i32, 768>;   // [64 threads][GROUP][4]
 
+// exact (floor(n / s), n mod s) for n < 2^32, 0 < s < 2^28, given inv = floor((2^32 - 1) / s):
+// the multiply-high estimate is at most 2 below the quotient.
+fn divmod(n: u32, s: u32, inv: u32) -> vec2<u32> {
+    var q = mul_wide(n, inv).y;
+    var r = n - q * s;
+    while (r >= s) { q += 1u; r -= s; }
+    return vec2<u32>(q, r);
+}
+
 // floor((e * 2^PB + floor(sum / 2)) / sum), exact, for e <= 2^16 and sum < 2^28 (= ints::att_prob)
-fn att_prob(e: u32, sum: u32) -> u32 {
-    var q = e / sum;
-    var rm = e % sum;
+fn att_prob(e: u32, sum: u32, inv: u32) -> u32 {
+    var d = divmod(e, sum, inv);
+    var q = d.x;
+    var rm = d.y;
     var bits = PB;
     while (bits >= 4u) {
-        rm = rm << 4u;
-        q = (q << 4u) + rm / sum;
-        rm = rm % sum;
+        d = divmod(rm << 4u, sum, inv);
+        q = (q << 4u) + d.x;
+        rm = d.y;
         bits -= 4u;
     }
     if (bits > 0u) {
-        rm = rm << bits;
-        q = (q << bits) + rm / sum;
-        rm = rm % sum;
+        d = divmod(rm << bits, sum, inv);
+        q = (q << bits) + d.x;
+        rm = d.y;
     }
-    return q + (rm + sum / 2u) / sum;
+    return q + divmod(rm + sum / 2u, sum, inv).x;
 }
 
 @compute @workgroup_size(64)
@@ -31,13 +42,15 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     if (ch * CH >= ks.nk) { return; }
     let nch = (ks.nk + CH - 1u) / CH;
     let jn = min(CH, ks.nk - ch * CH);
+    for (var jj = t; jj < jn; jj += 64u) { kix[jj] = kv_index(row, ks, g, ch * CH + jj); }
     for (var i = 0u; i < GROUP; i++) {
         let h = g * GROUP + i;
         var sum = 0u;
         for (var c = 0u; c < nch; c++) { sum += csum[ch_base(r, h) + c]; }
+        let inv = 0xffffffffu / sum;
         for (var jj = t; jj < CH; jj += 64u) {
             var pv = 0;
-            if (jj < jn) { pv = bitcast<i32>(att_prob(sc[sc_base(r, h) + ch * CH + jj], sum)); }
+            if (jj < jn) { pv = bitcast<i32>(att_prob(sc[sc_base(r, h) + ch * CH + jj], sum, inv)); }
             psh[i * CH + jj] = pv;
         }
     }
@@ -49,7 +62,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     var a: array<i32, 12>;
     for (var i = 0u; i < 12u; i++) { a[i] = 0; }
     for (var jj = kg; jj < jn; jj += nkg) {
-        let vw = vc[kv_index(row, ks, g, ch * CH + jj) * KW + w];
+        let vw = vc[kix[jj] * KW + w];
         for (var i = 0u; i < GROUP; i++) {
             let pj = psh[i * CH + jj];
             if (ATT16) {
