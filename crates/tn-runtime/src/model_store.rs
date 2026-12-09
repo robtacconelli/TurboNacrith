@@ -11,7 +11,41 @@ use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tn_codec::container::ModelId;
+use tn_codec::progress::{Phase, Progress};
+
+/// Where the runtime reports what it does. A command-line tool prints; a GUI passes a
+/// logger and its `Progress` (download progress arrives as phase `DownloadingModel` with
+/// `aux_done / aux_total`, and `Progress::cancel` stops a download).
+#[derive(Clone, Default)]
+pub struct Hooks {
+    /// print messages and download progress to stderr
+    pub print: bool,
+    /// receives every message
+    pub log: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub progress: Option<Arc<Progress>>,
+}
+
+impl Hooks {
+    pub fn quiet() -> Hooks {
+        Hooks::default()
+    }
+    pub fn stderr() -> Hooks {
+        Hooks { print: true, ..Hooks::default() }
+    }
+    pub fn from_quiet(quiet: bool) -> Hooks {
+        Hooks { print: !quiet, ..Hooks::default() }
+    }
+    pub fn say(&self, text: &str) {
+        if self.print {
+            eprintln!("{text}");
+        }
+        if let Some(f) = &self.log {
+            f(text);
+        }
+    }
+}
 
 pub struct ModelFile {
     pub name: &'static str,
@@ -161,8 +195,18 @@ pub fn file_url(spec: &ModelSpec, name: &str) -> String {
 
 /// Download one file to `dir` (via `<name>.part`), checking size and SHA-256 before it
 /// gets its final name.
-pub fn download_file(spec: &ModelSpec, dir: &Path, name: &str, quiet: bool) -> Result<()> {
+pub fn download_file(spec: &ModelSpec, dir: &Path, name: &str, hooks: &Hooks) -> Result<()> {
+    download_file_part(spec, dir, name, hooks, 0, spec.file(name).size)
+}
+
+/// `before` / `total`: bytes of the whole download already done / in total (for progress).
+fn download_file_part(spec: &ModelSpec, dir: &Path, name: &str, hooks: &Hooks, before: u64, total: u64) -> Result<()> {
+    let quiet = !hooks.print;
     let f = spec.file(name);
+    if let Some(p) = &hooks.progress {
+        p.set_phase(Phase::DownloadingModel);
+        p.set_aux(before, total);
+    }
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let url = file_url(spec, name);
     let part = dir.join(format!("{name}.part"));
@@ -185,6 +229,14 @@ pub fn download_file(spec: &ModelSpec, dir: &Path, name: &str, quiet: bool) -> R
         if done > f.size {
             break;
         }
+        if let Some(p) = &hooks.progress {
+            p.set_aux(before + done, total);
+            if p.is_cancel_requested() {
+                drop(out);
+                let _ = std::fs::remove_file(&part);
+                return p.check();
+            }
+        }
         if !quiet && last.elapsed().as_millis() >= 500 {
             last = std::time::Instant::now();
             eprint!("\r  {name}: {:5.1}% of {:.1} MB", 100.0 * done as f64 / f.size as f64, f.size as f64 / 1e6);
@@ -204,7 +256,7 @@ pub fn download_file(spec: &ModelSpec, dir: &Path, name: &str, quiet: bool) -> R
 }
 
 /// Make sure `dir` holds the model. Files are fetched only into the cache location.
-pub fn ensure(dir: &Path, source: DirSource, spec: &ModelSpec, quiet: bool) -> Result<()> {
+pub fn ensure(dir: &Path, source: DirSource, spec: &ModelSpec, hooks: &Hooks) -> Result<()> {
     let missing = missing_files(dir, spec);
     if missing.is_empty() {
         return Ok(());
@@ -217,11 +269,48 @@ pub fn ensure(dir: &Path, source: DirSource, spec: &ModelSpec, quiet: bool) -> R
         };
         bail!("model directory {} (from {how}) lacks {}. Run `tn model download --model-dir {}` or point to a complete folder", dir.display(), missing.join(", "), dir.display());
     }
-    if !quiet {
-        eprintln!("Model {} (revision {}) is not installed: downloading to {}", spec.repo, &spec.revision[..8], dir.display());
-    }
+    hooks.say(&format!("Model {} (revision {}) is not installed: downloading to {}", spec.repo, &spec.revision[..8], dir.display()));
+    let total: u64 = missing.iter().map(|n| spec.file(n).size).sum();
+    let mut before = 0;
     for name in missing {
-        download_file(spec, dir, name, quiet)?;
+        download_file_part(spec, dir, name, hooks, before, total)?;
+        before += spec.file(name).size;
+    }
+    if let Some(p) = &hooks.progress {
+        p.set_phase(Phase::LoadingModel);
     }
     Ok(())
+}
+
+/// State of the model on this machine, for a UI that wants to ask before a download.
+#[derive(Clone, Debug)]
+pub struct ModelStatus {
+    pub name: &'static str,
+    pub repo: &'static str,
+    pub revision: &'static str,
+    pub dir: PathBuf,
+    pub source: DirSource,
+    /// files not present in `dir`
+    pub missing: Vec<&'static str>,
+    /// bytes a download would fetch
+    pub download_bytes: u64,
+    /// missing files are fetched automatically on first use (only the cache location is)
+    pub auto_download: bool,
+}
+
+/// Where the default model is (or would be installed) and what is missing there.
+pub fn status(model_dir: Option<&Path>) -> Result<ModelStatus> {
+    let spec = by_name(DEFAULT_MODEL)?;
+    let (dir, source) = resolve_dir(model_dir, spec)?;
+    let missing = missing_files(&dir, spec);
+    let download_bytes = missing.iter().map(|n| spec.file(n).size).sum();
+    Ok(ModelStatus { name: spec.name, repo: spec.repo, revision: spec.revision, dir, source, missing, download_bytes, auto_download: source == DirSource::Cache })
+}
+
+/// Download whatever is missing into the model directory (explicit directories included).
+pub fn install(model_dir: Option<&Path>, hooks: &Hooks) -> Result<PathBuf> {
+    let spec = by_name(DEFAULT_MODEL)?;
+    let (dir, _) = resolve_dir(model_dir, spec)?;
+    ensure(&dir, DirSource::Cache, spec, hooks)?;
+    Ok(dir)
 }

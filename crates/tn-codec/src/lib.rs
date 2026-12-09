@@ -10,6 +10,7 @@
 
 pub mod blob;
 pub mod container;
+pub mod files;
 pub mod head;
 pub mod mock;
 pub mod pipeline;
@@ -20,4 +21,5 @@ pub mod tokens;
 
 pub use container::{FormatError, Header, Trailer};
 pub use pipeline::{compress, decompress, scan, CompressStats, DecodeOptions, DecompressStats, Engine, EngineReq, FileIndex, ModelInfo, ModelProvider, Params};
-pub use progress::Progress;
+pub use files::{compress_file, decompress_file, inspect_file};
+pub use progress::{is_cancelled, Bucket, Cancelled, Phase, Progress, Snapshot};

@@ -13,14 +13,11 @@ tn-model.workspace = true
 tn-cpu.workspace = true
 tn-gpu.workspace = true
 tn-codec.workspace = true
+tn-runtime.workspace = true
 clap.workspace = true
 anyhow.workspace = true
 tokenizers.workspace = true
 rayon.workspace = true
-sha2.workspace = true
-directories.workspace = true
-ureq.workspace = true
-wgpu.workspace = true
 
 [dev-dependencies]
 tn-codec.workspace = true

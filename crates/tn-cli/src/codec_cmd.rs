@@ -1,17 +1,18 @@
 //! `tn compress`, `tn decompress`, `tn info <file>`, `tn bench codec`, `tn model`.
 
-use crate::engine::CliProvider;
 use crate::model_store;
 use crate::ui::{commas, fmt_size, fmt_time, ProgressUi};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Cursor, Seek, Write};
+use std::io::{BufReader, Cursor, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tn_codec::container::{self, hex};
+use tn_codec::files;
 use tn_codec::pipeline::{self, DecodeOptions, Params};
+use tn_runtime::provider::CliProvider;
 use tn_codec::Progress;
 
 /// "4M", "512k", "1048576" -> bytes
@@ -158,7 +159,7 @@ fn read_manifest(dir: &Path) -> Result<Vec<(String, Params)>> {
 
 /// cpu + one `gpu:<name>` per wgpu adapter
 fn all_devices() -> Vec<String> {
-    let mut d = vec!["cpu".to_string()];
+    let mut d = vec!["cpu".to_string(), "cpu-scalar".to_string()];
     for a in tn_gpu::list_adapters() {
         let name = a.split(" | ").next().unwrap_or("");
         let short = name.split(['(', ':']).next().unwrap_or("").trim();
@@ -282,61 +283,15 @@ fn size_line(original: u64, compressed: u64) -> String {
     )
 }
 
-/// Output is written to `<name>.part` and renamed when complete.
-struct PartFile {
-    final_path: PathBuf,
-    part_path: PathBuf,
-    file: Option<BufWriter<File>>,
-}
-
-impl PartFile {
-    fn create(path: &Path, force: bool) -> Result<PartFile> {
-        if path.exists() && !force {
-            bail!("{} exists (use --force to overwrite)", path.display());
-        }
-        let mut name = path.file_name().context("output path has no file name")?.to_os_string();
-        name.push(".part");
-        let part_path = path.with_file_name(name);
-        let file = File::create(&part_path).with_context(|| format!("cannot create {}", part_path.display()))?;
-        Ok(PartFile { final_path: path.to_path_buf(), part_path, file: Some(BufWriter::with_capacity(1 << 20, file)) })
-    }
-    fn writer(&mut self) -> &mut BufWriter<File> {
-        self.file.as_mut().unwrap()
-    }
-    fn commit(mut self) -> Result<()> {
-        let mut f = self.file.take().unwrap();
-        f.flush()?;
-        drop(f);
-        std::fs::rename(&self.part_path, &self.final_path).with_context(|| format!("cannot rename to {}", self.final_path.display()))
-    }
-}
-
-impl Drop for PartFile {
-    fn drop(&mut self) {
-        if self.file.take().is_some() {
-            let _ = std::fs::remove_file(&self.part_path);
-        }
-    }
-}
-
 pub fn compress(model_dir: Option<PathBuf>, a: CompressArgs) -> Result<()> {
     let t0 = Instant::now();
-    let output = a.output.clone().unwrap_or_else(|| {
-        let mut n = a.input.as_os_str().to_os_string();
-        n.push(".tnc");
-        PathBuf::from(n)
-    });
-    let f = File::open(&a.input).with_context(|| format!("cannot open {}", a.input.display()))?;
-    let len = f.metadata()?.len();
-    let mut input = BufReader::with_capacity(1 << 20, f);
-    let mut out = PartFile::create(&output, a.force)?;
+    let output = a.output.clone().unwrap_or_else(|| files::default_compressed_name(&a.input));
     let mut prov = CliProvider::new(model_dir, &a.device, a.quiet);
     let prog = Arc::new(Progress::new());
     let ui = ProgressUi::start("Compressing", prog.clone(), !a.quiet);
-    let res = pipeline::compress(&mut input, Some(len), out.writer(), &a.codec.params(), &mut prov, &prog);
+    let res = files::compress_file(&a.input, &output, a.force, &a.codec.params(), &mut prov, &prog);
     ui.finish(res.is_ok());
     let st = res?;
-    out.commit()?;
     let wall = t0.elapsed().as_secs_f64();
     println!("{} -> {}", a.input.display(), output.display());
     println!("  original    {:>12} B", commas(st.original));
@@ -364,29 +319,13 @@ pub fn compress(model_dir: Option<PathBuf>, a: CompressArgs) -> Result<()> {
 
 pub fn decompress(model_dir: Option<PathBuf>, a: DecompressArgs) -> Result<()> {
     let t0 = Instant::now();
-    let output = match &a.output {
-        Some(o) => o.clone(),
-        None => match a.input.extension() {
-            Some(e) if e == "tnc" => a.input.with_extension(""),
-            _ => {
-                let mut n = a.input.as_os_str().to_os_string();
-                n.push(".out");
-                PathBuf::from(n)
-            }
-        },
-    };
-    let f = File::open(&a.input).with_context(|| format!("cannot open {}", a.input.display()))?;
-    let mut input = BufReader::with_capacity(1 << 20, f);
-    // check the file before touching the output path
-    container::Header::read(&mut input).map_err(|e| anyhow::anyhow!("{}: {e}", a.input.display()))?;
-    let mut out = PartFile::create(&output, a.force)?;
+    let output = a.output.clone().unwrap_or_else(|| files::default_decompressed_name(&a.input));
     let mut prov = CliProvider::new(model_dir, &a.device, a.quiet);
     let prog = Arc::new(Progress::new());
     let ui = ProgressUi::start("Decompressing", prog.clone(), !a.quiet);
-    let res = pipeline::decompress(&mut input, out.writer(), &mut prov, &DecodeOptions { max_group: a.max_batch_streams }, &prog);
+    let res = files::decompress_file(&a.input, &output, a.force, &DecodeOptions { max_group: a.max_batch_streams }, &mut prov, &prog);
     ui.finish(res.is_ok());
-    let st = res.map_err(|e| anyhow::anyhow!("{}: {e:#}", a.input.display()))?;
-    out.commit()?;
+    let st = res.with_context(|| a.input.display().to_string())?;
     let wall = t0.elapsed().as_secs_f64();
     println!("{} -> {}", a.input.display(), output.display());
     println!("  original    {:>12} B   block checksums and BLAKE3 verified", commas(st.original));
@@ -549,7 +488,7 @@ pub fn model(model_dir: Option<PathBuf>, cmd: ModelCmd) -> Result<()> {
                     eprintln!("  {n}: already present and verified");
                     continue;
                 }
-                model_store::download_file(spec, &dir, n, false)?;
+                model_store::download_file(spec, &dir, n, &model_store::Hooks::stderr())?;
                 eprintln!("  {n}: downloaded, sha256 verified ({})", fmt_size(spec.file(n).size));
             }
         }

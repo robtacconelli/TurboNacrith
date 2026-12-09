@@ -360,3 +360,99 @@ fn compression_is_deterministic_and_streamed() {
         assert_eq!(x.meta, y.meta);
     }
 }
+
+/// The library API a GUI uses: file helpers, phases, totals, time split, cancellation
+/// that leaves nothing behind.
+#[test]
+fn progress_phases_timing_and_cancellation() {
+    use std::sync::{Arc, Mutex};
+    use tn_codec::{files, is_cancelled, Phase};
+    let mut prov = provider!();
+    let dir = std::env::temp_dir().join(format!("tn-codec-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.txt");
+    let tnc = dir.join("in.txt.tnc");
+    let back = dir.join("back.txt");
+    let part = |p: &std::path::Path| PathBuf::from(format!("{}.part", p.display()));
+    let data = text(30_000);
+    std::fs::write(&input, &data).unwrap();
+    let p = Params { block_size: 8000, max_streams: 2, min_stream_tokens: 16, ..Default::default() };
+
+    // a complete run: phases in order, totals, buckets
+    let prog = Arc::new(Progress::new());
+    let seen: Arc<Mutex<Vec<Phase>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    prog.set_callback(move |s| {
+        let mut v = seen2.lock().unwrap();
+        if v.last() != Some(&s.phase) {
+            v.push(s.phase);
+        }
+    });
+    let st = files::compress_file(&input, &tnc, false, &p, &mut prov, &prog).unwrap();
+    assert!(tnc.exists() && !part(&tnc).exists());
+    let s = prog.snapshot();
+    assert_eq!(s.phase, Phase::Done);
+    assert_eq!((s.done_bytes, s.total_bytes), (30_000, 30_000));
+    assert_eq!((s.tokens, s.total_tokens), (st.tokens, st.tokens));
+    assert_eq!(s.blocks, st.blocks);
+    assert!(s.steps > 0 && s.model_ns > 0 && s.coder_ns > 0 && s.host_ns > 0, "{s:?}");
+    let phases = seen.lock().unwrap().clone();
+    assert_eq!(phases.first(), Some(&Phase::LoadingModel));
+    assert!(phases.contains(&Phase::Compressing) && phases.contains(&Phase::Verifying));
+    assert_eq!(phases.last(), Some(&Phase::Done));
+    // an existing output is not replaced without `overwrite`
+    assert!(files::compress_file(&input, &tnc, false, &p, &mut prov, &Progress::new()).is_err());
+
+    let prog = Progress::new();
+    let ds = files::decompress_file(&tnc, &back, false, &DecodeOptions::default(), &mut prov, &prog).unwrap();
+    assert_eq!(std::fs::read(&back).unwrap(), data.as_bytes());
+    let s = prog.snapshot();
+    assert_eq!((s.phase, s.done_bytes, s.tokens, s.total_tokens, s.blocks, s.total_blocks), (Phase::Done, 30_000, ds.tokens, ds.tokens, ds.blocks, ds.blocks));
+    assert!(s.steps > 0 && s.model_ns > 0 && s.coder_ns > 0);
+
+    // cancel compression after a few model steps: error `Cancelled`, no output, no .part
+    let out2 = dir.join("cancelled.tnc");
+    let prog = Arc::new(Progress::new());
+    let p2 = prog.clone();
+    prog.set_callback(move |s| {
+        if s.steps >= 3 {
+            p2.cancel();
+        }
+    });
+    let e = files::compress_file(&input, &out2, false, &p, &mut prov, &prog).unwrap_err();
+    assert!(is_cancelled(&e), "{e:#}");
+    assert!(!out2.exists() && !part(&out2).exists());
+    let s = prog.snapshot();
+    assert!(s.cancel_requested && s.steps <= 4 && s.phase != Phase::Done, "{s:?}");
+
+    // cancel decompression: an existing output file is left untouched
+    std::fs::write(&back, b"keep me").unwrap();
+    let prog = Arc::new(Progress::new());
+    let p2 = prog.clone();
+    prog.set_callback(move |s| {
+        if s.steps >= 5 {
+            p2.cancel();
+        }
+    });
+    let e = files::decompress_file(&tnc, &back, true, &DecodeOptions::default(), &mut prov, &prog).unwrap_err();
+    assert!(is_cancelled(&e), "{e:#}");
+    assert_eq!(std::fs::read(&back).unwrap(), b"keep me");
+    assert!(!part(&back).exists());
+    assert!(prog.snapshot().steps <= 6);
+    // cancelled before the start
+    let prog = Progress::new();
+    prog.cancel();
+    assert!(is_cancelled(&files::compress_file(&input, &out2, false, &p, &mut prov, &prog).unwrap_err()));
+    assert!(!out2.exists() && !part(&out2).exists());
+    // the provider still works after cancelled runs
+    let st2 = files::compress_file(&input, &out2, false, &p, &mut prov, &Progress::new()).unwrap();
+    assert_eq!(st2.compressed, st.compressed);
+    assert_eq!(std::fs::read(&out2).unwrap(), std::fs::read(&tnc).unwrap());
+    // a file that is not a container: the output path is not touched
+    let e = files::decompress_file(&input, &back, true, &DecodeOptions::default(), &mut prov, &Progress::new()).unwrap_err();
+    assert!(matches!(e.downcast_ref::<FormatError>(), Some(FormatError::BadMagic)));
+    assert_eq!(std::fs::read(&back).unwrap(), b"keep me");
+    let idx = files::inspect_file(&tnc, true).unwrap();
+    assert_eq!(idx.trailer.original_size, 30_000);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

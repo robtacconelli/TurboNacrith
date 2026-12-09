@@ -10,8 +10,8 @@ use tn_model::{Backend, BackendOpts, QModel, Row};
 mod bench;
 mod check;
 mod codec_cmd;
-mod engine;
-mod model_store;
+use tn_runtime::model_store;
+use tn_runtime::provider as engine;
 mod ui;
 
 #[derive(Parser)]
@@ -85,6 +85,8 @@ enum Cmd {
         #[command(subcommand)]
         what: bench::BenchCmd,
     },
+    /// Devices a run can use: the values of --device
+    Devices,
     /// List wgpu adapters
     Adapters,
     /// With a FILE: print the header and summary of a .tnc file. Without: model / table
@@ -171,6 +173,12 @@ fn run() -> Result<()> {
         Cmd::Bench { what: bench::BenchCmd::Codec { file, stream_counts, device, decode_device, codec, no_decode, save } } => {
             return codec_cmd::bench(cli.model_dir, &file, &stream_counts, &device, decode_device.as_deref(), &codec, no_decode, save.as_deref())
         }
+        Cmd::Devices => {
+            for d in tn_runtime::devices() {
+                println!("{:<34} {:<8} {:<13} {}", d.id, d.backend, format!("{:?}", d.kind), d.detail);
+            }
+            return Ok(());
+        }
         Cmd::Adapters => {
             for a in tn_gpu::list_adapters() {
                 println!("{a}");
@@ -180,10 +188,10 @@ fn run() -> Result<()> {
         c => c,
     };
     // research subcommands: any complete model folder
-    let model = engine::model_dir(cli.model_dir.as_deref(), model_store::by_name(model_store::DEFAULT_MODEL)?, false)?;
+    let model = engine::model_dir(cli.model_dir.as_deref(), model_store::by_name(model_store::DEFAULT_MODEL)?, &model_store::Hooks::stderr())?;
     let cli = LegacyCli { model };
     match cmd {
-        Cmd::Compress(_) | Cmd::Decompress(_) | Cmd::Model { .. } | Cmd::Golden { .. } => unreachable!(),
+        Cmd::Compress(_) | Cmd::Decompress(_) | Cmd::Model { .. } | Cmd::Golden { .. } | Cmd::Devices => unreachable!(),
         Cmd::Tokens { file, out } => {
             let ids = tokenize(&cli.model, &file)?;
             let bytes: Vec<u8> = ids.iter().flat_map(|x| x.to_le_bytes()).collect();

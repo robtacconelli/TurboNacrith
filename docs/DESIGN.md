@@ -40,8 +40,23 @@ crates/
   tn-codec   the compressor: range coder (rc.rs), .tnc container (container.rs), text/binary
              segmentation, exact tokenization, pipeline (compress / decompress), adaptive head.
              Depends only on the `Backend` trait, not on a backend.
-  tn-cli     `tn` binary: compress, decompress, info, model, golden, tokens, logits, check, bench, adapters
+  tn-runtime what a front end needs around tn-codec: model registry / download / verification
+             (model_store.rs), device list (`devices()`) and `LocalProvider` (device selection,
+             engine reuse). The CLI and the GUI both sit on it.
+  tn-cli     `tn` binary: compress, decompress, info, model, golden, devices, tokens, logits, check, bench, adapters
 ```
+
+Library API for front ends (see the crate docs of `tn-runtime` for a complete example):
+- `tn_codec::files::{compress_file, decompress_file, inspect_file}`: path to path. The output appears under its name only
+  when the run succeeded (`.part` + rename); an error or a cancellation leaves nothing behind.
+- `tn_codec::Progress`: shared state of a run. `snapshot()` (or a callback via `set_callback`) gives the phase
+  (scanning, downloading model, loading model, compressing, decoding, verifying, done), bytes and tokens done / total,
+  blocks, model steps, and where the time went (model, coder, host I/O, load) in nanoseconds. `cancel()` stops the run
+  at the next model call (one decoding step, or one batch when encoding); the run returns the error `Cancelled`
+  (`tn_codec::is_cancelled(&err)`).
+- `tn_runtime::devices()`: `auto`, the CPU and every wgpu adapter with name, backend and kind; pass a `DeviceInfo::id`
+  to `LocalProvider::new` / `with_hooks`. `Hooks` routes messages and model-download progress to the application.
+- `tn_runtime::model_store::{status, install}`: is the model installed, how many bytes a download would fetch, fetch it.
 
 API (`tn_model::Backend`): `forward(rows: &[Row{seq,pos,token}], out)` appends tokens to per-sequence KV caches and
 returns n x 49152 logits (Q16, natural-log units). Rows of a call may belong to different sequences (multi-stream decode)

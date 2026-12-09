@@ -34,6 +34,12 @@ fn instance() -> wgpu::Instance {
     .clone()
 }
 
+/// Every adapter wgpu offers (name, backend, device type, driver), in enumeration order.
+pub fn adapter_infos() -> Vec<wgpu::AdapterInfo> {
+    let inst = instance();
+    pollster::block_on(inst.enumerate_adapters(wgpu::Backends::PRIMARY)).iter().map(|a| a.get_info()).collect()
+}
+
 pub fn list_adapters() -> Vec<String> {
     let inst = instance();
     let ads = pollster::block_on(inst.enumerate_adapters(wgpu::Backends::PRIMARY));
