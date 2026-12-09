@@ -275,7 +275,7 @@ A reader extracts below one destination directory and must never create or modif
 ### Order of entries
 
 The order is the writer's choice and is recorded by the table. It matters for size: neighbours share model context
-and the Brotli window. The reference writer puts directories first, then files sorted by (extension, path), so
+and the Brotli window. The reference writer puts directories first, then links, then files sorted by (extension, path), so
 files of one kind are adjacent and, within a kind, files of one folder. Open point: a content-based order (group
 by detected language or by similarity) could do better.
 

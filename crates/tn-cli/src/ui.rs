@@ -75,7 +75,12 @@ impl Line {
     fn render(&self, s: &Snapshot, last: bool) -> String {
         let el = self.t0.elapsed().as_secs_f64();
         let (Some(t_first), Some((t_old, old))) = (self.t_first, self.hist.first()) else {
-            return format!("{}: preparing the model...  elapsed {}", self.label, fmt_time(el));
+            let what = match s.phase {
+                tn_codec::Phase::DownloadingModel if s.aux_total > 0 => format!("downloading model {:.0}%", 100.0 * s.aux_done as f64 / s.aux_total as f64),
+                tn_codec::Phase::Idle => "preparing".to_string(),
+                p => p.label().to_string(),
+            };
+            return format!("{}: {what}...  elapsed {}", self.label, fmt_time(el));
         };
         let dt = el - t_old;
         // smoothed over the last seconds while running; the overall average at the end
@@ -204,16 +209,16 @@ mod tests {
     #[test]
     fn line_has_percent_rate_and_eta() {
         let mut l = Line { label: "Compressing", t0: Instant::now() - Duration::from_secs(10), hist: Vec::new(), t_first: None };
-        let s0 = Snapshot { total_bytes: 1000, done_bytes: 0, tokens: 0, engine: String::new() };
+        let s0 = Snapshot { total_bytes: 1000, done_bytes: 0, tokens: 0, engine: String::new(), ..Default::default() };
         l.observe(&s0);
-        assert!(l.render(&s0, false).contains("preparing the model"));
+        assert!(l.render(&s0, false).contains("preparing..."));
         l.t_first = Some(0.0);
-        l.hist.push((8.0, Snapshot { total_bytes: 1000, done_bytes: 100, tokens: 50, engine: "cpu".into() }));
-        let s = Snapshot { total_bytes: 1000, done_bytes: 400, tokens: 250, engine: "cpu".into() };
+        l.hist.push((8.0, Snapshot { total_bytes: 1000, done_bytes: 100, tokens: 50, engine: "cpu".into(), ..Default::default() }));
+        let s = Snapshot { total_bytes: 1000, done_bytes: 400, tokens: 250, engine: "cpu".into(), ..Default::default() };
         let text = l.render(&s, false);
         // 300 bytes and 200 tokens in ~2 s: 100 tok/s, 600 bytes left at 150 B/s = 4 s
         assert!(text.contains(" 40.0%") && text.contains("100 tok/s") && text.contains("ETA 4.0s") && text.contains("[cpu]"), "{text}");
-        let done = Snapshot { total_bytes: 1000, done_bytes: 1000, tokens: 500, engine: "cpu".into() };
+        let done = Snapshot { total_bytes: 1000, done_bytes: 1000, tokens: 500, engine: "cpu".into(), ..Default::default() };
         let text = l.render(&done, true);
         assert!(text.contains("100.0%") && text.contains("50 tok/s") && !text.contains("ETA"), "{text}");
     }
