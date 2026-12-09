@@ -8,7 +8,8 @@ That property is what an arithmetic-coding compressor needs so that a file made 
 This phase proves feasibility and measures speed. The compressor itself (ensemble + arithmetic coder) is not in this repo yet.
 
 - Design and determinism rules: [docs/DESIGN.md](docs/DESIGN.md)
-- Current (provisional) integer scheme: [docs/PROVISIONAL_NUMERICS.md](docs/PROVISIONAL_NUMERICS.md). The final scheme will come from the quality study in docs/NUMERICS.md.
+- Current (provisional) integer scheme: [docs/PROVISIONAL_NUMERICS.md](docs/PROVISIONAL_NUMERICS.md) (`prov-0.2`: W8A16 GEMMs). The final scheme will come from the quality study in docs/NUMERICS.md.
+- File format draft (not frozen): [docs/FORMAT.md](docs/FORMAT.md)
 
 ## Build
 
@@ -43,10 +44,14 @@ Backends: `cpu-scalar` (reference loops), `cpu-simd` (AVX2 matmul, rayon), `gpu[
 See the end of this file for the measured numbers.
 
 - Tokenizer: alice29 gives 41,933 tokens with ids identical to the Python `tokenizers` output.
-- Integer primitives and int8 GEMM: bit-identical on NVIDIA RTX 5060 (Vulkan), lavapipe, CPU scalar and CPU AVX2, with both
-  `dot4I8Packed` and manual dot4 (1M random primitive inputs; 1,359 GEMM comparisons, batch 1-1024, random data and real layers).
-- Full forward pass: implemented on CPU and GPU, with sliding-window attention, a per-sequence ring KV cache and multi-sequence
-  batches. Cross-backend and batch-split results are below.
-- Quality with the provisional numerics (alice29, 513 positions vs float64): CE 3.880 vs 3.798 bits/token (+2.2%), top-1 agreement 85.8%.
+- Integer primitives and GEMMs (W8A16 production path, W8A8 test path): bit-identical on NVIDIA RTX 5060 (Vulkan), lavapipe,
+  CPU scalar and CPU AVX2, with both `dot4I8Packed` and manual dot4. That is 1M random primitive inputs and 2,061 GEMM
+  comparisons (batch 1-1024, random data with full int8/int16 ranges, and real layers), with 0 mismatches.
+- Full forward pass on CPU and GPU, with a sliding window plus 4 attention sinks, a per-sequence ring KV cache and multi-sequence
+  batches. It is bit-identical across cpu-scalar, cpu-simd, NVIDIA (dp4 and manual) and lavapipe, for every batch split
+  (1/7/37/64/300, irregular composition), in 2-stream interleaved decode, and when the window wraps (window 64).
+- Quality (sanity check): alice29 first 513 positions vs float64: CE 3.806 vs 3.798 bits/token (+0.21%), top-1 agreement 94.4%.
+  Full alice29 (window 2048, 4 sinks): 3.352 bits/token, 0.924 bits per byte (LLM only, no ensemble).
+- The `.tnc` header/block structures and the version registry are in `tn-model/src/format.rs` (draft v0).
 
 Not done yet: the ensemble and arithmetic coder, model download, the file format, and Metal / DX12 / AMD / Intel testing (planned in DESIGN.md).

@@ -43,12 +43,18 @@ crates/
 API (`tn_model::Backend`): `forward(rows: &[Row{seq,pos,token}], out)` appends tokens to per-sequence KV caches and
 returns n x 49152 log2-probabilities (Q16). Rows of a call may belong to different sequences (multi-stream decode)
 or be consecutive positions of one sequence (prefill). All K/V of a call is written before any row attends.
-Attention covers keys `pos-W+1..=pos` (sliding window, ring buffer of `W + max_batch` slots, RoPE at absolute positions).
+Attention: while `pos < W` a query sees keys `0..=pos`. After that it sees `S` attention sinks (positions 0..S-1) plus the last
+`W-S` positions (default W=2048, S=4, as basalt-smol). The K/V ring buffer has `W + max_batch` slots per sequence, and RoPE is applied at absolute
+positions. Sink K is stored unrotated and rotated in integer at query time to the positions just before the window.
+Without sinks the model collapses once the window slides (alice29: 4.90 instead of 3.35 bits/token).
 
 GPU pipeline per forward call (one command buffer, one submit): embed, then per layer
 `rmsnorm_quant -> gemm(qkv) -> qkv_post (rope+quant, K/V write) -> attention -> rowquant -> gemm(o, +res) ->
 rmsnorm_quant -> gemm(gate|up) -> swiglu_quant -> gemm(down, +res)`, then `rmsnorm_quant -> gemm(head) -> logsoftmax`.
-GEMM uses `gemm_small` (4 columns x 8 rows per workgroup, K split over 16 lanes) up to 16 rows and `gemm_tiled` (64x64 tiles)
+GEMMs are W8A16: int8 weights x int16 activations. On the GPU each int16 is stored as two signed int8 planes,
+`hi = x>>8` and `lo = (x&255)-128`, so `sum w*x = 256 sum(w hi) + sum(w lo) + 128 sum(w)`: two `dot4I8Packed` per word,
+exact i32 partials, an exact i64 total, and a precomputed per-row weight sum.
+`gemm_small` (4 columns x 8 rows per workgroup, K split over 16 lanes) is used up to 16 rows and `gemm_tiled` (64x64 tiles)
 above. Both are exact, so the switch point does not change results.
 
 `dot4I8Packed` (WGSL packed_4x8_integer_dot_product) is used when the instance reports it. Otherwise a manual
