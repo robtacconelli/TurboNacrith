@@ -23,16 +23,31 @@ fn sink_rule_b() -> bool {
     std::env::var("TN_SINK_RULE").map(|v| v == "b").unwrap_or(false)
 }
 
-/// Per-sequence KV cache (ring of `cap` slots per layer). The CPU stores int8 keys/values
-/// in i16 too (same arithmetic).
+/// Per-sequence KV cache (ring of `cap` slots per layer). K/V values are stored with their
+/// natural width (`es` = 1 byte for int8 attention, 2 for int16) as raw native-endian bytes.
 struct SeqKv {
-    k: Vec<i16>, // [layer][slot][kv][64]
+    k: Vec<u8>, // [layer][slot][kv][64] elements
     ks: Vec<Dy>, // [layer][slot][kv]
-    v: Vec<i16>,
+    v: Vec<u8>,
     // attention sinks per [layer][sink][kv]: K (rule A: Q.16 pre-RoPE; B: quantized rotated), V
     sk: Vec<i32>,
     sks: Vec<Dy>,
-    sv: Vec<i16>,
+    sv: Vec<u8>,
+}
+
+/// Store 64 quantized values at element offset `off` (width `es`).
+///
+/// # Safety
+/// `dst` must hold at least (off + 64) * es bytes.
+#[inline(always)]
+unsafe fn put64(dst: *mut u8, off: usize, src: &[i16; 64], es: usize) {
+    if es == 1 {
+        for i in 0..64 {
+            *dst.add(off + i) = src[i] as i8 as u8;
+        }
+    } else {
+        std::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, dst.add(off * 2), 128);
+    }
 }
 
 pub struct CpuBackend {
@@ -144,6 +159,62 @@ fn att_prob_fast(e: u32, d: u64, inv: f64, pb: u32) -> u32 {
     q as u32
 }
 
+/// = ints::cdf_query (bit-identical): the per-token division floor(e * free / sum) uses an f64
+/// estimate with an exact integer fix-up (e * free < 2^54, so q * sum stays below 2^55).
+pub fn cdf_query_fast(l: &[i32], lut: &[u32], q: ints::CdfQuery, cnt: &mut Vec<u32>) -> ints::CdfAnswer {
+    let nv = l.len();
+    cnt.resize(nv, 0);
+    let mx = *l.iter().max().unwrap() as i64;
+    let mut sum: u64 = 0;
+    for (o, &x) in cnt.iter_mut().zip(l) {
+        let d = (mx - x as i64) as u64;
+        let t = (d * ints::L2E_Q16) >> 20;
+        let ip = t >> 12;
+        let e = if ip >= 31 { 0 } else { lut[(t & 4095) as usize] >> ip };
+        *o = e;
+        sum += e as u64;
+    }
+    let free = ints::CDF_TOTAL - nv as u64;
+    let r = free as f64 / sum as f64;
+    let mut tot: u64 = 0;
+    let (mut best, mut bc) = (0usize, 0u32);
+    for (i, o) in cnt.iter_mut().enumerate() {
+        let n = *o as u64 * free;
+        let mut qq = (*o as f64 * r) as u64;
+        while qq * sum > n {
+            qq -= 1;
+        }
+        while (qq + 1) * sum <= n {
+            qq += 1;
+        }
+        let c = qq as u32 + 1;
+        *o = c;
+        tot += c as u64;
+        if c > bc {
+            bc = c;
+            best = i;
+        }
+    }
+    cnt[best] += (ints::CDF_TOTAL - tot) as u32;
+    let mut lo: u32 = 0;
+    match q {
+        ints::CdfQuery::Encode(t) => {
+            let t = t as usize;
+            lo = cnt[..t].iter().sum();
+            ints::CdfAnswer { token: t as u32, lo, hi: lo + cnt[t] }
+        }
+        ints::CdfQuery::Decode(target) => {
+            for (i, &c) in cnt.iter().enumerate() {
+                if target < lo + c {
+                    return ints::CdfAnswer { token: i as u32, lo, hi: lo + c };
+                }
+                lo += c;
+            }
+            panic!("CDF target {target} out of range");
+        }
+    }
+}
+
 /// Scratch of `attend_group`.
 #[derive(Default)]
 pub struct AttScratch {
@@ -185,7 +256,7 @@ pub fn attend_group(q: &[i16], qs: &[Dy], sv: &[Dy], pb: u32, wide: bool, lut: &
         }
     }
     let mut acc = vec![[0i32; 64]; g];
-    simd::pv(&scr.sc, g, &scr.keys, &mut acc, scr.vec);
+    simd::pv(&scr.sc, g, &scr.keys, wide, &mut acc, scr.vec);
     for h in 0..g {
         for c in 0..64 {
             out[h * 64 + c] = ints::apply64(acc[h][c] as i64, sv[c], FX - pb as i32);
@@ -233,7 +304,7 @@ impl Backend for CpuBackend {
         self.pool.install(|| {
             out[..rows.len()].par_iter_mut().zip(lg.par_chunks(voc)).zip(queries.par_iter()).for_each(|((o, l), &q)| {
                 let mut scratch = Vec::new();
-                *o = ints::cdf_query(l, &m.tables.voc_exp2, q, &mut scratch);
+                *o = cdf_query_fast(l, &m.tables.voc_exp2, q, &mut scratch);
             });
         });
         Ok(())
@@ -265,15 +336,16 @@ impl CpuBackend {
         let att16 = self.opts.att16;
         let (qmax, pb): (i32, u32) = if att16 { (32767, 15) } else { (127, 16) };
         let rule_b = self.rule_b;
+        let es = if att16 { 2 } else { 1 };
         for (s, &k) in cnt.iter().enumerate() {
             if k > 0 && self.kv[s].is_none() {
                 self.kv[s] = Some(SeqKv {
-                    k: vec![0; nl * cap * kvd],
+                    k: vec![0; nl * cap * kvd * es],
                     ks: vec![Dy::ZERO; nl * cap * nkv],
-                    v: vec![0; nl * cap * kvd],
+                    v: vec![0; nl * cap * kvd * es],
                     sk: vec![0; nl * ns.max(1) * kvd],
                     sks: vec![Dy::ZERO; nl * ns.max(1) * nkv],
-                    sv: vec![0; nl * ns.max(1) * kvd],
+                    sv: vec![0; nl * ns.max(1) * kvd * es],
                 });
             }
         }
@@ -331,7 +403,7 @@ impl CpuBackend {
             mark("epilogue");
             // rope + quant; write K/V
             {
-                type Ptrs = (P<i16>, P<Dy>, P<i16>, P<i32>, P<Dy>, P<i16>);
+                type Ptrs = (P<u8>, P<Dy>, P<u8>, P<i32>, P<Dy>, P<u8>);
                 let kvp: Vec<Option<Ptrs>> = self
                     .kv
                     .iter_mut()
@@ -366,9 +438,9 @@ impl CpuBackend {
                         }
                         // SAFETY: (seq, slot) are distinct per row within a call (max_batch <= cap - window)
                         unsafe {
-                            std::ptr::copy_nonoverlapping(kq.as_ptr(), kp.0.add(off * 64), 64);
+                            put64(kp.0, off * 64, &kq, es);
                             *ksp.0.add(off) = ksc;
-                            std::ptr::copy_nonoverlapping(vq.as_ptr(), vp.0.add(off * 64), 64);
+                            put64(vp.0, off * 64, &vq, es);
                         }
                         if pos < ns {
                             let so = (l * ns + pos) * nkv + g;
@@ -377,7 +449,7 @@ impl CpuBackend {
                                     *skp.0.add(so * 64 + i) = if rule_b { kq[i] as i32 } else { kx[i] };
                                 }
                                 *sksp.0.add(so) = ksc;
-                                std::ptr::copy_nonoverlapping(vq.as_ptr(), svp.0.add(so * 64), 64);
+                                put64(svp.0, so * 64, &vq, es);
                             }
                         }
                     }
@@ -426,14 +498,16 @@ impl CpuBackend {
                         }
                     }
                     scr.keys.clear();
+                    let mut sk8 = vec![[0u8; 128]; nsk];
                     for (j, sk) in sinks.iter().enumerate() {
                         let so = (l * ns + j) * nkv + g;
-                        scr.keys.push(simd::KeyPtr { k: sk.0.as_ptr(), ks: sk.1, v: s.sv[so * 64..].as_ptr() });
+                        unsafe { put64(sk8[j].as_mut_ptr(), 0, &sk.0, es) };
+                        scr.keys.push(simd::KeyPtr { k: sk8[j].as_ptr(), ks: sk.1, v: s.sv[so * 64 * es..].as_ptr() });
                     }
                     let mut sl = lo % cap;
                     for _ in lo..=pos {
                         let off = (l * cap + sl) * nkv + g;
-                        scr.keys.push(simd::KeyPtr { k: s.k[off * 64..off * 64 + 64].as_ptr(), ks: s.ks[off], v: s.v[off * 64..off * 64 + 64].as_ptr() });
+                        scr.keys.push(simd::KeyPtr { k: s.k[off * 64 * es..(off + 1) * 64 * es].as_ptr(), ks: s.ks[off], v: s.v[off * 64 * es..(off + 1) * 64 * es].as_ptr() });
                         sl += 1;
                         if sl == cap {
                             sl = 0;
@@ -493,5 +567,32 @@ impl CpuBackend {
             o[..n * voc].copy_from_slice(&lg);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cdf_fast_matches_reference() {
+        let t = tn_model::tables::Tables::new(10000.0, 64, 1);
+        let mut seed = 7u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed >> 33
+        };
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for case in 0..60 {
+            let spread: i64 = [1, 1 << 10, 1 << 16, 1 << 20, 1 << 24, 1 << 30][case % 6];
+            let mut l: Vec<i32> = (0..49152).map(|_| ((rnd() as i64 % spread) - spread / 2) as i32).collect();
+            if case % 5 == 0 {
+                l[(rnd() % 49152) as usize] = i32::MAX / 2; // one dominant token
+            }
+            let qs = [ints::CdfQuery::Encode((rnd() % 49152) as u32), ints::CdfQuery::Decode((rnd() % (1 << 24)) as u32), ints::CdfQuery::Decode((1 << 24) - 1), ints::CdfQuery::Decode(0)];
+            for q in qs {
+                assert_eq!(cdf_query_fast(&l, &t.voc_exp2, q, &mut a), ints::cdf_query(&l, &t.voc_exp2, q, &mut b), "case {case} {q:?}");
+            }
+        }
     }
 }

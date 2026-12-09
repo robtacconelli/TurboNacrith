@@ -4,12 +4,19 @@
 
 use tn_model::ints::Dy;
 
-/// One attention key: quantized K (64 values), its scale, and V (64 values).
+/// One attention key: quantized K (64 values), its scale, and V (64 values). Values are i8
+/// (int8 attention) or native-endian i16 (int16 attention, `wide`).
 #[derive(Clone, Copy)]
 pub struct KeyPtr {
-    pub k: *const i16,
+    pub k: *const u8,
     pub ks: Dy,
-    pub v: *const i16,
+    pub v: *const u8,
+}
+
+/// Element i of a 64-value vector of width 1 (i8) or 2 (i16).
+#[inline(always)]
+unsafe fn el(p: *const u8, i: usize, wide: bool) -> i32 {
+    if wide { (p as *const i16).add(i).read_unaligned() as i32 } else { *(p as *const i8).add(i) as i32 }
 }
 unsafe impl Send for KeyPtr {}
 unsafe impl Sync for KeyPtr {}
@@ -23,24 +30,24 @@ fn avx2() -> bool {
 pub fn qk_raw(q: &[i16], g: usize, keys: &[KeyPtr], wide: bool, raw: &mut [i64], vec: bool) {
     #[cfg(target_arch = "x86_64")]
     if vec && g == 3 && avx2() {
-        unsafe { x86::qk3(q, keys, wide, raw) };
+        unsafe { if wide { x86::qk3::<true>(q, keys, raw) } else { x86::qk3::<false>(q, keys, raw) } };
         return;
     }
     let nk = keys.len();
     for (j, kp) in keys.iter().enumerate() {
-        let k = unsafe { std::slice::from_raw_parts(kp.k, 64) };
+        let k: [i32; 64] = std::array::from_fn(|i| unsafe { el(kp.k, i, wide) });
         for h in 0..g {
             let qh = &q[h * 64..h * 64 + 64];
             raw[h * nk + j] = if !wide {
                 let mut s = [0i32; 16];
                 for i in 0..64 {
-                    s[i % 16] += qh[i] as i32 * k[i] as i32;
+                    s[i % 16] += qh[i] as i32 * k[i];
                 }
                 s.iter().sum::<i32>() as i64
             } else {
                 let mut s = [0i64; 8];
                 for i in 0..32 {
-                    s[i % 8] += (qh[2 * i] as i32 * k[2 * i] as i32 + qh[2 * i + 1] as i32 * k[2 * i + 1] as i32) as i64;
+                    s[i % 8] += (qh[2 * i] as i32 * k[2 * i] + qh[2 * i + 1] as i32 * k[2 * i + 1]) as i64;
                 }
                 s.iter().sum()
             };
@@ -49,22 +56,22 @@ pub fn qk_raw(q: &[i16], g: usize, keys: &[KeyPtr], wide: bool, raw: &mut [i64],
 }
 
 /// acc[h][c] = sum_j p[h * nk + j] v_j[c] in i32 (the caller guarantees no overflow).
-pub fn pv(p: &[i32], g: usize, keys: &[KeyPtr], acc: &mut [[i32; 64]], vec: bool) {
+pub fn pv(p: &[i32], g: usize, keys: &[KeyPtr], wide: bool, acc: &mut [[i32; 64]], vec: bool) {
     #[cfg(target_arch = "x86_64")]
     if vec && g == 3 && avx2() {
-        unsafe { x86::pv3(p, keys, acc) };
+        unsafe { if wide { x86::pv3::<true>(p, keys, acc) } else { x86::pv3::<false>(p, keys, acc) } };
         return;
     }
     let nk = keys.len();
     for (j, kp) in keys.iter().enumerate() {
-        let v = unsafe { std::slice::from_raw_parts(kp.v, 64) };
+        let v: [i32; 64] = std::array::from_fn(|i| unsafe { el(kp.v, i, wide) });
         for h in 0..g {
             let pj = p[h * nk + j];
             if pj == 0 {
                 continue;
             }
             for c in 0..64 {
-                acc[h][c] += pj * v[c] as i32;
+                acc[h][c] += pj * v[c];
             }
         }
     }
@@ -95,16 +102,24 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub unsafe fn qk3(q: &[i16], keys: &[KeyPtr], wide: bool, raw: &mut [i64]) {
+    pub unsafe fn qk3<const WIDE: bool>(q: &[i16], keys: &[KeyPtr], raw: &mut [i64]) {
+        let wide = WIDE;
         let nk = keys.len();
         let qp = q.as_ptr() as *const __m256i;
         let qv: [__m256i; 12] = std::array::from_fn(|i| _mm256_loadu_si256(qp.add(i)));
         for (j, kp) in keys.iter().enumerate() {
-            let k = kp.k as *const __m256i;
-            let k0 = _mm256_loadu_si256(k);
-            let k1 = _mm256_loadu_si256(k.add(1));
-            let k2 = _mm256_loadu_si256(k.add(2));
-            let k3 = _mm256_loadu_si256(k.add(3));
+            let (k0, k1, k2, k3) = if WIDE {
+                let k = kp.k as *const __m256i;
+                (_mm256_loadu_si256(k), _mm256_loadu_si256(k.add(1)), _mm256_loadu_si256(k.add(2)), _mm256_loadu_si256(k.add(3)))
+            } else {
+                let k = kp.k as *const __m128i;
+                (
+                    _mm256_cvtepi8_epi16(_mm_loadu_si128(k)),
+                    _mm256_cvtepi8_epi16(_mm_loadu_si128(k.add(1))),
+                    _mm256_cvtepi8_epi16(_mm_loadu_si128(k.add(2))),
+                    _mm256_cvtepi8_epi16(_mm_loadu_si128(k.add(3))),
+                )
+            };
             for h in 0..3 {
                 let m0 = _mm256_madd_epi16(qv[4 * h], k0);
                 let m1 = _mm256_madd_epi16(qv[4 * h + 1], k1);
@@ -122,7 +137,7 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub unsafe fn pv3(p: &[i32], keys: &[KeyPtr], acc: &mut [[i32; 64]]) {
+    pub unsafe fn pv3<const WIDE: bool>(p: &[i32], keys: &[KeyPtr], acc: &mut [[i32; 64]]) {
         let nk = keys.len();
         for half in 0..2 {
             let mut a = [_mm256_setzero_si256(); 12];
@@ -131,8 +146,13 @@ mod x86 {
                 if (p0 | p1 | p2) == 0 {
                     continue;
                 }
-                let vp = kp.v.add(half * 32) as *const __m128i;
-                let v: [__m256i; 4] = std::array::from_fn(|i| _mm256_cvtepi16_epi32(_mm_loadu_si128(vp.add(i))));
+                let v: [__m256i; 4] = if WIDE {
+                    let vp = (kp.v as *const i16).add(half * 32) as *const __m128i;
+                    std::array::from_fn(|i| _mm256_cvtepi16_epi32(_mm_loadu_si128(vp.add(i))))
+                } else {
+                    let vp = kp.v.add(half * 32);
+                    std::array::from_fn(|i| _mm256_cvtepi8_epi32(_mm_loadl_epi64(vp.add(8 * i) as *const __m128i)))
+                };
                 for (h, ph) in [p0, p1, p2].into_iter().enumerate() {
                     let pb = _mm256_set1_epi32(ph);
                     for i in 0..4 {
