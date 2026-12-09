@@ -46,10 +46,13 @@ enum Cmd {
         /// attention sinks kept when the window slides
         #[arg(long, default_value_t = 4)]
         sinks: usize,
+        /// numerics-1 attention variant: int16 Q/K/V + 15-bit P (default: int8 + 16-bit P)
+        #[arg(long)]
+        att16: bool,
         /// write the full [n, vocab] i32 rows here
         #[arg(long)]
         out: Option<PathBuf>,
-        /// write per-position (target lp, argmax) as i32 pairs here
+        /// write per-position (target CDF count, argmax) as u32 pairs here
         #[arg(long)]
         summary: Option<PathBuf>,
     },
@@ -135,7 +138,7 @@ fn main() -> Result<()> {
                 std::fs::write(o, bytes)?;
             }
         }
-        Cmd::Logits { file, backend, n, batch, window, sinks, out, summary } => {
+        Cmd::Logits { file, backend, n, batch, window, sinks, att16, out, summary } => {
             let ids = tokenize(&cli.model, &file)?;
             let mut rows = rows_for(&ids, 0);
             if let Some(n) = n {
@@ -143,39 +146,54 @@ fn main() -> Result<()> {
             }
             let m = load_model(&cli.model, (rows.len() + 1).next_power_of_two().max(4096))?;
             let voc = m.cfg.vocab;
-            let mut be = make_backend(&backend, m.clone(), BackendOpts { window, sinks, max_batch: batch, max_seqs: 1 })?;
+            let mut be = make_backend(&backend, m.clone(), BackendOpts { window, sinks, att16, max_batch: batch, max_seqs: 1 })?;
             eprintln!("backend {}", be.name());
             let mut outf = match &out {
                 Some(p) => Some(std::io::BufWriter::new(std::fs::File::create(p)?)),
                 None => None,
             };
-            let mut sum = Vec::new();
+            let mut sum: Vec<u32> = Vec::new();
             let mut buf = vec![0i32; batch * voc];
             let mut h = 0u64;
-            let mut ce = 0f64;
+            let (mut cost_cdf, mut cost_raw) = (0f64, 0f64);
             let mut cnt = 0usize;
+            let mut t_cdf = 0f64;
             let t = Instant::now();
             for (ci, chunk) in rows.chunks(batch).enumerate() {
                 be.forward(chunk, Some(&mut buf))?;
-                for i in 0..chunk.len() {
-                    let row = &buf[i * voc..(i + 1) * voc];
-                    let p = ci * batch + i;
-                    // first maximum
-                    let mut am = 0usize;
-                    for j in 1..voc {
-                        if row[j] > row[am] {
-                            am = j;
+                let tc = Instant::now();
+                use rayon::prelude::*;
+                // per position: (target count, argmax, raw float cost of the integer logits)
+                let res: Vec<(u32, u32, f64)> = buf[..chunk.len() * voc]
+                    .par_chunks(voc)
+                    .enumerate()
+                    .map(|(i, row)| {
+                        let p = ci * batch + i;
+                        let mut c = vec![0u32; voc];
+                        tn_model::ints::cdf_counts(row, &m.tables.voc_exp2, &mut c);
+                        let am = (0..voc).fold(0, |a, j| if c[j] > c[a] { j } else { a });
+                        match rows.get(p + 1).map(|x| x.token as usize) {
+                            Some(tg) => {
+                                // report-only float softmax of the integer logits (natural log, Q.16)
+                                let mx = *row.iter().max().unwrap() as f64;
+                                let z: f64 = row.iter().map(|&x| ((x as f64 - mx) / 65536.0).exp()).sum();
+                                let raw = -((row[tg] as f64 - mx) / 65536.0 - z.ln()) / std::f64::consts::LN_2;
+                                (c[tg], am as u32, raw)
+                            }
+                            None => (0, am as u32, f64::NAN),
                         }
-                    }
-                    let tgt = rows.get(p + 1).map(|x| x.token as usize);
-                    let tlp = tgt.map(|t| row[t]).unwrap_or(0);
-                    if tgt.is_some() {
-                        ce -= tlp as f64 / 65536.0;
+                    })
+                    .collect();
+                for (tc_, am, raw) in res {
+                    if tc_ > 0 {
+                        cost_cdf -= (tc_ as f64 / (1u64 << 24) as f64).log2();
+                        cost_raw += raw;
                         cnt += 1;
                     }
-                    sum.push(tlp);
-                    sum.push(am as i32);
+                    sum.push(tc_);
+                    sum.push(am);
                 }
+                t_cdf += tc.elapsed().as_secs_f64();
                 h = hash_i32(h, &buf[..chunk.len() * voc]);
                 if let Some(f) = outf.as_mut() {
                     use std::io::Write;
@@ -184,12 +202,17 @@ fn main() -> Result<()> {
                 }
             }
             let dt = t.elapsed().as_secs_f64();
+            let nbytes = std::fs::metadata(&file)?.len() as f64;
             println!(
-                "{} positions, {:.1} tok/s, CE {:.4} bits/token over {} targets, output hash {:016x}",
+                "{} positions, {:.1} tok/s (CDF+stats {:.1} s), {} targets: cdf {:.4} bits/token = {:.5} bpb (2^24 CDF), raw {:.4} bits/token = {:.5} bpb, logits hash {:016x}",
                 rows.len(),
                 rows.len() as f64 / dt,
-                ce / cnt.max(1) as f64,
+                t_cdf,
                 cnt,
+                cost_cdf / cnt.max(1) as f64,
+                cost_cdf / nbytes,
+                cost_raw / cnt.max(1) as f64,
+                cost_raw / nbytes,
                 h
             );
             if let Some(p) = summary {

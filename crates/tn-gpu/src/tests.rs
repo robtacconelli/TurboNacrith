@@ -4,7 +4,7 @@ use crate::{dy_words, pack_i8, Gpu, Params};
 use anyhow::Result;
 use tn_model::ints::{self, Dy};
 
-pub const PRIM_OUTS: usize = 24;
+pub const PRIM_OUTS: usize = 33;
 
 fn mk_dy(m: u32, e: u32) -> Dy {
     if e & 0x3f == 0 {
@@ -48,14 +48,13 @@ pub fn prims_ref(v: [u32; 4]) -> [u32; PRIM_OUTS] {
     o[15] = ints::rsr32(b, (c >> 4) % 34);
     o[16] = ints::sat_add(a as i32, d as i32) as u32;
     o[17] = dot4_ref(a, b) as u32;
-    // quant1 mirror
+    // quant1 mirror (valid when rsr(|x|, k) <= am)
     {
         let x = (a as i32) >> 8;
         let k = (c >> 8) % 9;
-        let am = (d >> 7) | 1;
+        let am = ((d >> 7) | 1).max(ints::rsr32(x.unsigned_abs(), k));
         let aa = ints::rsr32(x.unsigned_abs(), k);
-        let qv = (254u32.wrapping_mul(aa).wrapping_add(am) / (2 * am)) as i32;
-        o[18] = (if x < 0 { -qv } else { qv }) as u32;
+        o[18] = ints::qdiv(aa, am, 254, x < 0) as u32;
     }
     let mw = a as u64 * b as u64;
     o[19] = mw as u32;
@@ -64,11 +63,25 @@ pub fn prims_ref(v: [u32; 4]) -> [u32; PRIM_OUTS] {
     o[22] = ints::bitlen32(a >> (b % 32));
     let hi = if c & 2 != 0 { d >> (c % 32) } else { 0 };
     o[23] = (((hi as u64) << 32) | (a >> (b % 32)) as u64).leading_zeros();
+    let w64 = (d as u64) << 32 | a as u64;
+    o[24] = ints::isqrt64(w64);
+    let q = w64 / ((b >> 1) | 1) as u64;
+    o[25] = q as u32;
+    o[26] = (q >> 32) as u32;
+    let (r0, r1) = ints::rope_pair(a as i32, d as i32, (b as i32) >> 17, (c as i32) >> 17);
+    o[27] = r0 as u32;
+    o[28] = r1 as u32;
+    o[29] = ints::res_add((a as i32) >> 4, d as i32) as u32;
+    let am = (b >> 16) | 1;
+    o[30] = ints::qdiv((a >> 16).min(am), am, 65534, c & 4 != 0) as u32;
+    let rm = ints::rnd_mag(w64, c % 70, c & 8 != 0);
+    o[31] = rm as u32;
+    o[32] = (rm >> 32) as u32;
     o
 }
 
 pub fn prims_gpu(gpu: &Gpu, inputs: &[[u32; 4]]) -> Result<Vec<u32>> {
-    let h = shader_header(None, gpu.native_dot);
+    let h = shader_header(None, gpu.native_dot, false);
     let k = build(gpu, &h, include_str!("shaders/prims.wgsl"), "prims", &[(0, B::U), (1, B::U), (2, B::Ro), (3, B::Rw)]);
     let n = inputs.len();
     let call = gpu.buf_init("call", &[n as u32, 0, 0, 0], wgpu::BufferUsages::UNIFORM);
@@ -101,7 +114,7 @@ pub struct MatmulTester {
 
 impl MatmulTester {
     pub fn new(gpu: &Gpu) -> MatmulTester {
-        let h = shader_header(None, gpu.native_dot);
+        let h = shader_header(None, gpu.native_dot, false);
         let b = [(0, B::U), (1, B::U), (2, B::Ro), (3, B::Ro), (4, B::Ro), (5, B::Ro), (6, B::Rw), (7, B::Ro), (8, B::Ro)];
         MatmulTester {
             small: build(gpu, &h, include_str!("shaders/gemm_small.wgsl"), "gemm_small", &b),

@@ -1,8 +1,8 @@
 //! Load-time quantization of the BF16 checkpoint to the integer format.
 //!
-//! Weights: symmetric int8 per output channel, q = round(w * 127 / max|w|)
-//! (computed with exact f64 basic operations, so identical everywhere), scale
-//! Dy(max|w| / 127). RMSNorm gammas: int16-range ints with one scale per tensor.
+//! numerics-1. Weights: symmetric int8 per output row, q = round(w * 127 / max|w|) (exact f64
+//! basic operations, so identical everywhere), scale fx24(max|w| / 127). RMSNorm gammas:
+//! round(g * 2^12). V: static per-(layer, kv head, channel) scales from the calibration amax.
 
 use crate::config::ModelConfig;
 use crate::detmath::round_ha;
@@ -37,7 +37,12 @@ impl QMat {
 
 pub struct QGamma {
     pub g: Vec<i32>,
-    pub s: Dy,
+}
+
+/// Static V scales of one layer, per [kv][channel]: s = fx24(amax / qmax), inv = 2^-16 / s.
+pub struct VScales {
+    pub s: Vec<Dy>,
+    pub inv: Vec<Dy>,
 }
 
 pub struct QLayer {
@@ -49,19 +54,30 @@ pub struct QLayer {
     /// rows: gate (mlp), up (mlp)
     pub wgu: QMat,
     pub wd: QMat,
+    pub v8: VScales,
+    pub v16: VScales,
 }
 
 pub struct QModel {
     pub cfg: ModelConfig,
     /// embedding rows (also the tied head): scale = per-row Dy
     pub emb: QMat,
-    /// head scales = emb scales * log2(e) (logits come out in log2 units)
+    /// head scales (= embedding row scales; logits in natural-log units, Q.16)
     pub head_s: Vec<Dy>,
     pub layers: Vec<QLayer>,
     pub gf: QGamma,
     pub tables: Tables,
     pub consts: ints::RowConsts,
-    pub att_c: Dy,
+}
+
+/// Calibrated max|v| per [layer][kv][channel] (study/calib_v.pt: float model, 4094 tokens of
+/// enwik8 from offset 20,000,000), shipped as model data.
+const V_AMAX: &[u8] = include_bytes!("../../../data/smollm2-135m.v_amax.f64");
+
+fn v_scales(amax: &[f64], qmax: f64) -> VScales {
+    let s: Vec<Dy> = amax.iter().map(|&a| ints::fx24(a / qmax)).collect();
+    let inv = s.iter().map(|d| Dy::from_f64(1.0 / (d.to_f64() * 65536.0))).collect();
+    VScales { s, inv }
 }
 
 fn quant_rows(rows: &[&Tensor]) -> QMat {
@@ -82,16 +98,16 @@ fn quant_rows(rows: &[&Tensor]) -> QMat {
                 let v = round_ha(x as f64 * 127.0 / amax);
                 q.push(v.clamp(-127.0, 127.0) as i8);
             }
-            s.push(Dy::from_f64(amax / 127.0));
+            s.push(ints::fx24(amax / 127.0));
         }
     }
     QMat { n, k, q, s }
 }
 
 fn quant_gamma(t: &Tensor) -> QGamma {
-    let amax = t.data.iter().fold(0.0f64, |a, &x| a.max((x as f64).abs()));
-    let g = t.data.iter().map(|&x| round_ha(x as f64 * 32767.0 / amax) as i32).collect();
-    QGamma { g, s: Dy::from_f64(amax / 32767.0) }
+    let g: Vec<i32> = t.data.iter().map(|&x| (x as f64 * 4096.0 + 0.5).floor() as i32).collect();
+    assert!(g.iter().all(|x| x.unsigned_abs() < 32768), "gamma out of Q.12 int16 range");
+    QGamma { g }
 }
 
 impl QModel {
@@ -100,8 +116,10 @@ impl QModel {
         let w: HashMap<String, Tensor> = safetensors::load(&dir.join("model.safetensors"))?;
         let get = |n: &str| w.get(n).with_context(|| format!("missing tensor {n}"));
         let emb = quant_rows(&[get("model.embed_tokens.weight")?]);
-        let l2e = ints::log2e();
-        let head_s = emb.s.iter().map(|s| s.mul(l2e)).collect();
+        let head_s = emb.s.clone();
+        let vam: Vec<f64> = V_AMAX.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().unwrap())).collect();
+        let per = cfg.n_kv * cfg.head_dim;
+        assert_eq!(vam.len(), cfg.n_layers * per, "V calibration size");
         let mut layers = Vec::new();
         for l in 0..cfg.n_layers {
             let p = format!("model.layers.{l}.");
@@ -113,17 +131,14 @@ impl QModel {
                 g2: quant_gamma(t("post_attention_layernorm.weight")?),
                 wgu: quant_rows(&[t("mlp.gate_proj.weight")?, t("mlp.up_proj.weight")?]),
                 wd: quant_rows(&[t("mlp.down_proj.weight")?]),
+                v8: v_scales(&vam[l * per..(l + 1) * per], 127.0),
+                v16: v_scales(&vam[l * per..(l + 1) * per], 32767.0),
             });
         }
         let gf = quant_gamma(get("model.norm.weight")?);
         let tables = Tables::new(cfg.rope_theta, cfg.head_dim, rope_max_pos);
-        let consts = ints::RowConsts {
-            inv127: ints::inv127(),
-            inv32767: ints::inv32767(),
-            inv_hidden: ints::inv_hidden(cfg.hidden),
-            eps: Dy::from_f64(cfg.rms_eps),
-        };
-        Ok(QModel { cfg, emb, head_s, layers, gf, tables, consts, att_c: ints::att_c() })
+        let consts = ints::RowConsts { inv127: ints::inv127(), inv32767: ints::inv32767() };
+        Ok(QModel { cfg, emb, head_s, layers, gf, tables, consts })
     }
 
     /// Hash of every integer the model uses (weights, scales, gammas, tables, constants).
@@ -140,8 +155,6 @@ impl QModel {
             for x in &g.g {
                 b.extend_from_slice(&x.to_le_bytes());
             }
-            b.extend_from_slice(&g.s.m.to_le_bytes());
-            b.extend_from_slice(&g.s.e.to_le_bytes());
         };
         put_mat(&mut b, &self.emb);
         for l in &self.layers {
@@ -151,9 +164,13 @@ impl QModel {
             put_g(&mut b, &l.g2);
             put_mat(&mut b, &l.wgu);
             put_mat(&mut b, &l.wd);
+            for d in l.v8.s.iter().chain(&l.v8.inv).chain(&l.v16.s).chain(&l.v16.inv) {
+                b.extend_from_slice(&d.m.to_le_bytes());
+                b.extend_from_slice(&d.e.to_le_bytes());
+            }
         }
         put_g(&mut b, &self.gf);
-        for d in [self.consts.inv127, self.consts.inv32767, self.consts.inv_hidden, self.consts.eps, self.att_c] {
+        for d in [self.consts.inv127, self.consts.inv32767] {
             b.extend_from_slice(&d.m.to_le_bytes());
             b.extend_from_slice(&d.e.to_le_bytes());
         }

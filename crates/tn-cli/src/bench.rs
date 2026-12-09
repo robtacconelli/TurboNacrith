@@ -22,6 +22,9 @@ pub enum BenchCmd {
         /// attention sinks kept when the window slides
         #[arg(long, default_value_t = 4)]
         sinks: usize,
+        /// numerics-1 attention variant: int16 Q/K/V + 15-bit P (default: int8 + 16-bit P)
+        #[arg(long)]
+        att16: bool,
         /// read the full log-prob rows back to the host
         #[arg(long)]
         readback: bool,
@@ -44,6 +47,9 @@ pub enum BenchCmd {
         /// attention sinks kept when the window slides
         #[arg(long, default_value_t = 4)]
         sinks: usize,
+        /// numerics-1 attention variant: int16 Q/K/V + 15-bit P (default: int8 + 16-bit P)
+        #[arg(long)]
+        att16: bool,
         /// read the log-prob rows back each step (a real decoder needs them)
         #[arg(long, action = clap::ArgAction::Set, default_value_t = true)]
         readback: bool,
@@ -52,13 +58,13 @@ pub enum BenchCmd {
 
 pub fn run(model: &Path, cmd: BenchCmd) -> Result<()> {
     match cmd {
-        BenchCmd::Prefill { file, backend, batch, n, window, sinks, readback } => {
+        BenchCmd::Prefill { file, backend, batch, n, window, sinks, att16, readback } => {
             let ids = crate::tokenize(model, &file)?;
             let mut rows = crate::rows_for(&ids, 0);
             rows.truncate(n);
             let m = crate::load_model(model, 65536)?;
             let voc = m.cfg.vocab;
-            let mut be = crate::make_backend(&backend, m.clone(), BackendOpts { window, sinks, max_batch: batch, max_seqs: 1 })?;
+            let mut be = crate::make_backend(&backend, m.clone(), BackendOpts { window, sinks, att16, max_batch: batch, max_seqs: 1 })?;
             let mut buf = if readback { vec![0i32; batch * voc] } else { Vec::new() };
             // warm-up (pipeline compilation, allocation)
             be.forward(&rows[..batch.min(rows.len())], None)?;
@@ -76,13 +82,13 @@ pub fn run(model: &Path, cmd: BenchCmd) -> Result<()> {
                 rows.len() as f64 / dt
             );
         }
-        BenchCmd::Decode { file, backend, seqs, context, steps, window, sinks, readback } => {
+        BenchCmd::Decode { file, backend, seqs, context, steps, window, sinks, att16, readback } => {
             let ids = crate::tokenize(model, &file)?;
             let m = crate::load_model(model, 65536)?;
             let voc = m.cfg.vocab;
             for ns in seqs.split(',').map(|s| s.parse::<usize>().unwrap()) {
                 let pre = 256usize;
-                let mut be = crate::make_backend(&backend, m.clone(), BackendOpts { window, sinks, max_batch: pre.max(ns), max_seqs: ns })?;
+                let mut be = crate::make_backend(&backend, m.clone(), BackendOpts { window, sinks, att16, max_batch: pre.max(ns), max_seqs: ns })?;
                 // prefill each sequence with a different slice of the text
                 for s in 0..ns {
                     let off = s * 997 % (ids.len() - context - steps - 1);

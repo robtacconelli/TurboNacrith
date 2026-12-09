@@ -1,4 +1,4 @@
-// silu(gate) * up + per-row int8 quantization. Mirrors ints::swiglu_quant.
+// H = silu(gate) * up (i64, Q.32) + int16 quantization. Mirrors ints::swiglu_quant.
 @group(0) @binding(2) var<storage, read> y: array<i32>;      // [n][2*MLP]: gate | up (Q16)
 @group(0) @binding(3) var<storage, read> silu_lut: array<i32>;
 @group(0) @binding(4) var<storage, read_write> xh: array<u32>;
@@ -18,64 +18,45 @@ fn silu_q16(g: i32) -> i32 {
     let fr = bitcast<i32>(u & 1023u);
     let a = silu_lut[idx];
     let b = silu_lut[idx + 1u];
-    return a + (((b - a) * fr) >> 10u);
+    return a + (((b - a) * fr + 512) >> 10u);
 }
 
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let r = wid.x;
     if (r >= call.n) { return; }
-    var sv: array<i32, 4 * GPT>;
-    var uv: array<i32, 4 * GPT>;
-    var amax_s = 0u;
-    var amax_u = 0u;
+    var hm: array<vec2<u32>, 4 * GPT>;
+    var hn: array<bool, 4 * GPT>;
+    var amax = vec2<u32>(0u, 0u);
     for (var i = 0u; i < GPT; i++) {
         let g = lid + 64u * i;
         for (var b = 0u; b < 4u; b++) {
-            var s = 0;
-            var u = 0;
+            var m = vec2<u32>(0u, 0u);
+            var ng = false;
             if (g < NG) {
-                s = silu_q16(y[r * 2u * L + 4u * g + b]);
-                u = y[r * 2u * L + L + 4u * g + b];
+                let s = silu_q16(y[r * 2u * L + 4u * g + b]);
+                let u = y[r * 2u * L + L + 4u * g + b];
+                m = mul_wide(uabs(s), uabs(u));
+                ng = (s < 0) != (u < 0);
             }
-            sv[4u * i + b] = s;
-            uv[4u * i + b] = u;
-            amax_s = max(amax_s, uabs(s));
-            amax_u = max(amax_u, uabs(u));
+            hm[4u * i + b] = m;
+            hn[4u * i + b] = ng;
+            amax = max64(amax, m);
         }
     }
-    amax_s = wg_max_u(lid, amax_s);
-    amax_u = wg_max_u(lid, amax_u);
-    let ks = sat_sub_u32(bitlen32(amax_s), 15u);
-    let ku = sat_sub_u32(bitlen32(amax_u), 15u);
-    var amax = 0u;
-    for (var i = 0u; i < 4u * GPT; i++) {
-        let t = srs32(sv[i], ks) * srs32(uv[i], ku);
-        sv[i] = t;
-        amax = max(amax, uabs(t));
-    }
-    amax = wg_max_u(lid, amax);
-    if (amax == 0u) {
-        for (var i = 0u; i < GPT; i++) {
-            let g = lid + 64u * i;
-            if (g < NG) { xh[r * NG + g] = 0u; xl[r * NG + g] = 0x80808080u; }
-        }
-        if (lid == 0u) { xs[r] = dy_pack(dy_zero()); }
-        return;
-    }
-    let k = sat_sub_u32(bitlen32(amax), 16u);
-    let am = rsr32(amax, k);
+    amax = wg_max_64(lid, amax);
+    let k = sat_sub_u32(bitlen64(amax), 16u);
+    let am = rsr64(amax, k).x;
     for (var i = 0u; i < GPT; i++) {
         let g = lid + 64u * i;
         if (g < NG) {
-            let q0 = quant16(sv[4u * i], k, am);
-            let q1 = quant16(sv[4u * i + 1u], k, am);
-            let q2 = quant16(sv[4u * i + 2u], k, am);
-            let q3 = quant16(sv[4u * i + 3u], k, am);
+            let q0 = quant16_64(hm[4u * i], hn[4u * i], k, am);
+            let q1 = quant16_64(hm[4u * i + 1u], hn[4u * i + 1u], k, am);
+            let q2 = quant16_64(hm[4u * i + 2u], hn[4u * i + 2u], k, am);
+            let q3 = quant16_64(hm[4u * i + 3u], hn[4u * i + 3u], k, am);
             xh[r * NG + g] = pack_hi(q0, q1, q2, q3);
             xl[r * NG + g] = pack_lo(q0, q1, q2, q3);
         }
     }
-    let base = dy_shl(dy_from_u32(1u), bitcast<i32>(ks + ku) - 2 * FX);
-    if (lid == 0u) { xs[r] = dy_pack(quant_scale16(base, amax)); }
+    if (lid == 0u) { xs[r] = dy_pack(row_scale(dy_shl(dy_from_u32(1u), -2 * FX), am, k, INV32767)); }
 }

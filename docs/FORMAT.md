@@ -43,7 +43,7 @@ Header sections of draft v0:
 | tag | name | crit | payload |
 | --- | --- | --- | --- |
 | 0x0001 | FORMAT_VERSION | yes | varint version (0 = draft) |
-| 0x0002 | NUMERICS | yes | string id of the integer arithmetic spec, e.g. `prov-0.1`, later `int-1` |
+| 0x0002 | NUMERICS | yes | string id of the integer arithmetic spec, e.g. `numerics-1-draft`, later `numerics-1` |
 | 0x0003 | MODEL | yes | string HF repo, string exact revision (commit hash), 32 bytes SHA-256 of `model.safetensors` |
 | 0x0004 | TOKENIZER | yes | 32 bytes SHA-256 of `tokenizer.json` |
 | 0x0010 | STREAMS | yes | varint stream count, varint block size in bytes of original |
@@ -100,7 +100,7 @@ headers (payload lengths are known from the header).
 4. **Models stay available**: every model referenced by a released version is pinned by repo, revision and SHA-256, and
    mirrored in our own Hugging Face repository so decoding never depends on a third party keeping a revision online.
    The downloader verifies the SHA-256 before use.
-5. Draft files (format version 0, numerics `prov-*`) are exempt and may become unreadable.
+5. Draft files (format version 0, numerics `prov-*` or `*-draft`) are exempt and may become unreadable.
 
 ## 5. Open points (to settle before v1)
 

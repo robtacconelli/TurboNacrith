@@ -1,4 +1,5 @@
-//! Lookup tables of the provisional scheme, generated deterministically.
+//! Lookup tables of numerics-1, generated deterministically (own f64 exp/ln/sincos from basic
+//! IEEE operations, no libm), so every platform builds the same integers. `hash()` pins them.
 use crate::detmath::{exp, ln, round_ha, sincos};
 
 pub struct Tables {
@@ -10,7 +11,7 @@ pub struct Tables {
     pub log2: Vec<i32>,
     /// round(2^16 * silu(-16 + i/64)), i in 0..=2048
     pub silu: Vec<i32>,
-    /// RoPE: [pos][32] interleaved (cos, sin), round(2^15 * .)
+    /// RoPE: [pos][32] interleaved (cos, sin), round(2^14 * .)
     pub rope: Vec<i32>,
     pub rope_max_pos: usize,
 }
@@ -35,8 +36,8 @@ impl Tables {
         for p in 0..rope_max_pos {
             for &f in &inv_freq {
                 let (s, c) = sincos(p as f64 * f);
-                rope.push(round_ha(32768.0 * c) as i32);
-                rope.push(round_ha(32768.0 * s) as i32);
+                rope.push(round_ha(16384.0 * c) as i32);
+                rope.push(round_ha(16384.0 * s) as i32);
             }
         }
         Tables { att_exp2, voc_exp2, log2, silu, rope, rope_max_pos }

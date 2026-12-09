@@ -1,6 +1,8 @@
 //! Integer numerics primitives: the bit-exact definition shared by all backends.
 //!
-//! Rules (see docs/DESIGN.md, docs/PROVISIONAL_NUMERICS.md):
+//! This file is the normative definition of numerics-1 (docs/NUMERICS.md + the pinned
+//! operation order documented in docs/NUMERICS_PINNED.md).
+//! Rules:
 //! - only integer operations; every rounding is spelled out;
 //! - `u64` is used here for clarity; the WGSL mirror emulates it with `vec2<u32>`;
 //! - every function must give the same bits as its WGSL twin for *all* inputs
@@ -168,8 +170,22 @@ impl Dy {
     }
 }
 
-/// round(sign * mag * d * 2^f), half away from zero, saturated to +-(2^31-1).
-/// mag <= 2^31.
+/// Round |v| / 2^k where v = (neg ? -x : x), so that the signed result is rounded half up
+/// (toward +inf): half up on the magnitude for v >= 0, half down for v < 0.
+#[inline(always)]
+pub fn rnd_mag(x: u64, k: u32, neg: bool) -> u64 {
+    if k == 0 {
+        return x;
+    }
+    if k >= 65 {
+        return 0;
+    }
+    let (q, rem) = if k == 64 { (0, x) } else { (x >> k, x & ((1u64 << k) - 1)) };
+    let half = 1u64 << (k - 1);
+    q + (if neg { rem > half } else { rem >= half }) as u64
+}
+
+/// rnd(sign * mag * d * 2^f) (round half up), saturated to +-(2^31-1). mag <= 2^31.
 #[inline(always)]
 pub fn apply_mag(neg: bool, mag: u32, d: Dy, f: i32) -> i32 {
     if mag == 0 || d.m == 0 {
@@ -181,19 +197,20 @@ pub fn apply_mag(neg: bool, mag: u32, d: Dy, f: i32) -> i32 {
         let l = (-s) as u32;
         if l >= 32 || (p >> (63 - l)) != 0 { I32_SAT as u64 } else { p << l }
     } else {
-        rsr64(p, s as u32)
+        rnd_mag(p, s as u32, neg)
     };
     let r = r.min(I32_SAT as u64) as i32;
     if neg { -r } else { r }
 }
 
-/// round(acc * d * 2^f) for an i32 accumulator.
+/// rnd(acc * d * 2^f) for an i32 accumulator.
 #[inline(always)]
 pub fn apply(acc: i32, d: Dy, f: i32) -> i32 {
     apply_mag(acc < 0, acc.unsigned_abs(), d, f)
 }
 
-/// Same for an exact 64-bit accumulator: first rounded to < 2^31 (+1) of magnitude.
+/// Same for an exact 64-bit accumulator. Pinned order: if |acc| >= 2^31 it is first rounded
+/// (same signed half-up rule) to 31 bits by a shift `sh`, which is moved into the exponent.
 #[inline(always)]
 pub fn apply64(acc: i64, d: Dy, f: i32) -> i32 {
     let neg = acc < 0;
@@ -202,106 +219,229 @@ pub fn apply64(acc: i64, d: Dy, f: i32) -> i32 {
         return apply_mag(neg, mag as u32, d, f);
     }
     let sh = 33 - mag.leading_zeros(); // mag >> sh < 2^31
-    let m32 = rsr64(mag, sh) as u32; // <= 2^31
+    let m32 = rnd_mag(mag, sh, neg) as u32; // <= 2^31
     apply_mag(neg, m32, d.shl(sh as i32), f)
 }
 
 // ---------------------------------------------------------------------------
-// Constants of the provisional scheme (docs/PROVISIONAL_NUMERICS.md)
+// numerics-1 constants (docs/NUMERICS.md)
 // ---------------------------------------------------------------------------
 
-/// Residual stream fixed point: value = R / 2^FR.
-pub const FR: i32 = 14;
-/// q/k/v, gate/up and attention outputs: value = x / 2^16.
+/// Residual stream grid: X / 2^12 (R).
+pub const FR: i32 = 12;
+/// Linear outputs q/k/v/gate/up and attention output: Q.16 (F).
 pub const FX: i32 = 16;
-/// Attention scores in log2 units, Q10.
-pub const FS: i32 = 10;
-/// Logits and log-probs: log2 units, Q16.
+/// Attention scores Q.12 (Z), natural-log units.
+pub const FS: i32 = 12;
+/// Logits Q.16, natural-log units.
 pub const FL: i32 = 16;
+/// RMSNorm gamma grid Q.12 (G).
+pub const FG: i32 = 12;
+/// RoPE table grid Q.14.
+pub const FROPE: u32 = 14;
+/// Residual clamp after every add.
+pub const RES_LIM: i64 = 1 << 27;
+/// round(1e-5 * 2^(2R))
+pub const EPS_INT: u64 = 168;
+/// round(log2(e) * 2^16)
+pub const L2E_Q16: u64 = 94548;
+/// CDF total 2^24 (min count 1)
+pub const CDF_TOTAL: u64 = 1 << 24;
 
-pub fn inv127() -> Dy { Dy::from_f64(1.0 / 127.0) }
-pub fn inv32767() -> Dy { Dy::from_f64(1.0 / 32767.0) }
-pub fn log2e() -> Dy { Dy::from_f64(std::f64::consts::LOG2_E) }
-/// log2(e) / sqrt(head_dim) for head_dim 64.
-pub fn att_c() -> Dy { Dy::from_f64(std::f64::consts::LOG2_E / 8.0) }
-pub fn inv_hidden(h: usize) -> Dy { Dy::from_f64(1.0 / h as f64) }
+/// Round a positive f64 to a 24-bit mantissa (half up), returned as a Dy. Load time only.
+pub fn fx24(v: f64) -> Dy {
+    if v == 0.0 {
+        return Dy::ZERO;
+    }
+    let d = Dy::from_f64(v); // exact top 32 bits (truncated) ...
+    // ... but rounding must use the exact value: redo from the f64 bits.
+    let b = v.to_bits();
+    let ex = ((b >> 52) & 0x7ff) as i32;
+    assert!(ex != 0, "subnormal scale");
+    let mant = (b & ((1 << 52) - 1)) | (1 << 52); // 53 bits
+    let m24 = (mant + (1 << 28)) >> 29; // 24 bits, may become 2^24
+    let (m24, e) = if m24 == 1 << 24 { (1 << 23, ex - 1075 + 30) } else { (m24, ex - 1075 + 29) };
+    let r = Dy { m: (m24 as u32) << 8, e: e - 8 };
+    debug_assert!((r.to_f64() / d.to_f64() - 1.0).abs() < 1e-6);
+    r
+}
 
-// ---------------------------------------------------------------------------
-// Row operations (the provisional element-wise scheme)
-// ---------------------------------------------------------------------------
+pub fn inv127() -> Dy {
+    Dy::from_f64(1.0 / 127.0)
+}
+pub fn inv32767() -> Dy {
+    Dy::from_f64(1.0 / 32767.0)
+}
 
-/// Symmetric per-row int8 quantization of i32 values whose unit is `base`.
-/// Returns the scale of one int8 step.
-pub fn row_quant(t: &[i32], base: Dy, inv127: Dy, out: &mut [i8]) -> Dy {
+/// Residual add with the clamp to +-2^27.
+#[inline(always)]
+pub fn res_add(a: i32, b: i32) -> i32 {
+    (a as i64 + b as i64).clamp(-RES_LIM, RES_LIM) as i32
+}
+
+#[inline(always)]
+pub fn bitlen64(x: u64) -> u32 {
+    64 - x.leading_zeros()
+}
+
+/// Exact floor(sqrt(x)).
+pub fn isqrt64(x: u64) -> u32 {
+    let mut r: u64 = 0;
+    let mut rem = x;
+    let mut bit: u64 = 1 << 62;
+    while bit > x {
+        bit >>= 2;
+    }
+    while bit != 0 {
+        if rem >= r + bit {
+            rem -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    r as u32
+}
+
+/// Quantization of one element: sign * floor((qmax2 * a + am - [neg]) / (2 am)), i.e.
+/// rnd(v * qmax / am) rounded half up, with a = |v| and am already reduced by the row shift.
+#[inline(always)]
+pub fn qdiv(a: u32, am: u32, qmax2: u32, neg: bool) -> i32 {
+    let q = ((qmax2 as u64 * a as u64 + am as u64 - neg as u64) / (2 * am as u64)) as i32;
+    if neg { -q } else { q }
+}
+
+/// Row quantization parameters: (am, k) with am = rsr(amax, k) < 2^bits (+1).
+#[inline(always)]
+pub fn row_shift(amax: u64, bits: u32) -> (u32, u32) {
+    let k = bitlen64(amax).saturating_sub(bits);
+    (rsr64(amax, k) as u32, k)
+}
+
+/// Scale of a quantized row: base * am * 2^k * inv (Dy ops in this order).
+#[inline(always)]
+pub fn row_scale(base: Dy, am: u32, k: u32, inv: Dy) -> Dy {
+    if am == 0 {
+        return Dy::ZERO;
+    }
+    base.mul(Dy::from_u32(am)).shl(k as i32).mul(inv)
+}
+
+/// Symmetric dynamic int16 quantization of an i64 row (values reduced to 16 bits first).
+/// Returns (am, k); am == 0 for an all-zero row.
+pub fn quant16(t: &[i64], out: &mut [i16]) -> (u32, u32) {
     let amax = t.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
     if amax == 0 {
         out.iter_mut().for_each(|o| *o = 0);
-        return Dy::ZERO;
+        return (0, 0);
     }
-    let k = bitlen32(amax).saturating_sub(24);
-    let am = rsr32(amax, k);
+    let (am, k) = row_shift(amax, 16);
     for (o, &x) in out.iter_mut().zip(t) {
-        let a = rsr32(x.unsigned_abs(), k);
-        let q = ((254 * a + am) / (2 * am)) as i32;
-        *o = (if x < 0 { -q } else { q }) as i8;
+        *o = qdiv(rsr64(x.unsigned_abs(), k) as u32, am, 65534, x < 0) as i16;
     }
-    base.mul(Dy::from_u32(am)).shl(k as i32).mul(inv127)
+    (am, k)
 }
 
-/// Symmetric per-row int16 quantization (GEMM activations, W8A16):
-/// q = round(32767 * a / am) with a, am = |t|, max|t| rounded to <= 2^16 first.
-pub fn row_quant16(t: &[i32], base: Dy, inv32767: Dy, out: &mut [i16]) -> Dy {
-    let amax = t.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
+/// Symmetric dynamic int8 quantization of an i32 row (values reduced to 24 bits first).
+pub fn quant8(t: &[i32], out: &mut [i8]) -> (u32, u32) {
+    let amax = t.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0) as u64;
     if amax == 0 {
         out.iter_mut().for_each(|o| *o = 0);
-        return Dy::ZERO;
+        return (0, 0);
     }
-    let k = bitlen32(amax).saturating_sub(16);
-    let am = rsr32(amax, k);
+    let (am, k) = row_shift(amax, 24);
     for (o, &x) in out.iter_mut().zip(t) {
-        let a = rsr32(x.unsigned_abs(), k);
-        let q = ((65534 * a + am) / (2 * am)) as i32;
-        *o = (if x < 0 { -q } else { q }) as i16;
+        *o = qdiv(rsr64(x.unsigned_abs() as u64, k) as u32, am, 254, x < 0) as i8;
     }
-    base.mul(Dy::from_u32(am)).shl(k as i32).mul(inv32767)
+    (am, k)
 }
 
-/// Shift so that max |x| <= 2^bits; returns the shift.
-#[inline]
-pub fn fit_shift(amax: u32, bits: u32) -> u32 {
-    bitlen32(amax).saturating_sub(bits)
+/// Same as `quant16` for an i32 row (used for 16-bit attention Q/K).
+pub fn quant16_i32(t: &[i32], out: &mut [i16]) -> (u32, u32) {
+    let w: Vec<i64> = t.iter().map(|&x| x as i64).collect();
+    quant16(&w, out)
 }
 
 pub struct RowConsts {
     pub inv127: Dy,
     pub inv32767: Dy,
-    pub inv_hidden: Dy,
-    pub eps: Dy,
 }
 
-/// RMSNorm (with integer gamma) followed by per-row int8 quantization.
-/// `r`: residual (unit 2^-FR); `g`: gamma ints (|g| < 2^15) with scale `sg`.
-/// The 1/rms factor only enters the returned scale.
-pub fn rmsnorm_quant(r: &[i32], g: &[i32], sg: Dy, c: &RowConsts, tmp: &mut [i32], out: &mut [i16]) -> Dy {
-    let amax = r.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
-    if amax == 0 {
-        out.iter_mut().for_each(|o| *o = 0);
-        return Dy::ZERO;
-    }
-    let k1 = fit_shift(amax, 15);
+/// RMSNorm folded into the int16 quantization of the next linear input.
+/// x: residual (Q.12), g: gamma (Q.12). Returns the token scale.
+/// ss = sum x^2 (u64), rms = isqrt(ss / n + 168), Y = x * g (i64), q = quant16(Y),
+/// scale = recip(rms) * 2^-12 * am * 2^k * inv32767.
+pub fn rmsnorm_quant(x: &[i32], g: &[i32], c: &RowConsts, tmp: &mut [i64], out: &mut [i16]) -> Dy {
     let mut ss: u64 = 0;
-    for i in 0..r.len() {
-        let a = srs32(r[i], k1);
-        ss += (a as i64 * a as i64) as u64;
-        tmp[i] = a * g[i];
+    for i in 0..x.len() {
+        ss += (x[i] as i64 * x[i] as i64) as u64;
+        tmp[i] = x[i] as i64 * g[i] as i64;
     }
-    // mean square = ss * 2^(2 k1 - 2 FR) / hidden ; + eps
-    let ms = Dy::from_u64(ss).mul(c.inv_hidden).shl(2 * k1 as i32 - 2 * FR).add(c.eps);
-    let base = sg.mul(ms.rsqrt()).shl(k1 as i32 - FR);
-    row_quant16(tmp, base, c.inv32767, out)
+    let rms = isqrt64(ss / x.len() as u64 + EPS_INT);
+    let (am, k) = quant16(tmp, out);
+    row_scale(Dy::from_u32(rms).recip().shl(-FG), am, k, c.inv32767)
 }
 
-/// SiLU from the LUT (input/output Q16, LUT step 2^-6 on [-16, 16]).
+/// RoPE on the Q.16 grid with a Q.14 (cos, sin) row: rnd_shift(a*c -+ b*s, 14), saturated.
+#[inline(always)]
+pub fn rope_pair(a: i32, b: i32, c: i32, s: i32) -> (i32, i32) {
+    let h = 1i64 << (FROPE - 1);
+    let sat = |v: i64| v.clamp(-(I32_SAT as i64), I32_SAT as i64) as i32;
+    let r0 = (a as i64 * c as i64 - b as i64 * s as i64 + h) >> FROPE;
+    let r1 = (b as i64 * c as i64 + a as i64 * s as i64 + h) >> FROPE;
+    (sat(r0), sat(r1))
+}
+
+pub fn rope64(x: &[i32], cs: &[i32], t: &mut [i32; 64]) {
+    for i in 0..32 {
+        let (r0, r1) = rope_pair(x[i], x[i + 32], cs[2 * i], cs[2 * i + 1]);
+        t[i] = r0;
+        t[i + 32] = r1;
+    }
+}
+
+/// Attention Q or K head vector (Q.16): RoPE then int8 quantization. Returns the scale.
+pub fn head_quant8(x: &[i32], cs: &[i32], inv127: Dy, out: &mut [i8]) -> Dy {
+    let mut t = [0i32; 64];
+    rope64(x, cs, &mut t);
+    let (am, k) = quant8(&t, out);
+    row_scale(Dy::from_u32(1).shl(-FX), am, k, inv127)
+}
+
+/// 16-bit attention variant: RoPE then int16 quantization.
+pub fn head_quant16(x: &[i32], cs: &[i32], inv32767: Dy, out: &mut [i16]) -> Dy {
+    let mut t = [0i32; 64];
+    rope64(x, cs, &mut t);
+    let (am, k) = quant16_i32(&t, out);
+    row_scale(Dy::from_u32(1).shl(-FX), am, k, inv32767)
+}
+
+/// V with a static per-channel scale: clamp(rnd(x * inv), -qmax, qmax).
+#[inline(always)]
+pub fn v_quant(x: i32, inv: Dy, qmax: i32) -> i32 {
+    apply(x, inv, 0).clamp(-qmax, qmax)
+}
+
+/// Unnormalized attention weight from d = max(S) - S (Q.12 natural-log units):
+/// t = d * L2E >> 18 (units 2^-10 of log2), e = LUT[t & 1023] >> (t >> 10); 0 for d >= 2^24.
+#[inline(always)]
+pub fn att_weight(d: u32, lut: &[u32]) -> u32 {
+    if d >= 1 << 24 {
+        return 0;
+    }
+    let t = ((d as u64 * L2E_Q16) >> 18) as u32;
+    let ip = t >> 10;
+    if ip >= 17 { 0 } else { lut[(t & 1023) as usize] >> ip }
+}
+
+/// Attention probability with `pb` bits: floor((e * 2^pb + floor(sum / 2)) / sum).
+#[inline(always)]
+pub fn att_prob(e: u32, sum: u32, pb: u32) -> u32 {
+    ((((e as u64) << pb) + (sum / 2) as u64) / sum as u64) as u32
+}
+
+/// SiLU from the LUT (Q.16 in and out, step 1/64 on [-16, 16], linear interpolation).
 #[inline]
 pub fn silu_q16(g: i32, lut: &[i32]) -> i32 {
     const LIM: i32 = 16 << 16;
@@ -316,110 +456,87 @@ pub fn silu_q16(g: i32, lut: &[i32]) -> i32 {
     let fr = (u & 1023) as i32;
     let a = lut[idx];
     let b = lut[idx + 1];
-    a + (((b - a) * fr) >> 10)
+    a + (((b - a) * fr + 512) >> 10)
 }
 
-/// silu(gate) * up, then per-row int8 quantization. gate/up are Q16.
-pub fn swiglu_quant(gate: &[i32], up: &[i32], lut: &[i32], inv32767: Dy, tmp: &mut [i32], out: &mut [i16]) -> Dy {
-    let mut amax_s = 0u32;
-    let mut amax_u = 0u32;
+/// H = silu(gate) * up (i64, Q.32), then int16 quantization; returns the token scale.
+pub fn swiglu_quant(gate: &[i32], up: &[i32], lut: &[i32], inv32767: Dy, tmp: &mut [i64], out: &mut [i16]) -> Dy {
     for i in 0..gate.len() {
-        let s = silu_q16(gate[i], lut);
-        tmp[i] = s;
-        amax_s = amax_s.max(s.unsigned_abs());
-        amax_u = amax_u.max(up[i].unsigned_abs());
+        tmp[i] = silu_q16(gate[i], lut) as i64 * up[i] as i64;
     }
-    let ks = fit_shift(amax_s, 15);
-    let ku = fit_shift(amax_u, 15);
-    for i in 0..gate.len() {
-        tmp[i] = srs32(tmp[i], ks) * srs32(up[i], ku);
-    }
-    let base = Dy::from_u32(1).shl(ks as i32 + ku as i32 - 2 * FX);
-    row_quant16(tmp, base, inv32767, out)
+    let (am, k) = quant16(tmp, out);
+    row_scale(Dy::from_u32(1).shl(-2 * FX), am, k, inv32767)
 }
 
-/// One 64-wide head vector (Q16): optional RoPE with a Q15 (cos, sin) row, then int8 quant.
-pub fn head_quant(x: &[i32], rope: Option<&[i32]>, inv127: Dy, out: &mut [i8]) -> Dy {
-    let amax = x.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
-    let mut t = [0i32; 64];
-    match rope {
-        None => {
-            t.copy_from_slice(x);
-            row_quant(&t, Dy::from_u32(1).shl(-FX), inv127, out)
-        }
-        Some(cs) => {
-            let k = fit_shift(amax, 15);
-            let mut a = [0i32; 64];
-            for i in 0..64 {
-                a[i] = srs32(x[i], k);
-            }
-            for i in 0..32 {
-                let (c, s) = (cs[2 * i], cs[2 * i + 1]);
-                t[i] = a[i] * c - a[i + 32] * s;
-                t[i + 32] = a[i + 32] * c + a[i] * s;
-            }
-            row_quant(&t, Dy::from_u32(1).shl(k as i32 - FX - 15), inv127, out)
+/// Attention output (Q.16) quantized to int16 for o_proj; returns the token scale.
+pub fn att_out_quant(t: &[i32], inv32767: Dy, out: &mut [i16]) -> Dy {
+    let w: Vec<i64> = t.iter().map(|&x| x as i64).collect();
+    let (am, k) = quant16(&w, out);
+    row_scale(Dy::from_u32(1).shl(-FX), am, k, inv32767)
+}
+
+/// Final softmax to the coded CDF: counts with total 2^24, min 1, remainder to the first argmax.
+/// l: logits Q.16 (natural-log units); lut: round(2^30 * 2^(-i/4096)).
+pub fn cdf_counts(l: &[i32], lut: &[u32], out: &mut [u32]) {
+    let mx = *l.iter().max().unwrap() as i64;
+    let mut sum: u64 = 0;
+    for (o, &x) in out.iter_mut().zip(l) {
+        let d = (mx - x as i64) as u64; // < 2^32
+        let t = (d * L2E_Q16) >> 20;
+        let ip = t >> 12;
+        let e = if ip >= 31 { 0 } else { lut[(t & 4095) as usize] >> ip };
+        *o = e;
+        sum += e as u64;
+    }
+    let free = CDF_TOTAL - l.len() as u64;
+    let mut tot: u64 = 0;
+    let mut best = 0usize;
+    for i in 0..out.len() {
+        let c = (out[i] as u64 * free / sum) as u32 + 1;
+        out[i] = c;
+        tot += c as u64;
+        if c > out[best] {
+            best = i;
         }
     }
-}
-
-/// exp2 for attention: d = (max - score) >= 0 in Q10 log2 units -> weight Q16.
-#[inline]
-pub fn att_exp2(d: u32, lut: &[u32]) -> u32 {
-    let ip = d >> 10;
-    if ip >= 32 { 0 } else { lut[(d & 1023) as usize] >> ip }
-}
-
-/// exp2 for the vocab softmax: d >= 0 in Q16 log2 units -> Q30.
-#[inline]
-pub fn voc_exp2(d: u32, lut: &[u32]) -> u32 {
-    let ip = d >> 16;
-    if ip >= 32 { 0 } else { lut[((d >> 4) & 4095) as usize] >> ip }
-}
-
-/// log2(s) - 30 in Q16 for s >= 1 (s is a sum of Q30 weights).
-pub fn log2_q16_minus30(s: u64, lut: &[i32]) -> i32 {
-    let n = 63 - s.leading_zeros(); // s >= 1
-    let m = s << (63 - n); // top bit set
-    let idx = ((m >> 51) & 4095) as usize;
-    let fr = ((m >> 35) & 0xffff) as i64;
-    let a = lut[idx] as i64;
-    let b = lut[idx + 1] as i64;
-    let l = a + (((b - a) * fr) >> 16);
-    ((n as i32 - 30) << 16) + l as i32
-}
-
-/// In-place log-softmax of Q16 log2 logits -> Q16 log2 probabilities.
-pub fn log_softmax_q16(l: &mut [i32], exp_lut: &[u32], log_lut: &[i32]) {
-    let lmax = *l.iter().max().unwrap();
-    let mut s: u64 = 0;
-    for &x in l.iter() {
-        s += voc_exp2(lmax.wrapping_sub(x) as u32, exp_lut) as u64;
-    }
-    let ls = log2_q16_minus30(s, log_lut);
-    for x in l.iter_mut() {
-        *x = x.wrapping_sub(lmax).wrapping_sub(ls);
-    }
+    out[best] += (CDF_TOTAL - tot) as u32;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn dy_basic() {
-        let a = Dy::from_f64(3.0);
-        assert!((a.to_f64() - 3.0).abs() < 1e-9);
+    fn basics() {
         let r = Dy::from_f64(4.0).rsqrt();
         assert!((r.to_f64() - 0.5).abs() < 1e-8, "{}", r.to_f64());
-        let r = Dy::from_f64(1e-5).rsqrt();
-        assert!((r.to_f64() / (1.0 / 1e-5f64.sqrt()) - 1.0).abs() < 1e-8);
         let r = Dy::from_f64(7.0).recip();
         assert!((r.to_f64() * 7.0 - 1.0).abs() < 1e-8);
-        assert_eq!(apply(-5, Dy::from_f64(0.5), 0), -3);
+        // half up for both signs
+        assert_eq!(apply(-5, Dy::from_f64(0.5), 0), -2);
         assert_eq!(apply(5, Dy::from_f64(0.5), 0), 3);
+        assert_eq!(apply(-7, Dy::from_f64(0.5), 0), -3);
         assert_eq!(apply64(-(1i64 << 40), Dy::from_f64(1.0), -20), -(1 << 20));
-        let s = Dy::from_f64(1.5).add(Dy::from_f64(0.25));
-        assert!((s.to_f64() - 1.75).abs() < 1e-9);
+        assert_eq!(isqrt64(u64::MAX), u32::MAX);
+        assert_eq!(isqrt64(168), 12);
+        for x in [0u64, 1, 2, 3, 4, 99, 1 << 40, (1 << 52) + 12345] {
+            let r = isqrt64(x) as u64;
+            assert!(r * r <= x && (r + 1) * (r + 1) > x);
+        }
+        let f = fx24(1.0 / 127.0);
+        assert!((f.to_f64() * 127.0 - 1.0).abs() < 1e-7);
+        assert_eq!(f.m & 0xff, 0);
+        assert_eq!(qdiv(1, 2, 254, false), 64); // 63.5 -> 64
+        assert_eq!(qdiv(1, 2, 254, true), -63); // -63.5 -> -63
+    }
+    #[test]
+    fn cdf() {
+        let lut: Vec<u32> = (0..4096).map(|i| (1073741824.0 * 2f64.powf(-(i as f64) / 4096.0)).round() as u32).collect();
+        let l = vec![0, 65536, -1 << 30, 65536, 12345];
+        let mut c = vec![0u32; 5];
+        cdf_counts(&l, &lut, &mut c);
+        assert_eq!(c.iter().map(|&x| x as u64).sum::<u64>(), CDF_TOTAL);
+        assert!(c.iter().all(|&x| x >= 1));
+        assert!(c[1] > c[3]); // remainder to the first argmax
     }
 }
 
@@ -429,19 +546,4 @@ mod tests {
 #[inline]
 pub fn split16(x: i16) -> (i8, i8) {
     ((x >> 8) as i8, ((x as u16 & 255) as i32 - 128) as i8)
-}
-
-/// Score accumulator of a query against an attention-sink key stored *unrotated* (int8):
-/// the key is rotated at query time to its effective position (Q15 table row `cs`) in i32,
-/// rounded to Q7 extra bits (|k'| < 2^15), then dotted with q. Result unit: qs * ks * 2^-7.
-pub fn sink_score_acc(q: &[i8], k: &[i8], cs: &[i32]) -> i32 {
-    let mut acc = 0i32;
-    for i in 0..32 {
-        let (c, s) = (cs[2 * i], cs[2 * i + 1]);
-        let (a, b) = (k[i] as i32, k[i + 32] as i32);
-        let k0 = srs32(a * c - b * s, 8);
-        let k1 = srs32(b * c + a * s, 8);
-        acc += q[i] as i32 * k0 + q[i + 32] as i32 * k1;
-    }
-    acc
 }

@@ -1,4 +1,4 @@
-// Per-row int8 quantization of the attention output (Q16). Mirrors ints::row_quant.
+// Per-row int16 quantization of the attention output (Q16). Mirrors ints::att_out_quant.
 @group(0) @binding(2) var<storage, read> src: array<i32>;
 @group(0) @binding(4) var<storage, read_write> xh: array<u32>;
 @group(0) @binding(5) var<storage, read_write> xs: array<vec2<u32>>;

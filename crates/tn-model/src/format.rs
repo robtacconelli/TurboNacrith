@@ -9,7 +9,7 @@ pub const MAGIC: &[u8; 4] = b"TNC1";
 /// Format versions this build can read (0 = draft, no compatibility promise).
 pub const SUPPORTED_FORMATS: &[u64] = &[0];
 /// Numerics versions this build implements (`crate::NUMERICS_VERSION` is the one it writes).
-pub const SUPPORTED_NUMERICS: &[&str] = &["prov-0.2"];
+pub const SUPPORTED_NUMERICS: &[&str] = &["numerics-1-draft"];
 
 pub const FLAG_CRITICAL: u8 = 1;
 
@@ -352,7 +352,7 @@ mod tests {
     fn sample() -> Header {
         Header {
             format_version: 0,
-            numerics: "prov-0.2".into(),
+            numerics: "numerics-1-draft".into(),
             model: ModelId { repo: "HuggingFaceTB/SmolLM2-135M".into(), revision: "abc123".into(), weights_sha256: [7; 32] },
             tokenizer_sha256: [9; 32],
             streams: 1,

@@ -30,7 +30,6 @@ pub struct Kernels {
     pub attention: Kernel,
     pub gemm_small: Kernel,
     pub gemm_tiled: Kernel,
-    pub logsoftmax: Kernel,
     device: wgpu::Device,
 }
 
@@ -39,7 +38,7 @@ fn dy_const(name: &str, d: Dy) -> String {
 }
 
 /// Constants and dot4 prepended to every shader.
-pub fn shader_header(m: Option<&QModel>, native_dot: bool) -> String {
+pub fn shader_header(m: Option<&QModel>, native_dot: bool, att16: bool) -> String {
     let mut s = String::new();
     if let Some(m) = m {
         let c = &m.cfg;
@@ -56,12 +55,23 @@ pub fn shader_header(m: Option<&QModel>, native_dot: bool) -> String {
             c.n_heads / c.n_kv,
             c.n_layers
         );
-        s += &dy_const("EPS", m.consts.eps);
-        s += &dy_const("INV_HIDDEN", m.consts.inv_hidden);
-        s += &dy_const("ATT_C", m.att_c);
     }
     s += &format!("const W_MAX: u32 = {}u;\n", crate::W_MAX);
     s += &format!("const FR: i32 = {};\nconst FX: i32 = {};\nconst FS: i32 = {};\nconst FL: i32 = {};\n", ints::FR, ints::FX, ints::FS, ints::FL);
+    s += &format!(
+        "const FG: i32 = {};\nconst FROPE: u32 = {}u;\nconst EPS_INT: u32 = {}u;\nconst L2E_Q16: u32 = {}u;\n",
+        ints::FG,
+        ints::FROPE,
+        ints::EPS_INT,
+        ints::L2E_Q16
+    );
+    s += &format!(
+        "const ATT16: bool = {};\nconst KW: u32 = {}u;\nconst QMAXV: i32 = {};\nconst PB: u32 = {}u;\n",
+        att16,
+        if att16 { 32 } else { 16 },
+        if att16 { 32767 } else { 127 },
+        if att16 { 15 } else { 16 }
+    );
     s += &dy_const("INV127", ints::inv127());
     s += &dy_const("INV32767", ints::inv32767());
     if native_dot {
@@ -74,7 +84,17 @@ pub fn shader_header(m: Option<&QModel>, native_dot: bool) -> String {
 
 pub fn build(gpu: &Gpu, header: &str, body: &str, label: &str, binds: &[(u32, B)]) -> Kernel {
     let src = format!("{header}\n{COMMON}\n{BINDINGS}\n{REDUCE}\n{body}");
-    let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) });
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.clone().into()) });
+    let _ = pollster::block_on(scope.pop());
+    let info = pollster::block_on(module.get_compilation_info());
+    for msg in &info.messages {
+        if msg.message_type == wgpu::CompilationMessageType::Error {
+            let line = msg.location.map(|l| l.line_number as usize).unwrap_or(0);
+            let ctx = src.lines().nth(line.saturating_sub(1)).unwrap_or("");
+            eprintln!("shader {label}: line {line}: {}\n    {ctx}", msg.message);
+        }
+    }
     let entries: Vec<wgpu::BindGroupLayoutEntry> = binds
         .iter()
         .map(|&(b, k)| wgpu::BindGroupLayoutEntry {
@@ -114,9 +134,9 @@ fn seq(kinds: &[B]) -> Vec<(u32, B)> {
 }
 
 impl Kernels {
-    pub fn new(gpu: &Gpu, m: &QModel) -> Result<Kernels> {
+    pub fn new(gpu: &Gpu, m: &QModel, att16: bool) -> Result<Kernels> {
         use B::*;
-        let h = shader_header(Some(m), gpu.native_dot);
+        let h = shader_header(Some(m), gpu.native_dot, att16);
         let gemm_b = seq(&[U, U, Ro, Ro, Ro, Ro, Rw, Ro, Ro]);
         let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let k = Kernels {
@@ -124,11 +144,10 @@ impl Kernels {
             rmsnorm: build(gpu, &h, include_str!("shaders/rmsnorm.wgsl"), "rmsnorm", &seq(&[U, U, Ro, Ro, Rw, Rw, Rw])),
             rowquant: build(gpu, &h, include_str!("shaders/rowquant.wgsl"), "rowquant", &[(0, U), (1, U), (2, Ro), (4, Rw), (5, Rw), (6, Rw)]),
             swiglu: build(gpu, &h, include_str!("shaders/swiglu.wgsl"), "swiglu", &seq(&[U, U, Ro, Ro, Rw, Rw, Rw])),
-            qkv_post: build(gpu, &h, include_str!("shaders/qkv_post.wgsl"), "qkv_post", &seq(&[U, U, Ro, Ro, Ro, Rw, Rw, Rw, Rw, Rw, Rw])),
-            attention: build(gpu, &h, include_str!("shaders/attention.wgsl"), "attention", &seq(&[U, U, Ro, Ro, Ro, Ro, Ro, Ro, Ro, Ro, Rw, Ro])),
+            qkv_post: build(gpu, &h, include_str!("shaders/qkv_post.wgsl"), "qkv_post", &seq(&[U, U, Ro, Ro, Ro, Rw, Rw, Rw, Rw, Rw, Rw, Ro])),
+            attention: build(gpu, &h, include_str!("shaders/attention.wgsl"), "attention", &seq(&[U, U, Ro, Ro, Ro, Ro, Ro, Ro, Ro, Ro, Rw, Ro, Ro])),
             gemm_small: build(gpu, &h, include_str!("shaders/gemm_small.wgsl"), "gemm_small", &gemm_b),
             gemm_tiled: build(gpu, &h, include_str!("shaders/gemm_tiled.wgsl"), "gemm_tiled", &gemm_b),
-            logsoftmax: build(gpu, &h, include_str!("shaders/logsoftmax.wgsl"), "logsoftmax", &seq(&[U, U, Rw, Ro, Ro])),
             device: gpu.device.clone(),
         };
         if let Some(e) = pollster::block_on(scope.pop()) {

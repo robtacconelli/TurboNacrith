@@ -2,13 +2,13 @@
 
 This is the portable successor of the TurboNacrith compression engine, currently at the **prototype** stage.
 It runs SmolLM2-135M using only integer arithmetic, on the GPU through wgpu (WGSL compute over Vulkan, Metal or DX12) and on the CPU.
-Every backend produces **bit-identical** next-token log-probabilities, whatever the vendor, driver, OS or batch split.
+Every backend produces **bit-identical** next-token logits, and from them the same coded CDF (2^24 counts), whatever the vendor, driver, OS or batch split.
 That property is what an arithmetic-coding compressor needs so that a file made on one machine decodes on any other.
 
 This phase proves feasibility and measures speed. The compressor itself (ensemble + arithmetic coder) is not in this repo yet.
 
 - Design and determinism rules: [docs/DESIGN.md](docs/DESIGN.md)
-- Current (provisional) integer scheme: [docs/PROVISIONAL_NUMERICS.md](docs/PROVISIONAL_NUMERICS.md) (`prov-0.2`: W8A16 GEMMs). The final scheme will come from the quality study in docs/NUMERICS.md.
+- Integer scheme: `numerics-1-draft`, the study's scheme in [docs/NUMERICS.md](docs/NUMERICS.md) (W8A16 GEMMs, int8 or int16 attention) with the operation order pinned in its last section. It is not frozen.
 - File format draft (not frozen): [docs/FORMAT.md](docs/FORMAT.md)
 
 ## Build
@@ -28,7 +28,7 @@ Weights are quantized when the model is loaded (about 2 s).
 tn adapters                                   # wgpu adapters (e.g. NVIDIA Vulkan, llvmpipe = lavapipe)
 tn info                                       # numerics version + hash of every model integer and table
 tn tokens alice29.txt                         # 41,933 tokens (bytes, CRLF kept; same ids as Python tokenizers)
-tn logits alice29.txt --backend gpu:nvidia --n 2048 --out lp.i32   # Q16 log2-probs [n, 49152]
+tn logits alice29.txt --backend gpu:nvidia --n 2048 --out lg.i32   # Q16 logits [n, 49152]; prints cdf/raw bpb
 tn check prims                                # integer primitives: GPU vs Rust, every adapter, both dot4 modes
 tn check matmul                               # int8 GEMM: CPU scalar / AVX2 / GPU small+tiled / dp4 vs manual
 tn check forward alice29.txt --n 300          # full model: backends x batch splits x 2-stream decode, bitwise

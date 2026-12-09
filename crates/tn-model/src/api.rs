@@ -18,6 +18,9 @@ pub struct BackendOpts {
     pub window: usize,
     /// attention sinks (StreamingLLM-style); see `window`
     pub sinks: usize,
+    /// numerics-1 attention variant: false = int8 Q/K/V + 16-bit P (recommended),
+    /// true = int16 Q/K/V + 15-bit P with int64 QK accumulation
+    pub att16: bool,
     /// most rows of one sequence in one forward call
     pub max_batch: usize,
     /// number of sequence slots (seq ids 0..max_seqs)
@@ -26,7 +29,7 @@ pub struct BackendOpts {
 
 impl Default for BackendOpts {
     fn default() -> Self {
-        BackendOpts { window: 2048, sinks: 4, max_batch: 1024, max_seqs: 1 }
+        BackendOpts { window: 2048, sinks: 4, att16: false, max_batch: 1024, max_seqs: 1 }
     }
 }
 

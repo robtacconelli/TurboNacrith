@@ -72,7 +72,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
                 if (p.mode == 0u) {
                     out[o] = apply64(tot, d, p.f);
                 } else {
-                    out[o] = sat_add(out[o], apply64(tot, d, FR));
+                    out[o] = res_add(out[o], apply64(tot, d, FR));
                 }
             }
         }

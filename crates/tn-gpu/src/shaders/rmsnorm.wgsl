@@ -1,5 +1,6 @@
-// RMSNorm (integer gamma) + per-row int8 quantization. One workgroup per row.
-// Mirrors ints::rmsnorm_quant. Thread lid owns element groups g = lid + 64 i (4 elements each).
+// RMSNorm folded into the int16 quantization of the next linear input. One workgroup per row.
+// Mirrors ints::rmsnorm_quant: ss = sum x^2 (u64), rms = isqrt(ss / HIDDEN + EPS_INT),
+// Y = x * gamma (i64), int16 quantization of Y, scale = recip(rms) 2^-12 * am 2^k / 32767.
 @group(0) @binding(2) var<storage, read> res: array<i32>;
 @group(0) @binding(3) var<storage, read> gamma: array<i32>;
 @group(0) @binding(4) var<storage, read_write> xh: array<u32>;
@@ -13,57 +14,42 @@ const GPT: u32 = (NG + 63u) / 64u;
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let r = wid.x;
     if (r >= call.n) { return; }
-    var v: array<i32, 4 * GPT>;
-    var amax = 0u;
-    for (var i = 0u; i < GPT; i++) {
-        let g = lid + 64u * i;
-        for (var b = 0u; b < 4u; b++) {
-            var x = 0;
-            if (g < NG) { x = res[r * HIDDEN + 4u * g + b]; }
-            v[4u * i + b] = x;
-            amax = max(amax, uabs(x));
-        }
-    }
-    amax = wg_max_u(lid, amax);
-    if (amax == 0u) {
-        for (var i = 0u; i < GPT; i++) {
-            let g = lid + 64u * i;
-            if (g < NG) { xh[r * NG + g] = 0u; xl[r * NG + g] = 0x80808080u; }
-        }
-        if (lid == 0u) { xs[r] = dy_pack(dy_zero()); }
-        return;
-    }
-    let k1 = sat_sub_u32(bitlen32(amax), 15u);
+    var ym: array<vec2<u32>, 4 * GPT>;   // |Y|
+    var yn: array<bool, 4 * GPT>;        // Y < 0
     var ss = vec2<u32>(0u, 0u);
-    var tmax = 0u;
+    var amax = vec2<u32>(0u, 0u);
     for (var i = 0u; i < GPT; i++) {
         let g = lid + 64u * i;
         for (var b = 0u; b < 4u; b++) {
+            var m = vec2<u32>(0u, 0u);
+            var ng = false;
             if (g < NG) {
-                let a = srs32(v[4u * i + b], k1);
-                ss = add64(ss, vec2<u32>(bitcast<u32>(a * a), 0u));
-                let t = a * gamma[4u * g + b];
-                v[4u * i + b] = t;
-                tmax = max(tmax, uabs(t));
+                let x = res[r * HIDDEN + 4u * g + b];
+                let gm = gamma[4u * g + b];
+                ss = add64(ss, mul_wide(uabs(x), uabs(x)));
+                m = mul_wide(uabs(x), uabs(gm));
+                ng = (x < 0) != (gm < 0);
             }
+            ym[4u * i + b] = m;
+            yn[4u * i + b] = ng;
+            amax = max64(amax, m);
         }
     }
     ss = wg_add_64(lid, ss);
-    tmax = wg_max_u(lid, tmax);
-    let ms = dy_add(dy_shl(dy_mul(dy_from_u64(ss), INV_HIDDEN), 2 * bitcast<i32>(k1) - 2 * FR), EPS);
-    let base = dy_shl(dy_mul(dy_load(p.dy0), dy_rsqrt(ms)), bitcast<i32>(k1) - FR);
-    let k = sat_sub_u32(bitlen32(tmax), 16u);
-    let am = rsr32(tmax, k);
+    amax = wg_max_64(lid, amax);
+    let rms = isqrt64(add64(div64_32(ss, HIDDEN), vec2<u32>(EPS_INT, 0u)));
+    let k = sat_sub_u32(bitlen64(amax), 16u);
+    let am = rsr64(amax, k).x;
     for (var i = 0u; i < GPT; i++) {
         let g = lid + 64u * i;
         if (g < NG) {
-            let q0 = quant16(v[4u * i], k, am);
-            let q1 = quant16(v[4u * i + 1u], k, am);
-            let q2 = quant16(v[4u * i + 2u], k, am);
-            let q3 = quant16(v[4u * i + 3u], k, am);
+            let q0 = quant16_64(ym[4u * i], yn[4u * i], k, am);
+            let q1 = quant16_64(ym[4u * i + 1u], yn[4u * i + 1u], k, am);
+            let q2 = quant16_64(ym[4u * i + 2u], yn[4u * i + 2u], k, am);
+            let q3 = quant16_64(ym[4u * i + 3u], yn[4u * i + 3u], k, am);
             xh[r * NG + g] = pack_hi(q0, q1, q2, q3);
             xl[r * NG + g] = pack_lo(q0, q1, q2, q3);
         }
     }
-    if (lid == 0u) { xs[r] = dy_pack(quant_scale16(base, tmax)); }
+    if (lid == 0u) { xs[r] = dy_pack(row_scale(dy_shl(dy_recip(dy_from_u32(rms)), -FG), am, k, INV32767)); }
 }

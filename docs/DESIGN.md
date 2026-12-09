@@ -12,7 +12,7 @@ across vendors, drivers, shader compilers, operating systems and the CPU path.
 We cannot control how a driver's shader compiler treats floating point: FMA contraction, reassociation, fast-math, denormal
 flushing and transcendental accuracy all differ between vendors and versions. The rule is:
 
-> **No floating point in anything that affects the probabilities.** Every value from the token embedding to the output log-probs
+> **No floating point in anything that affects the probabilities.** Every value from the token embedding to the output logits and the CDF
 > is an integer, and every rounding step is written out in code.
 
 Integer addition and multiplication are exact (we never overflow: every range is bounded and documented in `ints.rs`).
@@ -24,10 +24,10 @@ results depend on a fixed reduction order.
 Floating point appears in only two places, both on the CPU at model load time, both using only IEEE-754 basic operations
 (which every conforming platform evaluates identically; Rust does not contract to FMA and uses SSE2/NEON, never x87):
 1. weight quantization (`round(w*127/max|w|)` from BF16 values; exact f64);
-2. table generation (exp2, log2, SiLU, RoPE) with our own exp/ln/sin/cos in `detmath.rs`. The platform libm is never used.
+2. table generation (exp2, SiLU, RoPE) with our own exp/ln/sin/cos in `detmath.rs`. The platform libm is never used.
 The resulting integers are hashed (`tn info`). A CI check of this hash on every platform catches any deviation.
 
-The current scheme is in [PROVISIONAL_NUMERICS.md](PROVISIONAL_NUMERICS.md). The final one will be in NUMERICS.md (quality study).
+The scheme is `numerics-1-draft`: [NUMERICS.md](NUMERICS.md) (from the quality study), with the exact operation order pinned in its last section and in `tn-model/src/ints.rs`. The CDF is computed on the host from the integer logits by `ints::cdf_counts`, the same code for every backend.
 
 ## Architecture
 
@@ -41,11 +41,12 @@ crates/
 ```
 
 API (`tn_model::Backend`): `forward(rows: &[Row{seq,pos,token}], out)` appends tokens to per-sequence KV caches and
-returns n x 49152 log2-probabilities (Q16). Rows of a call may belong to different sequences (multi-stream decode)
+returns n x 49152 logits (Q16, natural-log units). Rows of a call may belong to different sequences (multi-stream decode)
 or be consecutive positions of one sequence (prefill). All K/V of a call is written before any row attends.
 Attention: while `pos < W` a query sees keys `0..=pos`. After that it sees `S` attention sinks (positions 0..S-1) plus the last
 `W-S` positions (default W=2048, S=4, as basalt-smol). The K/V ring buffer has `W + max_batch` slots per sequence, and RoPE is applied at absolute
-positions. Sink K is stored unrotated and rotated in integer at query time to the positions just before the window.
+positions. Sink K is kept before RoPE on the Q.16 grid (i32) and, at query time, rotated to the positions just before the
+window and quantized exactly like a fresh key (sink rule A in NUMERICS.md).
 Without sinks the model collapses once the window slides (alice29: 4.90 instead of 3.35 bits/token).
 
 GPU pipeline per forward call (one command buffer, one submit): embed, then per layer
@@ -97,14 +98,14 @@ compress on platform A, decompress on platform B, for every pair in the matrix (
 
 Watch points: WGSL integer overflow wraps (we never overflow); `countLeadingZeros`, `dot4I8Packed` and arithmetic `>>` on
 i32 are fully specified; the 16 KiB workgroup memory minimum (attention uses 8 KiB for W <= 2048 plus 4 KiB);
-`max_storage_buffer_binding_size` (lavapipe 128 MiB limits the full log-prob output to about 680 rows per call; DX12 and Metal
+`max_storage_buffer_binding_size` (lavapipe 128 MiB limits the full logit output to about 680 rows per call; DX12 and Metal
 limits must be checked); buffer counts per stage (qkv_post and attention use 9 storage buffers; K/V buffers can be merged if
 an adapter allows only 8).
 
 ## File format versioning (idea)
 
 The stream header carries `model id` (e.g. `HuggingFaceTB/SmolLM2-135M`), `revision` (commit hash of the HF files,
-checked against the safetensors SHA-256 on download), `numerics version` (e.g. `prov-0.1`, later `int-1.0`; bumped whenever
+checked against the safetensors SHA-256 on download), `numerics version` (e.g. `numerics-1-draft`, later `numerics-1`; bumped whenever
 any output bit can change), plus the window and other stream parameters. A decoder refuses a stream whose numerics
 version it does not implement; old numerics versions stay supported as long as their files must decode.
 The model + tables hash can be stored too as a cheap end-to-end guard.

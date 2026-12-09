@@ -39,6 +39,18 @@ fn wg_max_i(lid: u32, v: i32) -> i32 {
     return r;
 }
 
+fn wg_max_64(lid: u32, v: vec2<u32>) -> vec2<u32> {
+    red_w[lid] = v;
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s) { red_w[lid] = max64(red_w[lid], red_w[lid + s]); }
+        workgroupBarrier();
+    }
+    let r = workgroupUniformLoad(&red_w[0]);
+    workgroupBarrier();
+    return r;
+}
+
 fn wg_add_64(lid: u32, v: vec2<u32>) -> vec2<u32> {
     red_w[lid] = v;
     workgroupBarrier();

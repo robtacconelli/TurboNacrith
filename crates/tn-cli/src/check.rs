@@ -42,6 +42,9 @@ pub enum CheckCmd {
         /// attention sinks kept when the window slides
         #[arg(long, default_value_t = 4)]
         sinks: usize,
+        /// numerics-1 attention variant: int16 Q/K/V + 15-bit P (default: int8 + 16-bit P)
+        #[arg(long)]
+        att16: bool,
     },
 }
 
@@ -87,7 +90,10 @@ pub fn run(model: &Path, cmd: CheckCmd) -> Result<()> {
             for g in gpu_list(&gpus) {
                 for manual in [false, true] {
                     let gpu = Gpu::new(g, manual)?;
-                    let got = prims_gpu(&gpu, &inputs)?;
+                    let mut got = Vec::with_capacity(n * PRIM_OUTS);
+                    for ch in inputs.chunks(1 << 18) {
+                        got.extend(prims_gpu(&gpu, ch)?);
+                    }
                     let mut bad = vec![0usize; PRIM_OUTS];
                     let mut first = None;
                     for i in 0..n {
@@ -111,7 +117,7 @@ pub fn run(model: &Path, cmd: CheckCmd) -> Result<()> {
             }
         }
         CheckCmd::Matmul { gpus, layers } => matmul(model, &gpus, &layers)?,
-        CheckCmd::Forward { file, n, backends, splits, window, sinks } => {
+        CheckCmd::Forward { file, n, backends, splits, window, sinks, att16 } => {
             let ids = crate::tokenize(model, &file)?;
             let mut rows = crate::rows_for(&ids, 0);
             rows.truncate(n);
@@ -123,7 +129,7 @@ pub fn run(model: &Path, cmd: CheckCmd) -> Result<()> {
             let mut reference: Option<(String, Vec<i32>)> = None;
             let mut bad = 0;
             for be_name in backends.split(',') {
-                let mut be = crate::make_backend(be_name, m.clone(), BackendOpts { window, sinks, max_batch: maxb, max_seqs: 2 })?;
+                let mut be = crate::make_backend(be_name, m.clone(), BackendOpts { window, sinks, att16, max_batch: maxb, max_seqs: 2 })?;
                 for &sp in &splits {
                     be.reset();
                     let mut out = vec![0i32; n * voc];

@@ -11,6 +11,6 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     let s = dy_load(emb_s[t]);
     for (var c = lid; c < HIDDEN; c += 64u) {
         let q = sext8(emb[t * (HIDDEN / 4u) + c / 4u], c % 4u);
-        res[r * HIDDEN + c] = apply(q, s, FR);
+        res[r * HIDDEN + c] = res_add(0, apply(q, s, FR));
     }
 }
