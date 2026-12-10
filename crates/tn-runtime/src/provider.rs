@@ -317,6 +317,7 @@ impl ModelProvider for LocalProvider {
     }
 
     fn engine(&mut self, req: &EngineReq) -> Result<Engine> {
+        tn_cpu::check_opts(&BackendOpts { window: req.window, sinks: req.sinks, att16: req.att16, max_batch: 1, max_seqs: 1 })?;
         let m = self.qmodel(req.max_pos)?;
         let vocab = m.cfg.vocab;
         let lut = Arc::new(m.tables.voc_exp2.clone());

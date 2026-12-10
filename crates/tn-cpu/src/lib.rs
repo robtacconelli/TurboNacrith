@@ -57,8 +57,26 @@ struct P<T>(*mut T);
 unsafe impl<T> Send for P<T> {}
 unsafe impl<T> Sync for P<T> {}
 
+/// Longest attention window the CPU engine accepts (the same as the GPU's `W_MAX`). The integer
+/// bounds of attention are stated for at most this many keys per query: the weight sum is a u32
+/// (at most 2048 * 2^16 = 2^27) and P.V is accumulated in i32 (`attend_group`).
+pub const W_MAX: usize = 2048;
+
+/// The window and sink counts the engine computes correctly: 1 <= window <= W_MAX and
+/// sinks < window.
+pub fn check_opts(opts: &BackendOpts) -> Result<()> {
+    if opts.window == 0 || opts.window > W_MAX || opts.sinks >= opts.window {
+        bail!("the CPU engine supports windows of 1 to {W_MAX} keys with fewer sinks than the window (got window {}, sinks {})", opts.window, opts.sinks);
+    }
+    Ok(())
+}
+
 impl CpuBackend {
+    /// Panics if `opts` fails `check_opts` (callers that take the window from outside check first).
     pub fn new(m: Arc<QModel>, kernel: Kernel, opts: BackendOpts) -> CpuBackend {
+        if let Err(e) = check_opts(&opts) {
+            panic!("{e}");
+        }
         let cap = opts.window + opts.max_batch;
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().build().expect("thread pool"));
         CpuBackend { kv: (0..opts.max_seqs).map(|_| None).collect(), m, kernel, opts, cap, pool }

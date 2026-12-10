@@ -142,6 +142,7 @@ pub fn load_model(dir: &Path, rope_max_pos: usize) -> Result<Arc<QModel>> {
 }
 
 pub fn make_backend(spec: &str, m: Arc<QModel>, opts: BackendOpts) -> Result<Box<dyn Backend>> {
+    tn_cpu::check_opts(&opts)?;
     if spec == "cpu-scalar" {
         return Ok(Box::new(tn_cpu::CpuBackend::new(m, tn_cpu::gemm::Kernel::Scalar, opts)));
     }
