@@ -48,6 +48,11 @@ pub trait Backend {
         let _ = (rows, queries, out);
         anyhow::bail!("forward_cdf not supported by {}", self.name())
     }
+    /// The backend as its concrete type, for code that knows it (the GPU self-test of
+    /// `tn-runtime`). `None` by default.
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
 }
 
 /// The keys a query at `pos` attends to: (number of sink keys, first ring position).

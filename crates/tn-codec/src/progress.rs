@@ -258,6 +258,15 @@ impl Progress {
         self.pass.fetch_add(1, Ordering::Relaxed);
         self.notify();
     }
+    /// Start the same job again from its beginning (the provider changed the device after a
+    /// failure, see `ModelProvider::redo_elsewhere`): the done counters, the totals of tokens
+    /// and blocks and the pass go back to 0; the time buckets and the cancel flag are kept.
+    pub fn restart(&self) {
+        for a in [&self.done_bytes, &self.tokens, &self.total_tokens, &self.blocks, &self.total_blocks, &self.pass] {
+            a.store(0, Ordering::Relaxed);
+        }
+        self.notify();
+    }
     /// Forget a finished or cancelled run, so that the object can follow another one:
     /// clears the cancel flag, counters, totals, time buckets and the file list. The
     /// callback stays.

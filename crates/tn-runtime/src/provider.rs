@@ -42,6 +42,14 @@ pub struct LocalProvider {
     fallback: Option<Fallback>,
     /// make the self-test see a wrong value (tests of the failure paths)
     selftest_fault: bool,
+    /// the same for the closing check only
+    closing_fault: bool,
+    /// the GPU error of a closing check that failed in this provider (with an injected fault
+    /// it is not recorded for the process, so it is kept here)
+    failed_gpu: Option<GpuError>,
+    /// a closing check failed and the provider moved to the CPU: the job may be done again
+    /// (`redo_elsewhere`); the line to say then
+    redo: Option<Fallback>,
 }
 
 /// Why a provider that may fall back to the CPU (`auto`) gave up its GPU.
@@ -127,6 +135,9 @@ impl LocalProvider {
             cpu_fallback: false,
             fallback: None,
             selftest_fault: false,
+            closing_fault: false,
+            failed_gpu: None,
+            redo: None,
         }
     }
 
@@ -148,6 +159,20 @@ impl LocalProvider {
     #[doc(hidden)]
     pub fn inject_selftest_fault(&mut self) {
         self.selftest_fault = true;
+    }
+
+    /// Make only the closing check (`ModelProvider::closing_check`, run after a job) see one
+    /// wrong value, as on a device that goes wrong while it works. For tests only, like
+    /// `inject_selftest_fault`.
+    #[doc(hidden)]
+    pub fn inject_closing_fault(&mut self) {
+        self.closing_fault = true;
+    }
+
+    /// What identifies the model for the self-test's reference (its files are verified by
+    /// SHA-256 against the pinned specification).
+    fn model_key(&self) -> String {
+        self.spec.map(|s| format!("{}@{}", s.repo, s.revision)).unwrap_or_default()
     }
 
     /// Route the model download's progress and cancellation to the `Progress` of the next
@@ -202,7 +227,7 @@ impl LocalProvider {
     fn gpu_engine(&mut self, m: &Arc<QModel>, req: &EngineReq, g: &GpuInfo, manual: bool, max_batch: usize, max_seqs: usize) -> Result<(tn_gpu::GpuBackend, usize, usize, SelfTest)> {
         let fault = self.selftest_fault;
         // an adapter that failed the self-test in this process is refused at once
-        if let Some(e) = selftest::known_failure(&g.adapter).filter(|_| !fault) {
+        if let Some(e) = selftest::known_failure(&g.adapter).filter(|_| !fault).or_else(|| self.failed_gpu.clone()) {
             return Err(e.into());
         }
         let (mut max_batch, mut max_seqs) = (max_batch, max_seqs);
@@ -239,7 +264,7 @@ impl LocalProvider {
                 None => Ok(()),
             }
         };
-        let test = selftest::check(&mut b, m, reference, fault, &cancel)?;
+        let test = selftest::check(&mut b, &self.model_key(), reference, fault, &cancel)?;
         Ok((b, max_batch, max_seqs, test))
     }
 }
@@ -262,6 +287,8 @@ fn gpu_capacity(max_binding: u64, m: &QModel, req: &EngineReq) -> (usize, usize)
 
 impl ModelProvider for LocalProvider {
     fn select(&mut self, want: Option<&Header>) -> Result<ModelInfo> {
+        // a new job: a redo offered after an earlier one is void
+        self.redo = None;
         let spec = match want {
             None => model_store::by_name(model_store::DEFAULT_MODEL)?,
             Some(h) => model_store::by_id(&h.model, &h.tokenizer_sha256)?,
@@ -395,6 +422,46 @@ impl ModelProvider for LocalProvider {
         self.pool.push(Pooled { req, engine, info });
         while self.pool.len() > POOL {
             self.pool.remove(0);
+        }
+    }
+
+    fn closing_check(&mut self, engine: &mut Engine) -> Result<()> {
+        let Some(b) = engine.backend.as_any_mut().and_then(|a| a.downcast_mut::<tn_gpu::GpuBackend>()) else { return Ok(()) };
+        let progress = self.hooks.progress.clone();
+        let cancel = move || -> Result<()> {
+            match &progress {
+                Some(p) => p.check(),
+                None => Ok(()),
+            }
+        };
+        let e = match selftest::closing_check(b, &self.model_key(), self.closing_fault, &cancel) {
+            Ok(_) => return Ok(()),
+            Err(e) if tn_codec::is_cancelled(&e) => return Err(e),
+            Err(e) => e,
+        };
+        let gpu_error = e.downcast_ref::<GpuError>().cloned();
+        self.failed_gpu = gpu_error.clone();
+        // idle engines of that device are not handed out again
+        self.pool.clear();
+        if self.device.eq_ignore_ascii_case("auto") || self.cpu_fallback {
+            let message = match &gpu_error {
+                Some(GpuError::WrongResultsLater { adapter, at }) => format!("{adapter} stopped computing correctly during the job (closing GPU self-test, first difference: {at}); its result was thrown away; doing the job again on the CPU"),
+                _ => format!("the GPU failed after the job ({}); its result was thrown away; doing the job again on the CPU", format!("{e:#}").replace(['\n', '\r'], " ")),
+            };
+            self.device = "cpu".into();
+            self.redo = Some(Fallback { message, gpu_error });
+        }
+        Err(e)
+    }
+
+    fn redo_elsewhere(&mut self) -> bool {
+        match self.redo.take() {
+            Some(f) => {
+                self.hooks.say(&f.message);
+                self.fallback = Some(f);
+                true
+            }
+            None => false,
         }
     }
 }

@@ -1,6 +1,8 @@
 //! File-level entry points: compress / decompress a path into a path without ever leaving
 //! a partial output behind. The data is written to `<output>.part` and renamed when the run
-//! has succeeded; on an error or a cancellation the `.part` file is removed.
+//! has succeeded; on an error or a cancellation the `.part` file is removed. A job whose GPU
+//! failed its closing check is done again once when the provider offers another device
+//! (`ModelProvider::redo_elsewhere`).
 
 use crate::archive::{self, ArchiveSink, ArchiveSource, ExtractOptions, ExtractReport, VerifySink};
 use crate::error::CodecError;
@@ -120,6 +122,20 @@ fn verify_part(out: &mut PartFile, prov: &mut dyn ModelProvider, prog: &Progress
     checked.map_err(|e| if crate::is_cancelled(&e) { e } else { e.context("the file just written does not decode back to the input; it was not kept") })
 }
 
+/// Run a whole job, and once more from the start when it failed and the provider now offers
+/// another device (`ModelProvider::redo_elsewhere`: a GPU picked automatically failed its
+/// closing check, so the job is done again on the CPU). The failed attempt left nothing
+/// behind: its `.part` file or extracted files were removed when it returned.
+fn with_redo<T>(prov: &mut dyn ModelProvider, prog: &Progress, mut job: impl FnMut(&mut dyn ModelProvider) -> Result<T>) -> Result<T> {
+    match job(prov) {
+        Err(e) if !crate::is_cancelled(&e) && prov.redo_elsewhere() => {
+            prog.restart();
+            job(prov)
+        }
+        r => r,
+    }
+}
+
 /// Compress the file `input` into `output`. `output` exists afterwards only if the run
 /// succeeded; a cancelled run (`Progress::cancel`) returns the error `Cancelled`.
 pub fn compress_file(input: &Path, output: &Path, overwrite: bool, p: &Params, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<CompressStats> {
@@ -128,6 +144,10 @@ pub fn compress_file(input: &Path, output: &Path, overwrite: bool, p: &Params, p
 
 /// `compress_file` with all output options.
 pub fn compress_file_with(input: &Path, output: &Path, w: WriteOptions, p: &Params, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<CompressStats> {
+    with_redo(prov, prog, |prov| compress_file_once(input, output, w, p, prov, prog))
+}
+
+fn compress_file_once(input: &Path, output: &Path, w: WriteOptions, p: &Params, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<CompressStats> {
     let f = File::open(input).with_context(|| format!("cannot open {}", input.display()))?;
     let len = f.metadata().with_context(|| format!("cannot read {}", input.display()))?.len();
     let mut reader = BufReader::with_capacity(1 << 20, f);
@@ -143,6 +163,10 @@ pub fn compress_file_with(input: &Path, output: &Path, w: WriteOptions, p: &Para
 /// Decompress the `.tnc` file `input` into `output`, verifying every checksum. `output`
 /// exists afterwards only if the run succeeded.
 pub fn decompress_file(input: &Path, output: &Path, overwrite: bool, opts: &DecodeOptions, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<DecompressStats> {
+    with_redo(prov, prog, |prov| decompress_file_once(input, output, overwrite, opts, prov, prog))
+}
+
+fn decompress_file_once(input: &Path, output: &Path, overwrite: bool, opts: &DecodeOptions, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<DecompressStats> {
     let f = File::open(input).with_context(|| format!("cannot open {}", input.display()))?;
     let mut reader = BufReader::with_capacity(1 << 20, f);
     // look at the input before touching the output path
@@ -183,6 +207,10 @@ pub fn compress_paths_with(inputs: &[PathBuf], output: &Path, w: WriteOptions, p
     if !needs_archive(inputs) {
         return Ok((compress_file_with(&inputs[0], output, w, p, prov, prog)?, Vec::new()));
     }
+    with_redo(prov, prog, |prov| compress_archive_once(inputs, output, w, p, prov, prog))
+}
+
+fn compress_archive_once(inputs: &[PathBuf], output: &Path, w: WriteOptions, p: &Params, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<(CompressStats, Vec<String>)> {
     let mut out = PartFile::create(output, w.overwrite)?;
     let mut found = archive::collect(inputs)?;
     if w.no_metadata {
@@ -226,6 +254,10 @@ pub fn read_ends(input: &Path) -> Result<(Header, Trailer)> {
 /// Extract an archive below `dest` (created if needed) with the safety rules of FORMAT.md
 /// section 5. On an error or a cancellation everything this call created is removed.
 pub fn extract_archive(input: &Path, dest: &Path, xopts: ExtractOptions, opts: &DecodeOptions, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<(DecompressStats, ExtractReport)> {
+    with_redo(prov, prog, |prov| extract_archive_once(input, dest, xopts, opts, prov, prog))
+}
+
+fn extract_archive_once(input: &Path, dest: &Path, xopts: ExtractOptions, opts: &DecodeOptions, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<(DecompressStats, ExtractReport)> {
     // the full scan names the damaged or missing part of a broken file before anything is created
     let idx = inspect_file(input, true)?;
     let Some(entries) = idx.trailer.entries else { return Err(CodecError::NotArchive { path: input.to_path_buf() }.into()) };
@@ -246,6 +278,11 @@ pub fn extract_archive(input: &Path, dest: &Path, xopts: ExtractOptions, opts: &
 /// checked before anything is created. Same safety rules and clean-up as `extract_archive`.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_archive_selected(input: &Path, dest: &Path, paths: &[String], base: &str, xopts: ExtractOptions, opts: &DecodeOptions, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<(DecompressStats, ExtractReport)> {
+    with_redo(prov, prog, |prov| extract_selected_once(input, dest, paths, base, xopts, opts, prov, prog))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_selected_once(input: &Path, dest: &Path, paths: &[String], base: &str, xopts: ExtractOptions, opts: &DecodeOptions, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<(DecompressStats, ExtractReport)> {
     let idx = inspect_file(input, true)?;
     let Some(entries) = idx.trailer.entries.as_deref() else { return Err(CodecError::NotArchive { path: input.to_path_buf() }.into()) };
     let sel = archive::select_entries(entries, paths, base)?;
@@ -280,6 +317,10 @@ pub fn extract_archive_selected(input: &Path, dest: &Path, paths: &[String], bas
 /// content matches the file table. The same pass as `WriteOptions::verify`. An error names
 /// what is wrong (the block, or the archive entry).
 pub fn test_file(input: &Path, opts: &DecodeOptions, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<DecompressStats> {
+    with_redo(prov, prog, |prov| test_file_once(input, opts, prov, prog))
+}
+
+fn test_file_once(input: &Path, opts: &DecodeOptions, prov: &mut dyn ModelProvider, prog: &Progress) -> Result<DecompressStats> {
     let f = File::open(input).with_context(|| format!("cannot open {}", input.display()))?;
     let mut r = BufReader::with_capacity(1 << 20, f);
     let entries = pipeline::scan(&mut r, true)?.trailer.entries;

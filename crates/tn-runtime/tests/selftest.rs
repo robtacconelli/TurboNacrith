@@ -3,6 +3,11 @@
 //! and `auto` (or a GPU chosen with `set_cpu_fallback`) must compress on the CPU, to the same
 //! bytes as the CPU device. Also: without the fault the self-test passes.
 //!
+//! The closing check (the self-test again after a job, before its output is kept), with a fault
+//! that only it sees: an explicitly chosen GPU must fail with `GpuError::WrongResultsLater` and
+//! leave neither the output nor its `.part` file; with the CPU fallback the file-level entry
+//! points do the job again on the CPU, to the CPU's bytes.
+//!
 //! Needs the model (TURBONACRITH_MODEL_DIR, or the per-user cache filled by `tn model
 //! download`) and a GPU adapter; skipped with a note otherwise. TN_GOLDEN_DEVICES (as for the
 //! golden test of tn-cli) restricts the GPUs: its `gpu...` entries, none when it lists no GPU
@@ -10,7 +15,8 @@
 
 use std::sync::{Arc, Mutex};
 use tn_codec::pipeline::{EngineReq, ModelProvider};
-use tn_codec::{Params, Progress};
+use std::path::{Path, PathBuf};
+use tn_codec::{files, Params, Progress};
 use tn_runtime::{error_kind, ErrorKind, GpuError, Hooks, LocalProvider, SelfTest};
 
 /// The GPU devices to test, or `None` (with the reason) to skip.
@@ -132,4 +138,106 @@ fn self_test_refuses_a_wrong_gpu_and_auto_falls_back_to_the_cpu() {
         assert!(prov.take_fallback().is_some_and(|f| matches!(f.gpu_error, Some(GpuError::WrongResults { .. }))));
         println!("auto: said {:?}", said.lock().unwrap());
     }
+}
+
+fn part(p: &Path) -> PathBuf {
+    let mut n = p.as_os_str().to_os_string();
+    n.push(".part");
+    PathBuf::from(n)
+}
+
+#[test]
+fn closing_check_throws_the_output_away_and_auto_redoes_the_job_on_the_cpu() {
+    let devices = match gpu_devices() {
+        Ok(d) => d,
+        Err(why) => {
+            eprintln!("SKIPPED: {why}");
+            return;
+        }
+    };
+    let data = sample();
+    let dir = std::env::temp_dir().join(format!("tn-closing-check-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("sample.txt");
+    std::fs::write(&input, &data).unwrap();
+    let second = dir.join("second.txt");
+    std::fs::write(&second, &data[..1000]).unwrap();
+    let p = Params::default();
+    let cpu_bytes = compress(&mut LocalProvider::new(None, "cpu", true), &data).unwrap();
+    let cpu_archive = dir.join("cpu-archive.tnc");
+    files::compress_paths(&[input.clone(), second.clone()], &cpu_archive, true, &p, &mut LocalProvider::new(None, "cpu", true), &Progress::new()).unwrap();
+    let cpu_archive = std::fs::read(&cpu_archive).unwrap();
+
+    for dev in &devices {
+        // (a) explicitly chosen, and wrong only after the job: the error, and nothing on disk
+        let (mut prov, said) = provider(dev);
+        prov.inject_closing_fault();
+        let out = dir.join("explicit.tnc");
+        let err = files::compress_file(&input, &out, true, &p, &mut prov, &Progress::new()).unwrap_err();
+        let text = format!("{err:#}");
+        println!("{dev}: {text}");
+        // the opening test passed: the job ran on the GPU
+        assert!(prov.last_engine().unwrap().is_gpu, "{dev}");
+        match error_kind(&err) {
+            ErrorKind::Gpu(GpuError::WrongResultsLater { at, .. }) => {
+                let calls: Vec<&str> = at.split("forward call ").nth(1).unwrap().split(' ').collect();
+                assert!(calls[0] == calls[2] && at.contains("CDF answer"), "{at}");
+            }
+            k => panic!("{dev}: {k:?}: {text}"),
+        }
+        // (b) the message
+        assert!(text.contains("the GPU stopped computing correctly during the job") && text.contains("no file was written"), "{text}");
+        assert!(!out.exists() && !part(&out).exists(), "{dev}: something was left on disk");
+        assert!(prov.take_fallback().is_none() && said.lock().unwrap().iter().all(|s| !s.contains("again on the CPU")));
+        // that provider does not hand out the GPU again
+        assert!(prov.engine(&req()).is_err(), "{dev}: the failed GPU was handed out again");
+        drop(prov);
+
+        // (c) chosen on the user's behalf: the job is done again on the CPU, to the CPU's bytes
+        let (mut prov, said) = provider(dev);
+        prov.inject_closing_fault();
+        prov.set_cpu_fallback(true);
+        let out = dir.join("fallback.tnc");
+        files::compress_file(&input, &out, true, &p, &mut prov, &Progress::new()).unwrap_or_else(|e| panic!("{dev}: {e:#}"));
+        assert_eq!(std::fs::read(&out).unwrap(), cpu_bytes, "{dev}: the redo on the CPU wrote other bytes");
+        assert!(!part(&out).exists() && !prov.last_engine().unwrap().is_gpu);
+        let f = prov.take_fallback().expect("the fallback is reported");
+        assert!(matches!(f.gpu_error, Some(GpuError::WrongResultsLater { .. })), "{f:?}");
+        let said = said.lock().unwrap().clone();
+        println!("{dev}: said {said:?}");
+        let line = said.iter().find(|s| s.ends_with("doing the job again on the CPU")).expect("one line says why");
+        assert!(line.contains("stopped computing correctly during the job") && !line.contains('\n'), "{line}");
+        drop(prov);
+
+        // an archive the same way
+        let (mut prov, _) = provider(dev);
+        prov.inject_closing_fault();
+        prov.set_cpu_fallback(true);
+        let out = dir.join("fallback-archive.tnc");
+        files::compress_paths(&[input.clone(), second.clone()], &out, true, &p, &mut prov, &Progress::new()).unwrap_or_else(|e| panic!("{dev}: {e:#}"));
+        assert_eq!(std::fs::read(&out).unwrap(), cpu_archive, "{dev}: the archive redone on the CPU differs");
+        drop(prov);
+
+        // the pipeline alone cannot redo the job: the error, and the next run of that provider
+        // is on the CPU
+        let (mut prov, _) = provider(dev);
+        prov.inject_closing_fault();
+        prov.set_cpu_fallback(true);
+        let err = compress(&mut prov, &data).unwrap_err();
+        assert!(matches!(error_kind(&err), ErrorKind::Gpu(GpuError::WrongResultsLater { .. })), "{err:#}");
+        assert_eq!(compress(&mut prov, &data).unwrap(), cpu_bytes);
+        assert!(!prov.last_engine().unwrap().is_gpu);
+    }
+
+    // `auto` on a machine with a real GPU
+    if tn_runtime::devices().iter().any(|d| matches!(d.kind, tn_runtime::DeviceKind::DiscreteGpu | tn_runtime::DeviceKind::IntegratedGpu)) {
+        let (mut prov, said) = provider("auto");
+        prov.inject_closing_fault();
+        let out = dir.join("auto.tnc");
+        files::compress_file(&input, &out, true, &p, &mut prov, &Progress::new()).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), cpu_bytes, "auto: the redo on the CPU wrote other bytes");
+        assert!(!prov.last_engine().unwrap().is_gpu);
+        println!("auto: said {:?}", said.lock().unwrap());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

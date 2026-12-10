@@ -124,6 +124,10 @@ pub enum GpuError {
     /// be decompressed anywhere else. `adapter`: name and graphics API; `at`: the first
     /// difference (which call, row and value).
     WrongResults { adapter: String, at: String },
+    /// The self-test run again after a job (the closing check) found a difference although
+    /// the engine passed before the job: the device stopped computing correctly while it
+    /// worked, so what it produced must not be kept.
+    WrongResultsLater { adapter: String, at: String },
 }
 
 impl std::fmt::Display for GpuError {
@@ -137,6 +141,10 @@ impl std::fmt::Display for GpuError {
             GpuError::WrongResults { adapter, at } => write!(
                 f,
                 "this GPU gives wrong results and cannot be used for compression: {adapter} does not compute the same numbers as the CPU (self-test, first difference: {at}); use the CPU instead"
+            ),
+            GpuError::WrongResultsLater { adapter, at } => write!(
+                f,
+                "the GPU stopped computing correctly during the job, so its result was thrown away and no file was written: {adapter} passed the self-test before the job but not after it (first difference: {at}); use the CPU instead"
             ),
         }
     }
@@ -655,6 +663,11 @@ impl GpuBackend {
         self.opts
     }
 
+    /// The model the engine runs.
+    pub fn model(&self) -> &Arc<QModel> {
+        &self.m
+    }
+
     /// Record, submit and wait for one forward pass; optionally read back the logits (Q.16).
     fn run(&mut self, rows: &[Row], read: Out) -> Result<Option<Vec<u8>>> {
         let n = rows.len();
@@ -814,6 +827,10 @@ impl Drop for GpuBackend {
 impl Backend for GpuBackend {
     fn name(&self) -> String {
         format!("gpu: {}", self.gpu.name())
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
     }
 
     fn reset(&mut self) {

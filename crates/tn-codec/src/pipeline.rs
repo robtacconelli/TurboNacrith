@@ -158,6 +158,21 @@ pub trait ModelProvider {
     fn recycle(&mut self, engine: Engine) {
         drop(engine);
     }
+    /// Check that `engine` still computes correctly after it produced coded data (the GPU
+    /// self-test run again). Called by `compress` after the last block and before the end
+    /// record is written, and by `decompress` when a decoded block fails its checksum. An
+    /// error means the data must not be kept. Default: nothing to check.
+    fn closing_check(&mut self, engine: &mut Engine) -> Result<()> {
+        let _ = engine;
+        Ok(())
+    }
+    /// After a run failed: whether the provider now hands out engines of another device (the
+    /// CPU, after a GPU it may give up on its own failed the closing check), so that the
+    /// caller can do the whole job again. A `true` is returned once per failure. Default:
+    /// `false`.
+    fn redo_elsewhere(&mut self) -> bool {
+        false
+    }
 }
 
 // ---- stream layout ------------------------------------------------------------------------
@@ -510,6 +525,10 @@ fn compress_inner(input: &mut dyn ContentSource, input_len: Option<u64>, out: &m
         prog.block_done();
     }
     prog.set_phase(Phase::Verifying);
+    // the coded data is kept only if the device still computes correctly now
+    if let Some(e) = engine.as_mut() {
+        prov.closing_check(e)?;
+    }
     st.original = offset;
     st.blake3 = hasher.finalize().as_bytes().to_vec();
     drop(reader);
@@ -850,10 +869,21 @@ fn decompress_inner<R: Read + Seek>(r: &mut R, out: &mut dyn Write, prov: &mut d
                 "{span}: {why}. The payload checksum is intact, so the file was either damaged before it was written or this decoder's model / numerics differ from the encoder's"
             ))
         };
-        let data = data.map_err(|e| mismatch(format!("decoded tokens do not rebuild the block ({e})")))?;
-        if data.len() as u64 != m.original_len || container::xxh3(&data) != m.original_xxh3 {
-            return Err(mismatch("decoded bytes fail the block checksum".into()).into());
-        }
+        let data = match data {
+            Ok(d) if d.len() as u64 == m.original_len && container::xxh3(&d) == m.original_xxh3 => d,
+            bad => {
+                // a device that stopped computing correctly is a likelier cause than damage
+                // the payload checksum missed: its error is the better report
+                if let Some((_, _, eng)) = model.as_mut() {
+                    prov.closing_check(eng)?;
+                }
+                return Err(match bad {
+                    Err(e) => mismatch(format!("decoded tokens do not rebuild the block ({e})")),
+                    Ok(_) => mismatch("decoded bytes fail the block checksum".into()),
+                }
+                .into());
+            }
+        };
         hasher.update(&data);
         out.write_all(&data).context("writing the output")?;
         prog.lap(Bucket::Host, t);

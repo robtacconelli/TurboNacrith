@@ -182,6 +182,7 @@ fn hint(e: &anyhow::Error) -> String {
         ErrorKind::Gpu(GpuError::DeviceLost(_)) => ". Run the command again, or use --device cpu".into(),
         ErrorKind::Gpu(GpuError::NoAdapter(_)) => " (`tn devices` lists the choices)".into(),
         ErrorKind::Gpu(GpuError::WrongResults { .. }) => " (--device cpu)".into(),
+        ErrorKind::Gpu(GpuError::WrongResultsLater { .. }) => " (--device cpu)".into(),
         _ => String::new(),
     }
 }
