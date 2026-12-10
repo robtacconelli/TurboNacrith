@@ -152,8 +152,8 @@ returns 3 u32 per row. `tn check cdf` checks it against the host reference.
 wgpu: one `Instance` per process is shared by all `Gpu` objects. Creating ~15 instances made the NVIDIA Vulkan adapter
 disappear from enumeration.
 Two numerics-1 attention variants exist, both bit-exact. `att8` (default) uses int8 Q/K/V, 16-bit P, and dot4I8Packed for QK.
-`att16` uses int16 Q/K/V, 15-bit P, an emulated i64 QK accumulator, and a KV cache twice the size. The variant must be
-recorded in the file header once the format is frozen. Without sinks the model collapses once the window slides (alice29: 4.90 instead of 3.35 bits/token).
+`att16` uses int16 Q/K/V, 15-bit P, an emulated i64 QK accumulator, and a KV cache twice the size. The file header records
+the variant; format version 1 allows only `att8`, and `att16` writes draft files. Without sinks the model collapses once the window slides (alice29: 4.90 instead of 3.35 bits/token).
 
 GPU pipeline per forward call (one command buffer, one submit): embed, then per layer
 `rmsnorm_quant -> gemm(qkv) -> qkv_post (rope+quant, K/V write) -> attention -> rowquant -> gemm(o, +res) ->

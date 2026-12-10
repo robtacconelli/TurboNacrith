@@ -26,6 +26,21 @@ release. Draft files from 0.1.0-preview.1 (format version 0) still open in this 
 - The model is pinned by repository, revision and SHA-256 and checked on every run. It is downloaded from the
   model authors' repository; a mirror under the project's control is planned and not in place yet.
 
+### Numerics `numerics-1`
+
+- [docs/NUMERICS.md](docs/NUMERICS.md) has the frozen definition: the pinned operation order, the load-time rounding
+  rules, and the exact floating-point sequence that builds the tables. The rotary position values are defined by
+  that sequence, not by the closed formula: for positions from 1,890,373 up, 649 of the values below position 2^24
+  differ by 1 from the exactly rounded formula. `tn check rope` hashes the rows of every position below 2^24 against
+  a pinned value (a gate on every build system).
+- Removed: the environment variable `TN_SINK_RULE`, which made the CPU use a second sink rule that the GPU never
+  had. A file written with it would not decode elsewhere. No other environment variable changes results.
+- Pinned in tests: a fingerprint of the quantized model and its tables (`tn info` prints it), and the SHA-256 of
+  the calibration data compiled into the program.
+- The output of the frozen configuration is unchanged: the forward hashes and the draft golden files are identical
+  before and after these changes.
+- 32-bit x86 without SSE2 is refused at build time (its floating point rounds differently).
+
 ### Fixes
 
 - Archive extraction: a symbolic link whose target passes through another link (`d/up -> ..`, then

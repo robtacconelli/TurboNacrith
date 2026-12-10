@@ -200,7 +200,7 @@ format is new and does not read Nacrith files. See [NOTICE](NOTICE).
 | [docs/CLI.md](docs/CLI.md) | command-line reference, environment variables |
 | [docs/GUI.md](docs/GUI.md) | the desktop app |
 | [docs/DESIGN.md](docs/DESIGN.md) | architecture, determinism rules, library API for front ends |
-| [docs/NUMERICS.md](docs/NUMERICS.md) | the integer scheme and its pinned operation order |
+| [docs/NUMERICS.md](docs/NUMERICS.md) | the integer arithmetic `numerics-1` (frozen) and how its tables are built |
 | [docs/FORMAT.md](docs/FORMAT.md) | the `.tnc` container, format version 1 (frozen), and the draft version 0 |
 | [docs/CODER.md](docs/CODER.md) | the range coder |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | building, tests, golden files, engine state and speed notes |
