@@ -74,13 +74,14 @@ tn golden check tests/golden                  # golden files: decode + re-encode
 tn golden check tests/golden --devices cpu    # only some devices (comma-separated values of --device)
 tn bench codec alice29.txt --device gpu --decode-device cpu --stream-counts 1,8,32   # sizes, times, cross-backend round trip
 tn adapters                                   # wgpu adapters (e.g. NVIDIA Vulkan, llvmpipe = lavapipe)
-tn info                                       # numerics version + hash of every model integer and table
+tn info                                       # numerics version + model fingerprint (every model integer and table)
 tn tokens alice29.txt                         # 41,933 tokens (bytes, CRLF kept; same ids as Python tokenizers)
 tn logits alice29.txt --backend gpu:nvidia --n 2048 --out lg.i32   # Q16 logits [n, 49152]; prints cdf/raw bpb
 tn check prims                                # integer primitives: GPU vs Rust, every adapter, both dot4 modes
 tn check matmul                               # int8 GEMM: CPU scalar / AVX2 / GPU small+tiled / dp4 vs manual
 tn check forward alice29.txt --n 300          # full model: backends x batch splits x 2-stream decode, bitwise
 tn check cdf alice29.txt                      # the coded CDF answers on every backend
+tn check rope                                 # RoPE rows of every position below 2^24 against the pinned hash
 tn bench prefill alice29.txt --backend gpu:nvidia --batch 1024
 tn bench decode  alice29.txt --backend gpu:nvidia --seqs 1,8,16,32,64   # add --att16 for the int16-attention variant
 ```
@@ -88,6 +89,10 @@ tn bench decode  alice29.txt --backend gpu:nvidia --seqs 1,8,16,32,64   # add --
 Backends of the developer commands: `cpu-scalar` (reference loops), `cpu-simd` (AVX2 matmul on x86-64, rayon),
 `gpu[:name-substring][:manual]` (`:manual` replaces `dot4I8Packed` with manual unpacking). Example: `gpu:llvmpipe`
 selects lavapipe.
+
+The `logits hash` that `tn logits` prints is chained over the forward calls: h = XXH3-64(h as 8 bytes, then the
+call's logits), starting from 0. It changes with `--batch` even when the logits are the same. Compare runs with the
+same `--batch`, compare the `--out` files, or use `tn check forward`, whose hash covers all logits at once.
 
 ## Environment variables
 

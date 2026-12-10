@@ -23,11 +23,14 @@ results depend on a fixed reduction order.
 
 Floating point appears in only two places, both on the CPU at model load time, both using only IEEE-754 basic operations
 (which every conforming platform evaluates identically; Rust does not contract to FMA and uses SSE2/NEON, never x87):
-1. weight quantization (`round(w*127/max|w|)` from BF16 values; exact f64);
+1. weight quantization (`round_ha((w*127)/max|w|)` from BF16 values; correctly rounded f64, no FMA);
 2. table generation (exp2, SiLU, RoPE) with our own exp/ln/sin/cos in `detmath.rs`. The platform libm is never used.
-The resulting integers are hashed (`tn info`). A CI check of this hash on every platform catches any deviation.
+The resulting integers are hashed into the model fingerprint (`tn info`), which a test pins (CI runs it with the model on
+every system). `tn check rope` pins the RoPE rows of every position below 2^24 (a CI gate).
 
-The scheme is `numerics-1-draft`: [NUMERICS.md](NUMERICS.md) (from the quality study), with the exact operation order pinned in its last section and in `tn-model/src/ints.rs`. The CDF is computed on the host from the integer logits by `ints::cdf_counts`, the same code for every backend.
+The scheme is `numerics-1`: [NUMERICS.md](NUMERICS.md), section "numerics-1 (frozen)", and `tn-model/src/ints.rs`. The CDF
+is defined by `ints::cdf_counts`. The GPU computes it on the device, the CPU engine with `cdf_query_fast`; both must
+equal the definition (`tn check cdf`).
 
 ## Architecture
 
@@ -137,7 +140,9 @@ Attention: while `pos < W` a query sees keys `0..=pos`. After that it sees `S` a
 positions. Sink K is kept before RoPE on the Q.16 grid (i32) and, at query time, rotated to the positions just before the
 window and quantized exactly like a fresh key (sink rule A in NUMERICS.md).
 RoPE positions are not bounded. `Tables::rope_at(p)` is defined for every p as
-round_ha(2^14 (cos, sin)(p * inv_freq_i)), using the deterministic detmath sincos. Rows below `rope_max_pos` come from a
+round_ha(2^14 (cos, sin)(p * inv_freq_i)), using the deterministic detmath sincos. The f64 operation sequence is the
+definition (NUMERICS.md, "Tables"); it differs from the exactly rounded formula in 649 entries, all at positions
+>= 1,890,373. Rows below `rope_max_pos` come from a
 table, and the rest are computed. The GPU receives each call's RoPE rows ([n][1 + S][64]: the row's own position plus its
 sinks' effective positions) together with the rows, so no table grows on the device. Positions restart at 0 in every block,
 since blocks reset all state, so the format needs no rebasing rule.
@@ -226,8 +231,9 @@ bits. `tn check forward` verifies this (splits 1/7/64/300 with irregular composi
 | Linux AMD (RADV), Intel (ANV) | wgpu Vulkan | same; note wave64 is irrelevant (exact sums) |
 | CPU only, any OS | tn-cpu | same |
 
-CI: a golden file per numerics version holding the hash of the model + tables, of the primitive outputs on a fixed
-seed, and of the full output on a fixed text prefix. Every platform job must reproduce all three. Cross-decode test:
+CI on every system: the model fingerprint test (`numerics_pins`), `tn check rope`, and the golden files decoded and
+re-encoded on the CPU. The primitive outputs and the forward hashes on a fixed text prefix are checked by
+`scripts/check_all.sh` on the development machine; CI runs `tn check prims` on the runner's adapter as information only. Cross-decode test:
 compress on platform A, decompress on platform B, for every pair in the matrix (once the coder exists).
 
 Watch points: WGSL integer overflow wraps (we never overflow); `countLeadingZeros`, `dot4I8Packed` and arithmetic `>>` on
@@ -244,6 +250,7 @@ version 1 is frozen and pairs with numerics-1 (docs/NUMERICS.md): files of forma
 later release. Any change to how bits are produced or interpreted gets a new format or numerics version. A decoder
 refuses a version it does not implement; old versions stay supported as long as their files must decode. Draft
 files (format version 0, `numerics-1-draft`) of 0.1.0-preview.1 still open in this release but carry no promise.
+The model fingerprint (`tn info`, pinned in docs/NUMERICS.md) is not stored in files; a test pins it.
 
 ## Performance notes
 
