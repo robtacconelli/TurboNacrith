@@ -41,6 +41,20 @@ release. Draft files from 0.1.0-preview.1 (format version 0) still open in this 
   before and after these changes.
 - 32-bit x86 without SSE2 is refused at build time (its floating point rounds differently).
 
+### Desktop app
+
+- A PC that has only a software graphics device (such as the Microsoft Basic Render Driver) showed a white
+  window that closed after a few seconds with 0.1.0-preview.1 (one report; not reproduced on the build systems,
+  cause unknown). New drawing mode `software`: the processor draws the window, without a graphics driver. It is
+  used automatically when the only graphics adapters are software ones, after a start that crashed before its
+  window was ready, and when the graphics card cannot open the window. `--renderer gpu|software` or
+  `TURBONACRITH_RENDERER` forces one. See [docs/GUI.md](docs/GUI.md). Not yet confirmed on the PC of the report.
+- The app keeps a log (`turbonacrith-gui.log` in its settings folder, with the previous start's log next to it):
+  start stages, adapters, drawing mode, first frame, panics with a backtrace and, on Windows, crashes with the
+  module they happened in. A failed start or a panic is shown in a message box that names the log.
+- CI and the release workflow now start the packaged app on every platform and check that it draws, stays up
+  and closes cleanly.
+
 ### Fixes
 
 - Archive extraction: a symbolic link whose target passes through another link (`d/up -> ..`, then
