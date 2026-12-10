@@ -3966,6 +3966,7 @@ dependencies = [
  "egui_extras",
  "egui_kittest",
  "libc",
+ "log",
  "open",
  "rfd",
  "serde",
