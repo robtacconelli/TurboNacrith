@@ -303,7 +303,9 @@ was built so that this cannot happen silently, and so that such a PC gets a work
     (`WM_CLOSE`), elsewhere by the hidden option `--exit-after <seconds>`.
   - `gui-start.yml` also crashes the app on purpose at its first frame
     (`TURBONACRITH_GUI_TEST_CRASH=1`, a write to address 0) and checks the crash note, the exit
-    code 0xC0000005 and the next start in `software` mode with the notice.
+    code 0xC0000005 and the next start in `software` mode with the notice. On macOS it makes the
+    `gpu` window fail before drawing (`TURBONACRITH_GUI_TEST_GPU_FAIL=1`) and checks the restart in
+    `software` mode.
 
 What was observed (GitHub runners, 2026-12-10):
 - Windows runner (only WARP, Windows build 10.0.26100, release-style build with the static DXC):
