@@ -3,12 +3,10 @@
 //!
 //! Layout: every kernel is a public function that picks an implementation and a portable
 //! `*_ref` function (or inline loop) that is the definition. The x86_64 implementations live
-//! in `mod x86`. An aarch64 NEON version sits beside it as `mod neon` behind
+//! in `mod x86`. There is no NEON implementation: on aarch64 (and on x86_64 without AVX2) the
+//! portable versions run. A NEON version would sit beside `mod x86` as `mod neon` behind
 //! `cfg(target_arch = "aarch64")`, with one more `if vec { return neon::... }` in each public
-//! function (NEON is always present on aarch64, so no run-time test). The 64-bit lane kernels
-//! (`scores`, `probs`) map to two lanes per step: `vmull_u32` for the u32 x u32 products,
-//! `vshlq_u64` with negative counts for the variable right shifts, `vcvtq_f64_u64` for the
-//! quotient estimate. A new implementation is accepted when `cargo test -p tn-cpu` and
+//! function. A new implementation is accepted when `cargo test -p tn-cpu` and
 //! `tn check forward` give the reference results on that machine.
 //!
 //! The per-score work of attention (`scores`, `weights`, `probs`): for each key, the scale

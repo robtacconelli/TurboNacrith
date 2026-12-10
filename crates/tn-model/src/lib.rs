@@ -2,9 +2,15 @@
 //! reference (`ints`), deterministic table generation (`detmath`, `tables`) and
 //! load-time quantization of the BF16 checkpoint to the integer format (`quant`).
 //!
-//! Everything in `ints` is the *definition* of the provisional integer numerics:
+//! Everything in `ints` is the *definition* of the integer numerics (docs/NUMERICS.md):
 //! the CPU backend calls these functions directly and the WGSL kernels mirror
 //! them line by line (see crates/tn-gpu/src/shaders/common.wgsl).
+
+// Load-time quantization and table generation use f64 and rely on correctly rounded IEEE-754
+// double operations. 32-bit x86 without SSE2 does them on the x87 unit with 80-bit
+// intermediates (double rounding), which can give different integers.
+#[cfg(all(target_arch = "x86", not(target_feature = "sse2")))]
+compile_error!("tn-model needs SSE2 on 32-bit x86: x87 floating point does not round f64 operations as IEEE-754 doubles, so the quantized model and the tables could differ (build for i686 with SSE2, or for x86_64)");
 
 pub mod api;
 pub mod config;
