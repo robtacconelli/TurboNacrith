@@ -9,9 +9,10 @@ xz). It runs on any GPU (through Vulkan, Metal or DirectX 12) or on the CPU, and
 machine decodes on any other. It is slow by design (kilobytes per second) and is meant for text you want to
 keep small, not for everyday zipping.
 
-> **Preview.** This is the first public preview (0.1.0-preview.1). The file format is **draft version 0 and
-> not frozen: files made with this preview may not open in later versions.** Keep your originals. `tn info`
-> shows it on every file: "format version 0 (draft: no compatibility promise)".
+> **Preview (0.2.0-preview.1).** Files are written in **format version 1, which is frozen: every later
+> release will open them.** Draft files made with the first preview (0.1.0-preview.1, format version 0) still
+> open in this release, without that promise. `tn info` says which one a file is. The program itself is a
+> preview: keep your originals.
 
 ![The desktop app: a file manager that compresses](docs/screenshots/01-explorer-light.png)
 
@@ -139,15 +140,17 @@ file slightly larger). Per-configuration numbers and the engine's details: [docs
 
 ## Status and limits
 
-- **Preview, draft format.** Format version 0 and the numerics `numerics-1-draft` are not frozen; files made now
-  may not open in later versions. Decisions already taken for the future format version 1: the predictor is the
-  language model alone (no adaptive head), 8-bit attention, at most 32 streams per block by default
-  ([docs/FORMAT.md](docs/FORMAT.md), section 8).
+- **Format version 1, frozen.** Files of format version 1 (numerics-1 (docs/NUMERICS.md), the language model
+  alone, 8-bit attention, window 2048 with 4 sinks) stay readable by every later release
+  ([docs/FORMAT.md](docs/FORMAT.md), section 7). `--att16` and `--adaptive-head` are outside it: they write draft
+  files (format version 0), as do all files of 0.1.0-preview.1. Draft files open in this release but carry no
+  promise. The promise covers decoding: a later release may write other, equally valid bytes for the same input.
 - **Verified bit-identical**: Linux CPU (portable scalar code and AVX2), an NVIDIA RTX 5060 (Vulkan) and lavapipe
   (Mesa's software Vulkan) on every check of the project's test set; files made on a real Windows PC (Intel Iris
   Plus graphics, Vulkan) are byte-identical to the Linux files.
-- **On GitHub's CI machines**: on the CPU, the 9 golden files decode and re-encode identically and the reference
-  sample compresses to the same 697 bytes (SHA-256 `0dfedfc6...cf378a3e`) on Linux x86-64, Windows x86-64 (AVX2),
+- **On GitHub's CI machines** (measured for 0.1.0-preview.1, draft format; 0.2.0-preview.1 has not run there yet):
+  on the CPU, the 9 golden files decode and re-encode identically and the reference sample compressed to the same
+  697 bytes on Linux x86-64, Windows x86-64 (AVX2),
   macOS on Apple Silicon (portable scalar code) and macOS on Intel. Metal: the 9 golden files are identical on the
   Apple Silicon machine's GPU, a virtual GPU ("Apple Paravirtual device") rather than a physical Mac, also with the
   x86-64 package under Rosetta 2. GitHub's Intel macOS runner has a virtual GPU (Apple Paravirtual device) that
@@ -198,7 +201,7 @@ format is new and does not read Nacrith files. See [NOTICE](NOTICE).
 | [docs/GUI.md](docs/GUI.md) | the desktop app |
 | [docs/DESIGN.md](docs/DESIGN.md) | architecture, determinism rules, library API for front ends |
 | [docs/NUMERICS.md](docs/NUMERICS.md) | the integer scheme and its pinned operation order |
-| [docs/FORMAT.md](docs/FORMAT.md) | the `.tnc` container (draft v0) and the open points before v1 |
+| [docs/FORMAT.md](docs/FORMAT.md) | the `.tnc` container, format version 1 (frozen), and the draft version 0 |
 | [docs/CODER.md](docs/CODER.md) | the range coder |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | building, tests, golden files, engine state and speed notes |
 | [docs/WINDOWS_BUILD.md](docs/WINDOWS_BUILD.md) | the Linux cross-build for Windows; diagnosing a GPU device that stops |

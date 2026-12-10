@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Release notes for version $1 (without the leading v): a fixed header with the preview warning
+# Release notes for version $1 (without the leading v): a fixed header with the preview and format note
 # and the packages, then the version's section of CHANGELOG.md. Prints Markdown.
 set -euo pipefail
 VERSION=$1
@@ -13,8 +13,9 @@ if [ -z "$SECTION" ]; then
 fi
 cat <<EOF
 > [!WARNING]
-> **Preview.** The \`.tnc\` file format is **draft version 0 and not frozen**: files made with this release may
-> not open in later versions. Keep your originals.
+> **Preview.** The programs are a preview; keep your originals. Files are written in \`.tnc\` **format version 1,
+> which is frozen**: every later release will open them. Draft files (format version 0: those of 0.1.0-preview.1,
+> and those written with \`--att16\` or \`--adaptive-head\`) still open in this release but carry no promise.
 
 | package | for |
 |---|---|

@@ -1,7 +1,7 @@
 # The `.tnc` entropy coder: `rc56` (coder id 1)
 
-> **Status: DRAFT, like the rest of format version 0.** Once format version 1 is released this text is frozen:
-> the coder is part of how bits are interpreted, so any change gets a new coder id.
+> **Status: frozen with format version 1 (2026-12-10).** The coder is part of how bits are interpreted, so any
+> change gets a new coder id. Draft files (format version 0) use the same coder.
 
 This document is normative. The reference implementation is `crates/tn-codec/src/rc.rs`. Its tests include an
 independent big-number encoder that must produce the same bytes.
@@ -136,7 +136,18 @@ streams, and corrupt streams are rejected by checksums, not by the coder.)
 `target` depends only on the coder state, not on the counts. A backend can therefore be asked for "the symbol whose
 interval contains `target`" and compute the answer where the distribution lives (`Backend::forward_cdf`).
 
-After the last symbol of a stream the decoder has read every byte of it. A decoder may treat unread bytes as an error.
+After the last symbol of a stream the decoder has read every byte the encoder wrote, with at least 6 positions to
+spare. Proof: let `s` be the number of renormalization steps (iterations of the `while` loop) over all symbols of the
+stream. `range` evolves the same way in the encoder and the decoder, so `s` is the same in both. The decoder reads
+`7 + s` positions (7 at initialization, one per step). The encoder calls `shift_low()` `s` times while coding and
+`k + 1` times in `finish()` (`k` is 0 or 1). The bytes it can emit are the initial `cache` (0, not stored) and one
+byte per call, except that the byte of the last call stays in `cache` and is never emitted. So it stores at most
+`s + k <= s + 1` bytes, before trailing zeros are removed, and `s + 1 <= 7 + s - 6`.
+
+So in a valid stream no byte is left unread. **Format version 1: a reader refuses a stream whose length exceeds the
+positions its decoder has read** (FORMAT.md section 3). Draft files are not checked. This does not make a stream
+canonical: other bytes that the decoder does read may decode to other symbols, which the block checksum catches.
+The reference tests check the bound on random streams (`rc.rs`, `roundtrip`: read position >= length + 6).
 
 ## 5. Test vectors
 

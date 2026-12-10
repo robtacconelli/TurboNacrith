@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.2.0-preview.1 (2026-12)
+
+The `.tnc` file format is frozen as **format version 1**. Files of format version 1 stay readable by every later
+release. Draft files from 0.1.0-preview.1 (format version 0) still open in this release but carry no promise.
+
+### Format version 1
+
+- Format version 1 with numerics `numerics-1`: the language model alone, 8-bit attention, window 2048 with 4 sinks.
+  The default settings write it. [docs/FORMAT.md](docs/FORMAT.md) is its normative description, with the limits a
+  reader must accept, the model table (repository, revision, SHA-256 of the files, and of the derived token table),
+  the extension points, and what changed from the draft.
+- `--att16` and `--adaptive-head` are not part of it: they write draft files (format version 0,
+  `numerics-1-draft`), and compress prints a warning line. `tn info` and the app's file details say whether a file
+  is the frozen format or a draft.
+- Stricter reading of version 1 files: shortest-form varints, reserved flag bits 0, no explicit single-file
+  CONTENT section, nothing after a Brotli stream, every byte of a coder stream read, modes and attributes in range.
+  Draft files are read as before.
+- Limits: blocks at most 64 MiB (`--block-size` above 64M is refused), windows above 2048 are refused for every
+  version (with 65,536 equal keys the AVX2 and portable CPU code gave different results). The writer checks the
+  header and the end record against the limits before it writes them. Reading reserves memory only for bytes that
+  are present, not for sizes a file claims.
+- The promise covers decoding. Re-encoding the golden originals to the same bytes is checked for each release but
+  depends on library versions and writer policy.
+- The model is pinned by repository, revision and SHA-256 and checked on every run. It is downloaded from the
+  model authors' repository; a mirror under the project's control is planned and not in place yet.
+
+### Fixes
+
+- Archive extraction: a symbolic link whose target passes through another link (`d/up -> ..`, then
+  `esc -> d/up/..`) could point outside the destination. Such a link is now skipped with a warning (all versions).
+
+### Tests
+
+- Golden files in two folders: `tests/golden/v1` (frozen; among them one stream of 3,059 tokens, and two hand-built
+  files with archive metadata, a symbolic link, unknown optional sections and a block extension) and
+  `tests/golden/draft` (the files of 0.1.0-preview.1, bytes unchanged, still decoded and re-encoded).
+- Tests for each refusal of version 1, for small hostile files that claim huge sizes, for the token table's
+  SHA-256, and for the escape through a link.
+- The reference sample (`tests/golden/v1/streams.orig`, default settings, CPU) is now 701 bytes, SHA-256
+  `12ff090df9ce233da3dd3425b7fc5463223969457776c64fdfbe52fe29381f84` (697 bytes in 0.1.0-preview.1: a longer
+  creator string, a shorter numerics name). Measured on Linux (CPU, NVIDIA Vulkan, lavapipe); not yet on the
+  other CI systems.
+
+### Known limits
+
+- Archive names that differ only in Unicode normalization (NFC and NFD, as macOS file systems treat them) are not
+  recognized as the same name: with `--force` the second can replace the first file on such a file system.
+  Nothing outside the destination is affected.
+- The other limits of 0.1.0-preview.1 below still apply, except that the format is no longer a draft.
+
 ## 0.1.0-preview.1 (2026-12)
 
 First public preview.

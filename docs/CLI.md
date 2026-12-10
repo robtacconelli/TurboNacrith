@@ -37,11 +37,16 @@ tn --version                                  # release, commit, and the file fo
 - `--streams N` (default 32) and `--min-stream-tokens T` (default 4096): a block is split into one stream per T tokens,
   at most N. Streams are decoded together, so more streams decode faster; each stream start costs about 30 bytes
   on English text. `--streams 1` gives the smallest file and the slowest decompression.
-- `--block-size` (default 4M): blocks are independent, memory is bounded by the block.
-- `--att16`: the int16 attention variant (slightly better, slower, twice the KV memory). Recorded in the header.
-  The future format version 1 is planned with 8-bit attention only (see [FORMAT.md](FORMAT.md), section 8).
-- `--adaptive-head[=K]`: optional per-stream logit bias learned online (NUMERICS.md appendix A). Off by default;
-  planned to be dropped in format version 1, whose predictor is the language model alone.
+- `--block-size` (default 4M, at most 64M, the largest block of format version 1): blocks are independent, memory is
+  bounded by the block.
+- `--att16`: the int16 attention variant (about 0.07 % smaller on alice29, slower, twice the KV memory). Not in
+  format version 1: the output is a draft file (format version 0, no compatibility promise), and compress prints
+  one warning line saying so.
+- `--adaptive-head[=K]`: optional per-stream logit bias learned online (NUMERICS.md appendix A). Off by default.
+  Not in format version 1 either: draft file and warning as for `--att16`.
+- Without these two options the output is format version 1, which every later release reads
+  ([FORMAT.md](FORMAT.md), section 7). `tn info` shows the format version of a file and whether it is frozen or a
+  draft. Draft files of 0.1.0-preview.1 still decompress.
 - Any input round-trips: invalid UTF-8, binary, mixed, empty. Text is coded with the model only where the tokens
   reproduce the bytes exactly; the rest is stored with Brotli or raw.
 - Archives use the same `.tnc` extension (the header says which). The files are coded as one stream, so small text

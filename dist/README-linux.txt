@@ -13,9 +13,11 @@ What it is
   turbonacrith-gui      desktop app (a file manager: select files, Add / Extract)
 
 PREVIEW - please read
-  * The .tnc file format is a DRAFT (format version 0, numerics-1-draft). Files made with
-    this preview may not open with later versions. Keep your originals; do not use it as
-    your only copy of anything.
+  * Files are written in .tnc format version 1, which is frozen: every later release
+    will open them. Files made with the first preview (0.1.0-preview.1) are drafts
+    (format version 0); they still open in this release but may not in later ones, and
+    so may files made with --att16 or --adaptive-head. The program itself is a preview:
+    keep your originals; do not use it as your only copy of anything.
 
 Requirements
   x86-64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 or later and

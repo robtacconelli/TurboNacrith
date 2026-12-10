@@ -34,8 +34,9 @@ cargo build --release -p tn-gui      # target/release/turbonacrith-gui
 
 `tn --version` shows the release name and commit: `TN_BUILD_VERSION` (the tag, set by the release workflow; default
 `<package version>-dev`) and `TN_BUILD_COMMIT` (default `git rev-parse HEAD`). They are not written into files:
-the creator string in a `.tnc` header is `tn <package version>`, and the golden files and the pinned sample hash in
-`scripts/smoke-test.sh` depend on it, so the package version stays `0.1.0` until the format changes.
+the creator string in a `.tnc` header is `tn <package version>`, and the pinned sample hash in
+`scripts/smoke-test.sh` depends on it: a change of the package version changes that hash. The golden files are
+written by `tn golden make`, which sets the creator to `tn golden`, so they do not depend on it.
 
 ## Tests
 
@@ -58,11 +59,20 @@ the tests and the golden check on Linux, Windows and macOS for every push (`.git
 
 ## Golden files
 
-`tests/golden/` holds small `.tnc` files with their originals (`MANIFEST` gives the flags). `tn golden check
-tests/golden` decodes each file and re-encodes each original on every device; every byte must match. They are draft
-goldens: while the format is version 0 they are regenerated (`tn golden make tests/golden`) only when the format or
-the numerics change on purpose, never to make a failing platform pass. Once a format version is released its goldens
-are frozen.
+`tests/golden/v1/` and `tests/golden/draft/` hold small `.tnc` files with their originals (each folder's `MANIFEST`
+gives the flags). `tn golden check tests/golden` checks both folders: it decodes each file and re-encodes each
+original on every device; every byte must match.
+
+- `v1/`: format version 1. These files are frozen: they never change, and every later release must decode them.
+  `long-en` is one stream of 3,059 tokens, so the window of 2048 slides and the sinks are used. `archive-meta` (times,
+  modes, attributes, an empty folder, a symbolic link) and `extensions` (unknown optional sections, a block metadata
+  extension) are built by hand by `cargo test -p tn-codec --test golden_v1` (marked `--hand-built`; `TN_WRITE_GOLDEN=1`
+  writes them) and need no model; `tn golden check` decodes them and the test compares their bytes.
+- `draft/`: the files of 0.1.0-preview.1 (format version 0), bytes unchanged. `--draft-format` in the MANIFEST makes
+  `tn golden` write format version 0 with the frozen settings, so that these originals still re-encode to the same
+  bytes; it is not a `tn compress` option. They show that draft files still open; they carry no promise.
+
+`tn golden make DIR` rewrites a folder's files; never use it to make a failing platform pass, and never on `v1/`.
 
 ## State of the engine (2026-12-09)
 
@@ -81,7 +91,7 @@ are frozen.
 - Reference, 1 stream, raw token stream: a CUDA float engine gives 17,572 B on alice29 with the LLM alone, the integer
   engine 17,599 B (+0.15 %, the price of bit-exact portability). The container adds 344 B (header 226 B). Each extra
   stream costs about 30 B. The optional adaptive head gains at most 0.63 % (k=4; 0.10 % at k=10) on alice29 and on
-  1 MB of enwik8 and needs the logits on the host, so it is off by default (and planned to go in format version 1).
+  1 MB of enwik8 and needs the logits on the host, so it is off by default (not in format version 1: it writes draft files).
 
 ## Speed notes [INDICATIVE]
 

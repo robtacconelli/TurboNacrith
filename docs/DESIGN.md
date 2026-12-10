@@ -236,13 +236,14 @@ i32 are fully specified; the 16 KiB workgroup memory minimum (attention uses 8 K
 limits must be checked); buffer counts per stage (qkv_post and attention use 9 storage buffers; K/V buffers can be merged if
 an adapter allows only 8).
 
-## File format versioning (idea)
+## File format versioning
 
-The stream header carries `model id` (e.g. `HuggingFaceTB/SmolLM2-135M`), `revision` (commit hash of the HF files,
-checked against the safetensors SHA-256 on download), `numerics version` (e.g. `numerics-1-draft`, later `numerics-1`; bumped whenever
-any output bit can change), plus the window and other stream parameters. A decoder refuses a stream whose numerics
-version it does not implement; old numerics versions stay supported as long as their files must decode.
-The model + tables hash can be stored too as a cheap end-to-end guard.
+The file header carries the format version, the numerics version, the model (repository, revision, SHA-256 of the
+weights), the SHA-256 of the tokenizer, and the window and other stream parameters ([FORMAT.md](FORMAT.md)). Format
+version 1 is frozen and pairs with numerics-1 (docs/NUMERICS.md): files of format version 1 stay readable by every
+later release. Any change to how bits are produced or interpreted gets a new format or numerics version. A decoder
+refuses a version it does not implement; old versions stay supported as long as their files must decode. Draft
+files (format version 0, `numerics-1-draft`) of 0.1.0-preview.1 still open in this release but carry no promise.
 
 ## Performance notes
 

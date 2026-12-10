@@ -138,7 +138,8 @@ test folder; nothing is really compressed (demo backend).
   the dialog. A change of case only is allowed.
 - **Info and Properties.**
   - Info for a `.tnc` shows contents, condition, how it was made, and its checksums; every
-    payload checksum is read.
+    payload checksum is read. "File format" says "version 1 (frozen: every later release opens
+    it)" or, for a draft file, "version 0 (draft: no compatibility promise)".
   - Properties for anything else shows its type, folder, size, date and link target.
 - **Settings** add, compared with the previous version:
   - Show hidden files;

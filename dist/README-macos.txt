@@ -14,9 +14,11 @@ What it is
   turbonacrith-gui      the desktop app's program, for starting it from a terminal
 
 PREVIEW - please read
-  * The .tnc file format is a DRAFT (format version 0, numerics-1-draft). Files made with
-    this preview may not open with later versions. Keep your originals; do not use it as
-    your only copy of anything.
+  * Files are written in .tnc format version 1, which is frozen: every later release
+    will open them. Files made with the first preview (0.1.0-preview.1) are drafts
+    (format version 0); they still open in this release but may not in later ones, and
+    so may files made with --att16 or --adaptive-head. The program itself is a preview:
+    keep your originals; do not use it as your only copy of anything.
   * macOS support is the least tested part of this preview: nobody has run it on a Mac
     yet. It was built and tested only on GitHub's macOS machines (see "What has been
     checked").
