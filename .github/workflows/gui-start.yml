@@ -1,0 +1,67 @@
+# The packaged desktop app on a Windows runner, whose only graphics adapter is WARP (the
+# Microsoft Basic Render Driver, DirectX 12 in software), as on a PC without a hardware GPU.
+# Built as the release builds it (MSVC, static DXC). Each case starts the app, waits, takes
+# screenshots, closes the window and reports what happened (.github/scripts/gui-start.ps1).
+name: GUI start (Windows)
+
+on:
+  push:
+    branches: [fix/gui-software-device]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  # line tables (no other change from the release build) so that a backtrace names functions
+  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+  CARGO_PROFILE_RELEASE_STRIP: none
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ilammy/setup-nasm@v1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-pc-windows-msvc
+      - name: Build (as release.yml)
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p tn-cli -p tn-gui --features tn-cli/static-dxc,tn-gui/static-dxc
+      - name: Devices
+        run: |
+          B=target/x86_64-pc-windows-msvc/release
+          "$B/tn.exe" --version
+          "$B/tn.exe" adapters || true
+      - name: Start the app
+        shell: pwsh
+        run: |
+          $exe = "$PWD\target\x86_64-pc-windows-msvc\release\turbonacrith-gui.exe"
+          $out = "$env:RUNNER_TEMP\gui-start"
+          $s = "$PWD/.github/scripts/gui-start.ps1"
+          & $s -Exe $exe -Name demo-default -AppArgs '--demo' -Out $out
+          & $s -Exe $exe -Name normal-default -Out $out
+          & $s -Exe $exe -Name demo-fxc -AppArgs '--demo' -Env 'WGPU_DX12_COMPILER=fxc' -Out $out
+          & $s -Exe $exe -Name demo-gl -AppArgs '--demo' -Env 'WGPU_BACKEND=gl' -Out $out
+          exit 0
+      - name: Summary
+        if: always()
+        shell: pwsh
+        run: |
+          $r = "$env:RUNNER_TEMP\gui-start\results.txt"
+          if (Test-Path $r) { Get-Content $r; Get-Content $r | ForEach-Object { "- $_" } | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gui-start-windows
+          path: ${{ runner.temp }}/gui-start
+          if-no-files-found: ignore

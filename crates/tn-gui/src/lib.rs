@@ -13,6 +13,7 @@ pub mod backend;
 pub mod browse;
 pub mod config;
 pub mod device;
+pub mod diag;
 pub mod errors;
 pub mod estimate;
 pub mod explorer;
