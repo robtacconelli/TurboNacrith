@@ -1,7 +1,7 @@
 //! Integer numerics primitives: the bit-exact definition shared by all backends.
 //!
-//! This file is the normative definition of numerics-1 (docs/NUMERICS.md + the pinned
-//! operation order documented in docs/NUMERICS_PINNED.md).
+//! This file, with the forward pass in crates/tn-cpu/src/lib.rs, is the normative definition of
+//! numerics-1; docs/NUMERICS.md, section "numerics-1 (frozen)", writes it out.
 //! Rules:
 //! - only integer operations; every rounding is spelled out;
 //! - `u64` is used here for clarity; the WGSL mirror emulates it with `vec2<u32>`;
@@ -266,11 +266,16 @@ pub fn fx24(v: f64) -> Dy {
     r
 }
 
+/// 1/127 truncated to a 32-bit mantissa: floor(2^38 / 127) * 2^-38 (the int8 row scale factor).
+pub const INV127: Dy = Dy { m: 0x8102_0408, e: -38 };
+/// 1/32767 truncated to a 32-bit mantissa: floor(2^46 / 32767) * 2^-46 (the int16 row scale factor).
+pub const INV32767: Dy = Dy { m: 0x8001_0002, e: -46 };
+
 pub fn inv127() -> Dy {
-    Dy::from_f64(1.0 / 127.0)
+    INV127
 }
 pub fn inv32767() -> Dy {
-    Dy::from_f64(1.0 / 32767.0)
+    INV32767
 }
 
 /// Residual add with the clamp to +-2^27.
@@ -475,7 +480,8 @@ pub fn att_out_quant(t: &[i32], inv32767: Dy, out: &mut [i16]) -> Dy {
     row_scale(Dy::from_u32(1).shl(-FX), am, k, inv32767)
 }
 
-/// Final softmax to the coded CDF: counts with total 2^24, min 1, remainder to the first argmax.
+/// Final softmax to the coded CDF: counts with total 2^24, min 1, remainder to the first token
+/// with the largest count.
 /// l: logits Q.16 (natural-log units); lut: round(2^30 * 2^(-i/4096)).
 pub fn cdf_counts(l: &[i32], lut: &[u32], out: &mut [u32]) {
     let mx = *l.iter().max().unwrap() as i64;
@@ -529,6 +535,16 @@ mod tests {
         assert_eq!(qdiv(1, 2, 254, true), -63); // -63.5 -> -63
     }
     #[test]
+    fn row_scale_constants() {
+        // the literals are what the earlier load-time computation gave: the f64 quotient,
+        // truncated to 32 bits
+        assert_eq!(INV127, Dy::from_f64(1.0 / 127.0));
+        assert_eq!(INV32767, Dy::from_f64(1.0 / 32767.0));
+        // and they are floor(2^-e / q), the exact truncation of 1/q
+        assert_eq!(INV127.m as u64, (1u64 << 38) / 127);
+        assert_eq!(INV32767.m as u64, (1u64 << 46) / 32767);
+    }
+    #[test]
     fn cdf() {
         let lut: Vec<u32> = (0..4096).map(|i| (1073741824.0 * 2f64.powf(-(i as f64) / 4096.0)).round() as u32).collect();
         let l = vec![0, 65536, -1 << 30, 65536, 12345];
@@ -536,7 +552,7 @@ mod tests {
         cdf_counts(&l, &lut, &mut c);
         assert_eq!(c.iter().map(|&x| x as u64).sum::<u64>(), CDF_TOTAL);
         assert!(c.iter().all(|&x| x >= 1));
-        assert!(c[1] > c[3]); // remainder to the first argmax
+        assert!(c[1] > c[3]); // remainder to the first largest count
     }
 }
 
