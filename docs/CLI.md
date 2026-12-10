@@ -17,7 +17,10 @@ tn --version                                  # release, commit, and the file fo
 
 - `--device auto|cpu|gpu|gpu:<adapter name>|gpu#<n>`: `auto` takes the GPU unless the only adapter is a software
   rasterizer. If the GPU has too little free memory for all streams of a block, fewer are decoded together (slower,
-  same bytes).
+  same bytes). Every GPU engine first runs a short self-test against the CPU code (once per process; indicative:
+  about 0.1 s on an RTX 5060, about 2 s on lavapipe); a GPU that gives other results is refused: an explicitly
+  chosen one ends the run with an error that names the adapter and the first difference, `auto` says why in one
+  line and runs on the CPU. `auto` also uses the CPU when the GPU engine cannot be created.
 - `--verify`: decode the result again and compare before keeping it (costs a full decompression).
 - `--no-meta` (archives): store no modification times, permission bits or attributes. The archive then depends only
   on names and contents and is byte-identical on every system. Without it, an archive stores the times and what the
@@ -82,7 +85,8 @@ selects lavapipe.
 | `TURBONACRITH_MODEL_DIR` | model folder (same as `--model-dir`) |
 | `HF_ENDPOINT` | Hugging Face mirror for the model download |
 | `TN_BACKENDS` | comma list of `vulkan`, `dx12`, `metal`, `gl`: the graphics APIs whose adapters are listed (default Vulkan, Metal, DirectX 12) |
-| `TN_GPU_VERBOSE=1` | same as `tn devices --verbose`: every GPU setup stage with its time on stderr (also for the GUI) |
+| `TN_GPU_VERBOSE=1` | same as `tn devices --verbose`: every GPU setup stage with its time on stderr (also for the GUI), including the self-test's calls and result |
+| `TN_GPU_SELFTEST=0` | for diagnosis only: skip the GPU self-test. It exists because a GPU that computes integers wrongly (one did on a CI machine) writes files no other machine can decode; with the test off nothing catches that. Use it only to look at such a device, never for files you keep |
 | `WGPU_DX12_COMPILER` | `fxc`, `dxc` (a `dxcompiler.dll` next to the program) or `staticdxc` (built in, Windows release builds): the DirectX 12 shader compiler (read by wgpu; default: the built-in DXC if present, else a `dxcompiler.dll`, else FXC) |
 | `TURBONACRITH_CONFIG_DIR` | where the desktop app keeps `gui.json` |
 

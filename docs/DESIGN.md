@@ -73,18 +73,37 @@ Library API for front ends (see the crate docs of `tn-runtime` for a complete ex
 - Errors are `anyhow::Error` carrying typed values; never match message text. `tn_runtime::error_kind(&err)` returns
   `Cancelled`, `Codec(&CodecError)` (output exists, unsafe archive entry, duplicate input, archive / single-file mix-up,
   entry checksum), `Format(&FormatError)` (not a `.tnc`, unsupported version, truncated, corrupt), `Model(&ModelError)`
-  (unknown, missing, mismatch, download), `Gpu(&GpuError)` (out of memory, device lost, device error, no such adapter), `Io`, `Other`.
+  (unknown, missing, mismatch, download), `Gpu(&GpuError)` (out of memory, device lost, device error, no such adapter, wrong results), `Io`, `Other`.
   Messages are neutral; the CLI adds its own hints (`--force`, `tn model download`).
 - GPU failures are errors, not panics: `tn_gpu::Gpu` installs wgpu's uncaptured-error and device-lost callbacks and every
   later call on that device returns the recorded `GpuError`. When an engine does not fit in device memory,
   `LocalProvider` halves the number of streams stepped together until it does (decoding then runs in several groups);
   only if one stream does not fit is `GpuError::OutOfMemory` returned. The provider stays usable after an error.
+- **GPU self-test** (`tn_runtime::selftest`). Before a GPU engine is handed out for the first time in a process, a
+  fixed token sequence runs through it and through the CPU backend, the reference of the numerics, and every logit
+  and every CDF answer must be identical. The calls are chosen from the engine's own dispatch lists
+  (`GpuBackend::kernels_for`) so that every compiled pipeline a call of any row count can reach runs once: position
+  0 alone (a device that gets everything wrong is refused after one row), a prefill up to position
+  `att_chunk() + 7` (two attention chunks), decoding calls of 1, 2, 3 and 5 rows (`gemm_v1/2/4/8` and the small
+  attention kernels; `gemm_tiled` and the 64-thread attention kernels come from the prefill) and one call with
+  the CDF on the device: 7 calls, 152 rows. The CPU reference is computed on another thread while the engine is
+  created. Positions past the attention window (ring wrap-around, sinks) are not exercised. A mismatch is
+  `GpuError::WrongResults` (adapter, graphics API, first difference); an adapter that failed is refused at once
+  for the rest of the process, one that passed is not tested again unless a later engine can reach a pipeline the
+  test did not run. To give the prefill one call, a GPU engine made while a test is due has at least that many
+  rows per call. `TN_GPU_SELFTEST=0` turns it off (diagnosis only). Added time, indicative: about 0.1 s on the
+  RTX 5060, about 2 s on lavapipe.
+- **Device rules.** An explicitly chosen GPU (`gpu`, `gpu:<name>`, `gpu#<n>`) returns its error. `auto` takes the
+  GPU unless the only adapter is a software rasterizer, and falls back to the CPU, saying why in one line
+  (`Hooks::say`), when the adapter probe fails, when the engine cannot be created (after the retries with fewer
+  streams) or when the self-test fails. `LocalProvider::set_cpu_fallback` gives a GPU picked on the user's behalf
+  (the desktop app's Automatic) the same fallback; `take_fallback()` tells the application what happened.
 - `tn_runtime::devices()`: `auto`, the CPU and every wgpu adapter with name, backend and kind; pass a `DeviceInfo::id`
   to `LocalProvider::new` / `with_hooks`. Ids are `gpu:<adapter name>`, or `gpu#<n>` (position in the list) when a name
   alone is ambiguous (one card listed under two APIs, two equal cards). `Hooks` routes messages and model-download progress to the application;
   `LocalProvider::set_progress` points the download at the `Progress` of the next run. `LocalProvider` is `Send` (build
-  it anywhere, use it from one thread at a time); `last_engine()` tells what `auto` chose, the real batch limits and the
-  device memory the engine's buffers take.
+  it anywhere, use it from one thread at a time); `last_engine()` tells what `auto` chose, the real batch limits, the
+  device memory the engine's buffers take and what the self-test did (`SelfTest`).
 - `tn_runtime::benchmark(&mut provider, &progress)` (`tn devices --speed`): compression rate and decoding step time at
   1, 8 and 32 streams, at the start of a stream and with the attention window full, measured in about a second on a
   GPU and several seconds on a CPU; `Speed::decode_secs(streams, longest_stream_tokens)` turns it into an estimate

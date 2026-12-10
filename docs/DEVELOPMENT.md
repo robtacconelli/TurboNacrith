@@ -46,6 +46,7 @@ cargo test --workspace --release        # now also the golden files, the pipelin
                                         # and the GUI's end-to-end test on the CPU
 TN_GOLDEN_DEVICES=cpu cargo test --release -p tn-cli   # golden test on some devices only (default: cpu + every adapter)
 cargo test --release -p tn-runtime --test gpu_errors -- --ignored   # fills the GPU memory: out of memory must be an error
+cargo test --release -p tn-runtime --test selftest   # GPU self-test failure paths (injected fault); TN_GOLDEN_DEVICES picks the GPUs
 ```
 
 The GUI's window tests render offscreen through wgpu, so they need a working adapter (on Linux without a GPU: Mesa's

@@ -158,6 +158,16 @@ test folder; nothing is really compressed (demo backend).
     else the CPU.
   - A saved choice that is now hidden falls back to Automatic, and the app says so.
   - Code: `device::is_experimental`, `hidden_by_default`, `shown_devices`, `menu_label`.
+- **A card that fails the GPU self-test** (it computes wrong results; see DESIGN.md):
+  - Chosen by hand, its measurement or job ends with "This graphics card cannot be used".
+  - With Automatic, the CPU runs the measurement or job instead (`LocalProvider::set_cpu_fallback`),
+    and its figures are stored as the CPU's.
+  - Either way the card is dropped from the device list for the session, the app says why in
+    a notice, and a saved choice of it becomes Automatic. The same happens when Automatic had
+    to give up a card whose engine could not be created.
+  - Code: `RealBackend::after_run`, `CodecBackend::take_notices` / `take_devices_changed`,
+    `Event::Notice`. Test: `real_e2e::real_wrong_gpu_is_refused_and_automatic_measures_the_cpu`
+    (injected fault; needs the model and a GPU, a real one for the Automatic part).
 - **The measuring box** (in the dialog and in the device panel):
   - It shows the elapsed time, a Cancel button and a "Use another device" menu.
   - After 60 s without any visible progress (phase, bytes, download) it says in plain

@@ -20,6 +20,12 @@ First public preview.
 - The model is downloaded on first use from Hugging Face at a pinned revision and verified by SHA-256.
 - Release packages for Linux x86-64, Windows x86-64 and macOS (Apple Silicon and Intel), each smoke-tested on its
   platform before upload (CPU compression of a fixed sample must give the Linux reference bytes).
+- A GPU self-test before a GPU engine is first used in a process: a short fixed token sequence through the GPU
+  and the CPU code, every logit and CDF answer compared. A GPU that gives other results is refused (`--device
+  auto` and the app's Automatic then use the CPU and say why); `tn devices --speed` and the app's device
+  measurement report it as not usable. About 0.1 s on an RTX 5060, about 2 s on lavapipe (indicative).
+  `TN_GPU_SELFTEST=0` skips it, for diagnosis only.
+- `auto` falls back to the CPU when the GPU engine cannot be created (for example a shader compiler error).
 
 ### Verified
 
@@ -27,13 +33,20 @@ First public preview.
   for every check of the project's test set.
 - Files made on a real Windows PC (Intel Iris Plus, Vulkan) are byte-identical to the Linux files.
 - CI on every change: tests, and decode + re-encode of the golden files on the CPU, on Linux, Windows and macOS
-  (Apple Silicon).
+  (Apple Silicon and Intel): 9 of 9 identical on each, and the reference sample gives the same 697 bytes.
+- Metal on GitHub's Apple Silicon machine (a virtual GPU, "Apple Paravirtual device", not a physical Mac): the 9
+  golden files are identical, also with the x86-64 package under Rosetta 2.
 
 ### Known problems and limits
 
-- DirectX 12 on an Intel Iris Plus never finished measuring the device (most likely the FXC shader compiler of the
-  earlier test build). The Windows release links DXC instead; not yet tried on that machine.
-- Never run: a real Mac (Metal), AMD GPUs, ARM CPUs other than GitHub's macOS machines. ARM CPUs run the portable
+- The virtual GPU of GitHub's Intel macOS machine computes integers wrongly (29,033,077 of 34,603,008 outputs of
+  `tn check prims` differ); the GPU self-test exists to refuse such a device.
+- DirectX 12 on Microsoft's software adapter (WARP) does not run the engine with either shader compiler: FXC crashed
+  at the first forward pass; with DXC, as released, a pipeline fails to compile and the device is reported as not
+  usable. The primitives check there: 0 mismatches over 1,048,576 inputs.
+- DirectX 12 on an Intel Iris Plus hung with an FXC build; Vulkan on that chip is byte-identical. The Windows
+  release links DXC; not yet tried on that machine.
+- Never run: a physical Mac, AMD GPUs, ARM CPUs other than GitHub's macOS machines. ARM CPUs run the portable
   scalar code (no NEON kernels): slower, same results.
 - Slow by design: kilobytes per second on a GPU, much slower on a CPU, decompression slower than compression.
 - Unsigned binaries (SmartScreen and Gatekeeper warnings), no installer, no file associations.

@@ -81,6 +81,10 @@ out, and integer lookup tables for exp, SiLU and RoPE generated with its own det
 evaluation, so any tiling, thread count or batch split gives the same bits. The same integer expressions run as
 WGSL compute shaders on the GPU (wgpu) and as scalar or AVX2 code on the CPU. The cost of this, measured on
 alice29.txt with one stream, is 0.15 % of file size against a floating-point CUDA engine.
+A GPU that still gets integers wrong would write files no other machine can read, so every GPU engine first runs
+a self-test: a short fixed token sequence goes through the GPU and through the CPU code, and every output must be
+identical; otherwise the GPU is refused (`auto` then uses the CPU). It adds about 0.1 s on the RTX 5060 and
+about 2 s on lavapipe (indicative).
 Details: [docs/DESIGN.md](docs/DESIGN.md), [docs/NUMERICS.md](docs/NUMERICS.md).
 
 **Streams.** Predicting token after token is sequential, which makes decompression slow. A block of text is
@@ -134,14 +138,21 @@ file slightly larger). Per-configuration numbers and the engine's details: [docs
   ([docs/FORMAT.md](docs/FORMAT.md), section 8).
 - **Verified bit-identical**: Linux CPU (portable scalar code and AVX2), an NVIDIA RTX 5060 (Vulkan) and lavapipe
   (Mesa's software Vulkan) on every check of the project's test set; files made on a real Windows PC (Intel Iris
-  Plus graphics, Vulkan) are byte-identical to the Linux files. CI runs the tests and decodes and re-encodes the
-  golden files on the CPU on Linux, Windows and macOS (Apple Silicon) for every change, and records what the GPU
-  adapters of those machines do (see the release notes for the results).
-- **Known problem: DirectX 12.** On the one Intel chip tried, the DirectX 12 device never finished measuring
-  (most likely the old FXC shader compiler; the earlier test build had no DXC). The Windows release build links
-  DXC; whether that helps there is not known. The desktop app lists a card through Vulkan when it has a Vulkan
-  driver. If a device hangs or fails, choose the CPU and please report it.
-- **Never run**: a real Mac (Metal), AMD GPUs, ARM CPUs on Linux or Windows. ARM CPUs (Apple Silicon included) have
+  Plus graphics, Vulkan) are byte-identical to the Linux files.
+- **On GitHub's CI machines**: on the CPU, the 9 golden files decode and re-encode identically and the reference
+  sample compresses to the same 697 bytes (SHA-256 `0dfedfc6...cf378a3e`) on Linux x86-64, Windows x86-64 (AVX2),
+  macOS on Apple Silicon (portable scalar code) and macOS on Intel. Metal: the 9 golden files are identical on the
+  Apple Silicon machine's GPU, a virtual GPU ("Apple Paravirtual device") rather than a physical Mac, also with the
+  x86-64 package under Rosetta 2. The Intel machine's virtual GPU computes integers wrongly (29,033,077 of
+  34,603,008 outputs of the primitives check differ); the GPU self-test exists to refuse such a device.
+- **Known problem: DirectX 12.** On Microsoft's software adapter (WARP, the Windows CI machine) the engine does not
+  run with either shader compiler: a build with FXC crashed at the first forward pass, and with DXC, as in the
+  Windows release, a pipeline fails to compile and the device is reported as not usable; the primitives check
+  there has 0 mismatches over 1,048,576 inputs. On one Intel Iris Plus the DirectX 12 device hung with an FXC
+  build; Vulkan on that same chip is byte-identical. Whether DXC helps on that chip is not known. The desktop app
+  lists a card through Vulkan when it has a Vulkan driver. If a device hangs or fails, choose the CPU and please
+  report it.
+- **Never run**: a physical Mac, AMD GPUs, ARM CPUs on Linux or Windows. ARM CPUs (Apple Silicon included) have
   no hand-written vector kernels yet: the portable scalar code runs there, slower but exact by construction.
 - Large inputs are slow, above all to decompress on a CPU. Memory is bounded by the block size (4 MiB by default).
 - No installer, no file associations, unsigned binaries.
