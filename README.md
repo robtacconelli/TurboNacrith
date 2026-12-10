@@ -81,10 +81,17 @@ out, and integer lookup tables for exp, SiLU and RoPE generated with its own det
 evaluation, so any tiling, thread count or batch split gives the same bits. The same integer expressions run as
 WGSL compute shaders on the GPU (wgpu) and as scalar or AVX2 code on the CPU. The cost of this, measured on
 alice29.txt with one stream, is 0.15 % of file size against a floating-point CUDA engine.
-A GPU that still gets integers wrong would write files no other machine can read, so every GPU engine first runs
-a self-test: a short fixed token sequence goes through the GPU and through the CPU code, and every output must be
-identical; otherwise the GPU is refused (`auto` then uses the CPU). It adds about 0.1 s on the RTX 5060 and
-about 2 s on lavapipe (indicative).
+A GPU that still gets integers wrong would write files no other machine can read. So a GPU runs a self-test
+before its first job (a short fixed token sequence goes through the GPU and through the CPU code, and every output
+must be identical) and the same test again after each compression, before the file is kept. A GPU that fails
+either is refused and nothing it computed is kept; `auto` then uses the CPU and does the job again. Indicative
+cost: the first test about 0.1 s on the RTX 5060 and 2 s on lavapipe, once per process; the one after each
+compression about 0.06 s and 1.9 s. Not covered: an error that comes and goes between the two tests, positions
+past the attention window, and a device that hangs (there is no time limit yet: the job has to be cancelled, and
+nothing wrong is written). `tn decompress` checks every block and the whole content against their checksums
+before it keeps the output, so reading a file back on the CPU (`tn decompress FILE --device cpu`, or the app's
+Test with the CPU) is the full check of a file you intend to keep as the only copy; `tn compress --verify` reads it
+back on the same device.
 Details: [docs/DESIGN.md](docs/DESIGN.md), [docs/NUMERICS.md](docs/NUMERICS.md).
 
 **Streams.** Predicting token after token is sequential, which makes decompression slow. A block of text is
@@ -143,8 +150,10 @@ file slightly larger). Per-configuration numbers and the engine's details: [docs
   sample compresses to the same 697 bytes (SHA-256 `0dfedfc6...cf378a3e`) on Linux x86-64, Windows x86-64 (AVX2),
   macOS on Apple Silicon (portable scalar code) and macOS on Intel. Metal: the 9 golden files are identical on the
   Apple Silicon machine's GPU, a virtual GPU ("Apple Paravirtual device") rather than a physical Mac, also with the
-  x86-64 package under Rosetta 2. The Intel machine's virtual GPU computes integers wrongly (29,033,077 of
-  34,603,008 outputs of the primitives check differ); the GPU self-test exists to refuse such a device.
+  x86-64 package under Rosetta 2. GitHub's Intel macOS runner has a virtual GPU (Apple Paravirtual device) that
+  computes correctly at first and returns zeros or stalls later in the same job; the self-test refused it whenever
+  it had gone wrong, and one run stalled until it was cancelled. No physical Intel Mac has been tried: on an Intel
+  Mac prefer `--device cpu` until one has.
 - **Known problem: DirectX 12.** On Microsoft's software adapter (WARP, the Windows CI machine) the engine does not
   run with either shader compiler: a build with FXC crashed at the first forward pass, and with DXC, as in the
   Windows release, a pipeline fails to compile and the device is reported as not usable; the primitives check

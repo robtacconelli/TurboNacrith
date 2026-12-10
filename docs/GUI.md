@@ -165,6 +165,10 @@ test folder; nothing is really compressed (demo backend).
   - Either way the card is dropped from the device list for the session, the app says why in
     a notice, and a saved choice of it becomes Automatic. The same happens when Automatic had
     to give up a card whose engine could not be created.
+  - A card that passes before a job but fails the closing check after it ("This graphics card stopped working
+    correctly"): chosen by hand, the job fails and no file is written; with Automatic the job is done again on
+    the CPU (the live line then shows the CPU). Test:
+    `real_e2e::real_gpu_that_goes_wrong_during_a_job_writes_nothing`.
   - Code: `RealBackend::after_run`, `CodecBackend::take_notices` / `take_devices_changed`,
     `Event::Notice`. Test: `real_e2e::real_wrong_gpu_is_refused_and_automatic_measures_the_cpu`
     (injected fault; needs the model and a GPU, a real one for the Automatic part).

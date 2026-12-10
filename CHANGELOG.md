@@ -25,6 +25,12 @@ First public preview.
   auto` and the app's Automatic then use the CPU and say why); `tn devices --speed` and the app's device
   measurement report it as not usable. About 0.1 s on an RTX 5060, about 2 s on lavapipe (indicative).
   `TN_GPU_SELFTEST=0` skips it, for diagnosis only.
+- A closing check: the same test again after each compression on a GPU, before the end of the file is written.
+  If it fails, nothing is kept (no file, no `.part`); an explicitly chosen GPU ends with an error, `auto` and the
+  app's Automatic do the job again on the CPU. About 0.06 s on an RTX 5060, about 1.9 s on lavapipe
+  (indicative). Decompression needs no closing check: every block and the whole content are checked against
+  their checksums before the output is kept; when a block fails its checksum on a GPU, the check runs to tell a
+  device that went wrong from a damaged file.
 - `auto` falls back to the CPU when the GPU engine cannot be created (for example a shader compiler error).
 
 ### Verified
@@ -39,8 +45,14 @@ First public preview.
 
 ### Known problems and limits
 
-- The virtual GPU of GitHub's Intel macOS machine computes integers wrongly (29,033,077 of 34,603,008 outputs of
-  `tn check prims` differ); the GPU self-test exists to refuse such a device.
+- GitHub's Intel macOS runner has a virtual GPU (Apple Paravirtual device) that computes correctly at first and
+  returns zeros or stalls later in the same job; the self-test refused it whenever it had gone wrong, and one run
+  stalled until it was cancelled (`tn check prims` there: 29,033,077 of 34,603,008 outputs differ). No physical
+  Intel Mac has been tried: on an Intel Mac prefer `--device cpu` until one has.
+- The GPU checks do not cover an error that comes and goes between the test before a job and the one after it,
+  positions past the attention window, or a device that hangs: there is no time limit yet, the job has to be
+  cancelled (nothing wrong is written). Reading a file back with `tn decompress` on the CPU (or the app's Test) is
+  the full check of a file kept as the only copy; `--verify` reads it back on the same device.
 - DirectX 12 on Microsoft's software adapter (WARP) does not run the engine with either shader compiler: FXC crashed
   at the first forward pass; with DXC, as released, a pipeline fails to compile and the device is reported as not
   usable. The primitives check there: 0 mismatches over 1,048,576 inputs.

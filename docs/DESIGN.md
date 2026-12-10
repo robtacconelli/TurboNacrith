@@ -93,6 +93,23 @@ Library API for front ends (see the crate docs of `tn-runtime` for a complete ex
   test did not run. To give the prefill one call, a GPU engine made while a test is due has at least that many
   rows per call. `TN_GPU_SELFTEST=0` turns it off (diagnosis only). Added time, indicative: about 0.1 s on the
   RTX 5060, about 2 s on lavapipe.
+- **Closing check** (`ModelProvider::closing_check`, `selftest::closing_check`). A device can pass the test and go
+  wrong later in the same job (GitHub's Intel macOS runner did: zeros or a stall after a pass), so `compress` runs
+  the same test again on its engine after the last block and before the end record is written, whatever passed
+  before. It compares with a digest of the CPU reference kept per model and options for the process (a 64-bit
+  hash of each position's logits and that position's CDF answer: about 4 KB, instead of the 33 MB of logits); only
+  to name a difference it computes the full reference again. A failure is `GpuError::WrongResultsLater`, recorded
+  like an opening failure; the output is not kept (`files::PartFile` removes the `.part`). With `auto` or
+  `set_cpu_fallback` the provider then moves to the CPU, and the file-level entry points (`files::compress_*`,
+  `decompress_file`, `extract_archive*`, `test_file`) do the whole job again once when
+  `ModelProvider::redo_elsewhere` says so; `compress` alone cannot (its input is a stream) and returns the error,
+  after which the provider hands out CPU engines. Decompression has no closing check: every payload, every
+  decoded block and the whole content are checked against their checksums before the output is kept (a
+  `.part` is renamed, extracted files stay, only after the run succeeded), so wrong numbers cannot produce kept
+  output; when a block fails its checksum, `decompress` runs the check to report a device that went wrong
+  instead of a damaged file. Not covered: an error that comes and goes between the two tests, positions past the
+  window, a device that hangs (no time limit; the job must be cancelled). Added time per compression,
+  indicative: about 0.06 s on the RTX 5060, 1.9 s on lavapipe.
 - **Device rules.** An explicitly chosen GPU (`gpu`, `gpu:<name>`, `gpu#<n>`) returns its error. `auto` takes the
   GPU unless the only adapter is a software rasterizer, and falls back to the CPU, saying why in one line
   (`Hooks::say`), when the adapter probe fails, when the engine cannot be created (after the retries with fewer
