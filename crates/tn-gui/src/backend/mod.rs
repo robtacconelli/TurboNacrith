@@ -340,6 +340,14 @@ impl Live {
     pub fn set_device(&self, d: Option<DeviceInfo>) {
         *self.device.lock().unwrap() = d;
     }
+    /// The device shown for the job: after a graphics card was given up for the CPU (see
+    /// `LocalProvider::set_cpu_fallback`), the CPU.
+    pub fn engine_is_cpu(&self) {
+        let mut d = self.device.lock().unwrap();
+        if d.as_ref().is_some_and(|d| d.kind.is_gpu()) {
+            *d = Some(DeviceInfo::cpu(crate::device::cpu_threads()));
+        }
+    }
 }
 
 /// What a finished job did.

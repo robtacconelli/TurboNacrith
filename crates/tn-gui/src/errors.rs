@@ -215,6 +215,13 @@ impl UserError {
                 Some("Switch the device to CPU or Automatic in the device panel."),
                 d,
             ),
+            K::Gpu(G::WrongResultsLater { .. }) => UserError::new(
+                ErrorKind::GpuUnusable,
+                "This graphics card stopped working correctly",
+                "It gave wrong results in TurboNacrith's check after the job, so what it computed was thrown away and no file was written.",
+                Some("Switch the device to CPU or Automatic in the device panel and start the job again."),
+                d,
+            ),
             K::Gpu(_) => UserError::new(
                 ErrorKind::GpuProblem,
                 "The graphics card had a problem",
@@ -321,6 +328,9 @@ mod tests {
         assert_eq!(wrong.kind, ErrorKind::GpuUnusable);
         assert!(wrong.message.contains("wrong results") && wrong.hint.as_deref().unwrap().contains("CPU"));
         assert!(wrong.details.contains("Apple Paravirtual device (Metal)") && wrong.details.contains("forward call 1 of 10"));
+        let later = of(GpuError::WrongResultsLater { adapter: "Apple Paravirtual device (Metal)".into(), at: "forward call 1 of 7".into() }.into());
+        assert_eq!(later.kind, ErrorKind::GpuUnusable);
+        assert!(later.message.contains("no file was written") && later.hint.as_deref().unwrap().contains("CPU"));
         assert_eq!(of(ModelError::Missing { dir: "/x".into(), files: vec!["model.safetensors".into()], chosen_by: "$TURBONACRITH_MODEL_DIR".into() }.into()).kind, ErrorKind::ModelMissing);
         assert_eq!(of(ModelError::Download { url: "https://example.org/x".into(), reason: "timeout".into() }.into()).kind, ErrorKind::ModelDownload);
         assert_eq!(of(ModelError::Mismatch { path: "/m/model.safetensors".into(), expected_sha256: "aa".into(), found_sha256: "bb".into() }.into()).kind, ErrorKind::ModelMismatch);

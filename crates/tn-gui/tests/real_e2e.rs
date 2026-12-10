@@ -324,3 +324,84 @@ fn real_wrong_gpu_is_refused_and_automatic_measures_the_cpu() {
     assert!(run.app.config.speed_for_mut(&cpu.key()).is_some(), "the CPU's speed was measured");
     assert!(run.app.config.speed_for_mut(&gpu.key()).is_none(), "no speed recorded for the refused GPU");
 }
+
+/// A graphics card that passes the self-test but goes wrong during the job (a fault only the
+/// closing check after the job sees): chosen by hand, the job fails and leaves no file; with
+/// Automatic, the job is done again on the CPU and the card is not offered any more.
+#[test]
+fn real_gpu_that_goes_wrong_during_a_job_writes_nothing() {
+    if installed_model().is_none() {
+        eprintln!("SKIPPED: the model is not installed (set TURBONACRITH_MODEL_DIR, or run `tn model download`)");
+        return;
+    }
+    if std::env::var("TN_GOLDEN_DEVICES").is_ok_and(|d| !d.split(',').any(|x| x.trim().starts_with("gpu"))) {
+        eprintln!("SKIPPED: TN_GOLDEN_DEVICES lists no GPU");
+        return;
+    }
+    let faulty = || -> Box<dyn CodecBackend> {
+        let mut b = RealBackend::new();
+        b.inject_closing_fault();
+        Box::new(b)
+    };
+    let job = |run: &mut Run, dir: &Path| -> JobState {
+        std::fs::write(dir.join("sample.txt"), std::fs::read(sample()).unwrap()).unwrap();
+        run.go(Location::Dir(dir.to_path_buf()));
+        run.select(&["sample.txt"]);
+        run.app.compress_selection();
+        run.until("the time estimate", 300, |app| matches!(&app.dialog, Dialog::Confirm(p) if !p.scanning() && !matches!(p.estimate, PlanEstimate::Measuring)));
+        run.app.confirm_start();
+        let t = Instant::now();
+        while run.app.queue.has_active() {
+            run.tick();
+            assert!(t.elapsed() < Duration::from_secs(300), "job too slow");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        run.app.queue.jobs.last().unwrap().state.clone()
+    };
+    let dir = tn_gui::testutil::temp_dir("real-e2e-closing");
+    let mut run = Run { app: App::new(faulty, ConfigStore::at(&dir.join("config"))), start: Instant::now(), entries: Vec::new() };
+    run.until("devices", 60, |app| app.devices_known);
+    let gpus: Vec<_> = run.app.devices.iter().filter(|d| d.kind.is_gpu()).cloned().collect();
+    let Some(gpu) = gpus.iter().find(|d| d.kind.is_real_gpu()).or(gpus.first()).cloned() else {
+        eprintln!("SKIPPED: no GPU adapter");
+        return;
+    };
+    println!("GPU: {}", gpu.label());
+
+    // chosen by hand: the job fails, nothing is left on disk, the card is dropped
+    run.app.set_device(gpu.choice.clone());
+    match job(&mut run, &dir) {
+        JobState::Failed(e) => {
+            println!("error: {} / {} / {:?} / {}", e.title, e.message, e.hint, e.details);
+            assert_eq!(e.kind, tn_gui::errors::ErrorKind::GpuUnusable, "{e:?}");
+            assert!(e.message.contains("no file was written") && e.details.contains(&gpu.name), "{e:?}");
+        }
+        other => panic!("expected the job to fail, got {other:?}"),
+    }
+    assert!(!dir.join("sample.txt.tnc").exists() && !dir.join("sample.txt.tnc.part").exists(), "something was left on disk");
+    run.until("the new device list", 30, |app| !app.devices.iter().any(|d| d.choice == gpu.choice));
+    println!("notice: {:?}; device now {:?}", run.app.notice, run.app.config.device);
+    assert_eq!(run.app.config.device, DeviceChoice::Auto);
+
+    if !gpu.kind.is_real_gpu() {
+        eprintln!("SKIPPED (the Automatic part): no real GPU");
+        return;
+    }
+    // Automatic, in a fresh session: the job is done again on the CPU
+    let dir = tn_gui::testutil::temp_dir("real-e2e-closing-auto");
+    let mut run = Run { app: App::new(faulty, ConfigStore::at(&dir.join("config"))), start: Instant::now(), entries: Vec::new() };
+    run.until("devices", 60, |app| app.devices_known);
+    run.app.set_device(DeviceChoice::Auto);
+    match job(&mut run, &dir) {
+        JobState::Done(s) => {
+            println!("done: engine {}, device {:?}", s.engine, s.device.as_ref().map(|d| d.label()));
+            assert!(s.device.as_ref().is_some_and(|d| d.kind == tn_gui::device::DeviceKind::Cpu), "{:?}", s.device);
+            assert!(!s.engine.starts_with("gpu"), "{}", s.engine);
+        }
+        other => panic!("expected the job to be done on the CPU, got {other:?}"),
+    }
+    assert!(dir.join("sample.txt.tnc").exists() && !dir.join("sample.txt.tnc.part").exists());
+    run.until("the new device list", 30, |app| !app.devices.iter().any(|d| d.choice == gpu.choice));
+    println!("notice: {:?}", run.app.notice);
+    assert!(run.app.notice.as_ref().is_some_and(|(n, _)| n.contains(&gpu.name) && n.contains("stopped computing correctly") && n.contains("CPU")));
+}

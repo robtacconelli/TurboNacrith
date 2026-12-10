@@ -34,8 +34,9 @@ pub struct RealBackend {
     refused: Vec<String>,
     notices: Vec<String>,
     devices_changed: bool,
-    /// tests of the failure paths: see `inject_selftest_fault`
+    /// tests of the failure paths: see `inject_selftest_fault`, `inject_closing_fault`
     selftest_fault: bool,
+    closing_fault: bool,
 }
 
 impl Default for RealBackend {
@@ -46,7 +47,7 @@ impl Default for RealBackend {
 
 impl RealBackend {
     pub fn new() -> RealBackend {
-        RealBackend { slot: None, devices: None, refused: Vec::new(), notices: Vec::new(), devices_changed: false, selftest_fault: false }
+        RealBackend { slot: None, devices: None, refused: Vec::new(), notices: Vec::new(), devices_changed: false, selftest_fault: false, closing_fault: false }
     }
 
     /// Make the GPU self-test of every engine this backend creates see one wrong value
@@ -54,6 +55,12 @@ impl RealBackend {
     #[doc(hidden)]
     pub fn inject_selftest_fault(&mut self) {
         self.selftest_fault = true;
+    }
+
+    /// The same for the closing check after a job only (`LocalProvider::inject_closing_fault`).
+    #[doc(hidden)]
+    pub fn inject_closing_fault(&mut self) {
+        self.closing_fault = true;
     }
 
     fn device_list(&mut self) -> &[DeviceInfo] {
@@ -102,6 +109,9 @@ impl RealBackend {
             if self.selftest_fault {
                 provider.inject_selftest_fault();
             }
+            if self.closing_fault {
+                provider.inject_closing_fault();
+            }
             self.slot = Some(Slot { device_id: device_id.to_string(), fallback, model_dir: model_dir.map(|p| p.to_path_buf()), provider });
         }
         &mut self.slot.as_mut().unwrap().provider
@@ -114,6 +124,7 @@ impl RealBackend {
         let Some(d) = dev.as_ref().filter(|d| d.kind.is_gpu()) else { return false };
         let why = match f.gpu_error {
             Some(tn_runtime::GpuError::WrongResults { .. }) => "it gives wrong results".to_string(),
+            Some(tn_runtime::GpuError::WrongResultsLater { .. }) => "it stopped computing correctly during the job".to_string(),
             _ => "it could not run the model".to_string(),
         };
         self.refuse(d, &format!("{} is not used: {why}; the CPU was used instead", d.label()));
@@ -280,6 +291,9 @@ impl RealBackend {
         }
         live.set_engine(&speed.engine.name);
         live.set_device_mem(speed.engine.device_bytes);
+        if !speed.engine.is_gpu {
+            live.engine_is_cpu();
+        }
         let dev = dev.unwrap_or_else(|| DeviceInfo::cpu(device::cpu_threads()));
         let steps = |v: &[(usize, f64)]| v.iter().map(|&(n, t)| (n as u64, t)).collect::<Vec<_>>();
         Ok(Calibration {
@@ -359,6 +373,10 @@ impl ModelProvider for Tap<'_> {
     fn engine(&mut self, req: &EngineReq) -> anyhow::Result<Engine> {
         let e = self.inner.engine(req)?;
         self.live.set_engine(&e.name);
+        if self.inner.last_engine().is_some_and(|i| !i.is_gpu) {
+            // "Automatic" gave the graphics card up: the job runs on the CPU
+            self.live.engine_is_cpu();
+        }
         self.live.set_device_mem(self.inner.last_engine().map(|i| i.device_bytes).unwrap_or(0));
         if e.max_seqs < req.max_seqs {
             // the device's memory does not hold this many: the runtime steps the streams in
@@ -371,6 +389,12 @@ impl ModelProvider for Tap<'_> {
     }
     fn recycle(&mut self, engine: Engine) {
         self.inner.recycle(engine)
+    }
+    fn closing_check(&mut self, engine: &mut Engine) -> anyhow::Result<()> {
+        self.inner.closing_check(engine)
+    }
+    fn redo_elsewhere(&mut self) -> bool {
+        self.inner.redo_elsewhere()
     }
 }
 
