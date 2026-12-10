@@ -26,10 +26,12 @@ for k in "--window 2048" "--window 64" "--att16 --window 2048" "--att16 --window
   o=$($T check forward $A --n 300 $k --sinks 4 --backends $BE --splits 1,37,300 2>&1)
   echo "$o" | grep -q "all forward outputs bit-identical" && echo "$o" | grep -q "hash ${PIN[$k]} reference"; ok $? "forward n=300 $k: pinned ${PIN[$k]}, backends $BE"
 done
+declare -A PIN2=(["--window 700"]=fa5e687d1a90e3ab ["--att16 --window 700"]=121fb396e7c27ae3)
 for k in "--window 700" "--att16 --window 700"; do
   o=$($T check forward $A --n 1100 $k --sinks 4 --backends $(cl cpu-simd "$GPU1") --splits 1,550 2>&1)
-  echo "$o" | grep -q "all forward outputs bit-identical"; ok $? "forward n=1100 $k (sinks + key split): $(echo "$o" | grep -o 'hash [0-9a-f]* reference')"
+  echo "$o" | grep -q "all forward outputs bit-identical" && echo "$o" | grep -q "hash ${PIN2[$k]} reference"; ok $? "forward n=1100 $k (sinks + key split): pinned ${PIN2[$k]}"
 done
+o=$($T check rope 2>&1); ok $? "rope: $o"
 o=$($T check cdf $A --backends $(cl cpu-simd cpu-scalar "$GPUS") 2>&1 | tail -1); [ "$o" = "all CDF answers identical" ]; ok $? "cdf att8: $o"
 o=$($T check cdf $A --att16 --backends $(cl cpu-simd "$GPU1") 2>&1 | tail -1); [ "$o" = "all CDF answers identical" ]; ok $? "cdf att16: $o"
 DEV=$(cl cpu cpu-scalar "$GPUS"); [ $QUICK = 1 ] && DEV=$(cl cpu "$GPU1")

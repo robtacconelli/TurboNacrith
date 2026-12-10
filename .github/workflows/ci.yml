@@ -82,6 +82,11 @@ jobs:
       - name: Tests without the model
         run: scripts/ci-tests.sh
 
+      # ---- numerics-1: RoPE rows of every position below 2^24 against the pinned hash (gate) ----
+      - name: "Numerics: RoPE rows below 2^24 (tn check rope)"
+        if: ${{ !cancelled() }}
+        run: '"$TN" check rope'
+
       - name: Model cache
         if: ${{ !cancelled() }}  # the cross-OS checks run even when a unit test failed
         uses: actions/cache@v4
