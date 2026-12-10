@@ -150,6 +150,14 @@ jobs:
             "$PKG/TurboNacrith.app/Contents/MacOS/turbonacrith-gui" --help | head -1
           fi
 
+      - name: "Probe: GPU self-test on the first adapter, and auto on the sample"
+        continue-on-error: true
+        timeout-minutes: 12
+        run: |
+          [ "$RUNNER_OS" = Windows ] && export TN_BACKENDS=dx12
+          export TURBONACRITH_MODEL_DIR="$W/model"
+          .github/scripts/selftest-probe.sh "$W/unpacked/$PKG/tn$X" "$W/probe"
+
       - name: "Probe: DirectX 12 (WARP) with the built-in DXC"
         if: runner.os == 'Windows'
         continue-on-error: true

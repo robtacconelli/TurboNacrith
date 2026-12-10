@@ -5,9 +5,11 @@
 #   - with the real model (pinned revision, cached): the golden files decode and re-encode
 #     identically on the CPU, a fixed sample compresses to the Linux reference bytes, and the
 #     tests run again with the model;
+#   - on Windows, the GUI window suites (flow, screens), single-threaded;
 # Informative only (never fail the run; logs are uploaded as artifacts):
-#   - what the runner's GPU adapter does: `tn devices --speed --verbose`, and the golden check on
-#     that adapter (Metal on macOS, WARP = DirectX 12 in software on Windows, lavapipe on Linux).
+#   - what the runner's GPU adapter does: the GPU self-test (passed, or refused with the reason)
+#     and `auto` on the sample, `tn devices --speed --verbose`, and the golden check on that
+#     adapter (Metal on macOS, WARP = DirectX 12 in software on Windows, lavapipe on Linux).
 name: CI
 
 on:
@@ -110,11 +112,11 @@ jobs:
           TN_GOLDEN_DEVICES: cpu
         run: scripts/ci-tests.sh
 
-      # The runner's only renderer is WARP, which also crashes the compute engine (see the
-      # probes); the same tests pass on Linux, macOS and, as a Windows build, under Wine.
-      - name: "Windows: GUI window tests rendered by WARP (informative)"
+      # The runner's only renderer is WARP. Single-threaded, as here, both suites passed 15/15 on
+      # the runner; in a multi-threaded run their processes crashed while rendering
+      # (STATUS_ACCESS_VIOLATION). The other systems run them with the rest (scripts/ci-tests.sh).
+      - name: "Windows: GUI window tests (flow, screens), single-threaded"
         if: ${{ !cancelled() && runner.os == 'Windows' }}
-        continue-on-error: true
         timeout-minutes: 20
         run: |
           cargo test -p tn-gui --release --locked --no-fail-fast --test flow --test screens -- --test-threads=1 --nocapture 2>&1 | tee "$PROBE/gui-window-tests.log"
@@ -127,6 +129,14 @@ jobs:
         run: |
           "$TN" adapters 2>&1 | tee "$PROBE/adapters.log"
           "$TN" devices 2>&1 | tee "$PROBE/devices.log"
+
+      - name: "Probe: GPU self-test on the first adapter, and auto on the sample"
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 12
+        run: |
+          [ "$RUNNER_OS" = Windows ] && export TN_BACKENDS=dx12
+          .github/scripts/selftest-probe.sh "$TN" "$PROBE"
 
       - name: "Probe: device speed (DirectX 12 = WARP on Windows, FXC compiler)"
         if: always()
@@ -160,7 +170,7 @@ jobs:
             echo "### ${{ matrix.name }}"
             echo '```'
             "$TN" --version 2>/dev/null || true
-            for f in adapters golden-cpu smoke golden-gpu0; do
+            for f in adapters golden-cpu smoke selftest smoke-auto golden-gpu0; do
               [ -f "$PROBE/$f.log" ] && { echo "--- $f"; tail -4 "$PROBE/$f.log"; }
             done
             echo '```'
