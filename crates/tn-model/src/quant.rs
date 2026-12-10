@@ -1,8 +1,10 @@
 //! Load-time quantization of the BF16 checkpoint to the integer format.
 //!
-//! numerics-1. Weights: symmetric int8 per output row, q = round(w * 127 / max|w|) (exact f64
-//! basic operations, so identical everywhere), scale fx24(max|w| / 127). RMSNorm gammas:
-//! round(g * 2^12). V: static per-(layer, kv head, channel) scales from the calibration amax.
+//! numerics-1 (docs/NUMERICS.md, "Load time"). Weights: symmetric int8 per output row,
+//! q = round_ha((w * 127) / max|w|) with correctly rounded f64 operations, scale
+//! fx24(max|w| / 127). RMSNorm gammas: floor(g * 4096 + 0.5). V: static per-(layer, kv head,
+//! channel) scales fx24(amax / qmax) from the calibration file, and inv = 1 / (s * 2^16)
+//! truncated to 32 bits.
 
 use crate::config::ModelConfig;
 use crate::detmath::round_ha;
@@ -71,8 +73,10 @@ pub struct QModel {
 }
 
 /// Calibrated max|v| per [layer][kv][channel] (study/calib_v.pt: float model, 4094 tokens of
-/// enwik8 from offset 20,000,000), shipped as model data.
-const V_AMAX: &[u8] = include_bytes!("../../../data/smollm2-135m.v_amax.f64");
+/// enwik8 from offset 20,000,000), shipped as model data and part of the definition of
+/// numerics-1: 30 * 3 * 64 = 5760 f64 values, little-endian, in that index order (layer
+/// slowest, channel fastest). Its SHA-256 is pinned by a test (tn-runtime, numerics_pins).
+pub const V_CALIBRATION: &[u8] = include_bytes!("../../../data/smollm2-135m.v_amax.f64");
 
 fn v_scales(amax: &[f64], qmax: f64) -> VScales {
     let s: Vec<Dy> = amax.iter().map(|&a| ints::fx24(a / qmax)).collect();
@@ -117,7 +121,7 @@ impl QModel {
         let get = |n: &str| w.get(n).with_context(|| format!("missing tensor {n}"));
         let emb = quant_rows(&[get("model.embed_tokens.weight")?]);
         let head_s = emb.s.clone();
-        let vam: Vec<f64> = V_AMAX.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().unwrap())).collect();
+        let vam: Vec<f64> = V_CALIBRATION.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().unwrap())).collect();
         let per = cfg.n_kv * cfg.head_dim;
         assert_eq!(vam.len(), cfg.n_layers * per, "V calibration size");
         let mut layers = Vec::new();
@@ -141,14 +145,20 @@ impl QModel {
         Ok(QModel { cfg, emb, head_s, layers, gf, tables, consts })
     }
 
-    /// Hash of every integer the model uses (weights, scales, gammas, tables, constants).
-    pub fn hash(&self) -> u64 {
+    /// Fingerprint of every integer the model uses: XXH3-64 (seed 0) of the byte string
+    /// described in docs/NUMERICS.md ("Model fingerprint"). It does not depend on how many RoPE
+    /// rows were precomputed (`rope_max_pos`): the RoPE part is the rows of positions
+    /// 0..FINGERPRINT_ROPE_POSITIONS from `rope_at`.
+    pub fn fingerprint(&self) -> u64 {
         let mut b: Vec<u8> = Vec::new();
+        let put_dy = |b: &mut Vec<u8>, d: &Dy| {
+            b.extend_from_slice(&d.m.to_le_bytes());
+            b.extend_from_slice(&d.e.to_le_bytes());
+        };
         let put_mat = |b: &mut Vec<u8>, m: &QMat| {
             b.extend(m.q.iter().map(|&x| x as u8));
             for s in &m.s {
-                b.extend_from_slice(&s.m.to_le_bytes());
-                b.extend_from_slice(&s.e.to_le_bytes());
+                put_dy(b, s);
             }
         };
         let put_g = |b: &mut Vec<u8>, g: &QGamma| {
@@ -165,16 +175,18 @@ impl QModel {
             put_mat(&mut b, &l.wgu);
             put_mat(&mut b, &l.wd);
             for d in l.v8.s.iter().chain(&l.v8.inv).chain(&l.v16.s).chain(&l.v16.inv) {
-                b.extend_from_slice(&d.m.to_le_bytes());
-                b.extend_from_slice(&d.e.to_le_bytes());
+                put_dy(&mut b, d);
             }
         }
         put_g(&mut b, &self.gf);
-        for d in [self.consts.inv127, self.consts.inv32767] {
-            b.extend_from_slice(&d.m.to_le_bytes());
-            b.extend_from_slice(&d.e.to_le_bytes());
+        put_dy(&mut b, &self.consts.inv127);
+        put_dy(&mut b, &self.consts.inv32767);
+        self.tables.put_luts(&mut b);
+        for p in 0..crate::tables::FINGERPRINT_ROPE_POSITIONS {
+            for v in self.tables.rope_at(p) {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
         }
-        b.extend_from_slice(&self.tables.hash().to_le_bytes());
         crate::hash_bytes(&b)
     }
 }

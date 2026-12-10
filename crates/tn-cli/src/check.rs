@@ -38,6 +38,12 @@ pub enum CheckCmd {
         #[arg(long, default_value = "0,15,29")]
         layers: String,
     },
+    /// RoPE rows of every position below 2^24 against the pinned hash (no model needed)
+    Rope {
+        /// positions 0..N (the pinned hash covers 2^24; other values only print the hash)
+        #[arg(long, default_value_t = tn_model::tables::ROPE_HASH_POSITIONS)]
+        positions: usize,
+    },
     /// full forward pass: backends x batch splits on the first n positions of a file
     Forward {
         file: std::path::PathBuf,
@@ -92,8 +98,29 @@ fn gpu_list(s: &str) -> Vec<&str> {
     s.split(',').filter(|x| !x.is_empty()).collect()
 }
 
+/// `tn check rope`: hash the RoPE rows of positions 0..n (`Tables::rope_rows_hash`, rows from
+/// `rope_at` with 65536 precomputed, as the engine loads them by default) and compare the full
+/// range with the pinned `ROPE_HASH`.
+pub fn rope(n: usize) -> Result<()> {
+    use tn_model::tables::{Tables, ROPE_HASH, ROPE_HASH_POSITIONS, ROPE_THETA};
+    let t0 = std::time::Instant::now();
+    let t = Tables::new(ROPE_THETA, 64, 65536);
+    let h = t.rope_rows_hash(n);
+    let secs = t0.elapsed().as_secs_f64();
+    if n != ROPE_HASH_POSITIONS {
+        println!("rope rows of positions 0..{n}: hash {h:016x} ({secs:.1} s; not the pinned range)");
+        return Ok(());
+    }
+    if h != ROPE_HASH {
+        bail!("rope rows of positions 0..{n}: hash {h:016x}, pinned {ROPE_HASH:016x} ({secs:.1} s)");
+    }
+    println!("rope rows of positions 0..{n}: hash {h:016x} = pinned ({secs:.1} s)");
+    Ok(())
+}
+
 pub fn run(model: &Path, cmd: CheckCmd) -> Result<()> {
     match cmd {
+        CheckCmd::Rope { positions } => rope(positions)?,
         CheckCmd::Prims { n, gpus } => {
             let mut r = Rng(12345);
             let inputs: Vec<[u32; 4]> = (0..n).map(|_| [special(&mut r), special(&mut r), r.u32(), special(&mut r)]).collect();

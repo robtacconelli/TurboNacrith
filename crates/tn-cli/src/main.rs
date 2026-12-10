@@ -97,8 +97,8 @@ enum Cmd {
     },
     /// List wgpu adapters
     Adapters,
-    /// With a FILE: print the header and summary of a .tnc file. Without: model / table
-    /// hashes (numerics fingerprint)
+    /// With a FILE: print the header and summary of a .tnc file. Without: the numerics version
+    /// and the model fingerprint (every integer of the quantized model and its tables)
     Info {
         /// a .tnc file
         file: Option<PathBuf>,
@@ -236,6 +236,8 @@ fn run() -> Result<()> {
             }
             return Ok(());
         }
+        // needs no model
+        Cmd::Check { what: check::CheckCmd::Rope { positions } } => return check::rope(positions),
         Cmd::Adapters => {
             for a in tn_gpu::list_adapters() {
                 println!("{a}");
@@ -349,12 +351,7 @@ fn run() -> Result<()> {
         Cmd::Adapters => unreachable!(),
         Cmd::Info { rope_max_pos, .. } => {
             let m = load_model(&cli.model, rope_max_pos)?;
-            println!(
-                "numerics {}  model+tables hash {:016x}  tables hash {:016x}",
-                tn_model::NUMERICS_VERSION,
-                m.hash(),
-                m.tables.hash()
-            );
+            println!("numerics {}  model fingerprint {:016x}", tn_model::NUMERICS_VERSION, m.fingerprint());
         }
     }
     Ok(())
