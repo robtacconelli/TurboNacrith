@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/tn-model", "crates/tn-cpu", "crates/tn-gpu", "crates/tn-codec", "crates/tn-runtime", "crates/tn-cli", "crates/tn-gui"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0-preview.1"
 edition = "2021"
 license = "Apache-2.0"
 

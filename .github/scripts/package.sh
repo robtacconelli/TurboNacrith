@@ -34,7 +34,7 @@ if [ "$OS" = macos ]; then
   APP=$STAGE/TurboNacrith.app
   mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
   cp "$BIN/turbonacrith-gui" "$APP/Contents/MacOS/turbonacrith-gui"
-  VER=${TN_PACKAGE_VERSION:-0.1.0}
+  VER=${TN_PACKAGE_VERSION:-0.2.0}
   cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

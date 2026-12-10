@@ -14,11 +14,12 @@ WORK=${2:-$(mktemp -d "${TMPDIR:-/tmp}/tn-smoke.XXXXXX")}
 DEVICE=${TN_SMOKE_DEVICE:-cpu}
 mkdir -p "$WORK"
 
-# tests/golden/streams.orig (2,600 B) compressed with default settings: 697 B, made on Linux
-# (CPU AVX2, NVIDIA Vulkan and lavapipe give the same bytes). It depends on the creator
-# string "tn 0.1.0" in the header, so it also catches a changed package version.
-SAMPLE=$ROOT/tests/golden/streams.orig
-WANT=0dfedfc6abc9b42997d729ea974e6b324e25b8d52ecd6bd5bc78e993cf378a3e
+# tests/golden/v1/streams.orig (2,600 B) compressed with default settings: 701 B, format
+# version 1, made on Linux (CPU AVX2, NVIDIA Vulkan and lavapipe give the same bytes). It
+# depends on the creator string "tn 0.2.0-preview.1" in the header, so it also catches a
+# changed package version. (Release 0.1.0-preview.1 wrote 697 B, draft format 0.)
+SAMPLE=$ROOT/tests/golden/v1/streams.orig
+WANT=12ff090df9ce233da3dd3425b7fc5463223969457776c64fdfbe52fe29381f84
 
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
