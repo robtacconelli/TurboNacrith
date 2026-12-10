@@ -20,6 +20,8 @@ use tn_runtime::LocalProvider;
 
 struct Slot {
     device_id: String,
+    /// the GPU was picked by "Automatic": if it cannot be used, the CPU runs the job
+    fallback: bool,
     model_dir: Option<PathBuf>,
     provider: LocalProvider,
 }
@@ -27,6 +29,13 @@ struct Slot {
 pub struct RealBackend {
     slot: Option<Slot>,
     devices: Option<Vec<DeviceInfo>>,
+    /// runtime ids of graphics cards not used any more in this session (they failed the
+    /// engine's self-test, or "Automatic" had to give them up for the CPU)
+    refused: Vec<String>,
+    notices: Vec<String>,
+    devices_changed: bool,
+    /// tests of the failure paths: see `inject_selftest_fault`
+    selftest_fault: bool,
 }
 
 impl Default for RealBackend {
@@ -37,7 +46,14 @@ impl Default for RealBackend {
 
 impl RealBackend {
     pub fn new() -> RealBackend {
-        RealBackend { slot: None, devices: None }
+        RealBackend { slot: None, devices: None, refused: Vec::new(), notices: Vec::new(), devices_changed: false, selftest_fault: false }
+    }
+
+    /// Make the GPU self-test of every engine this backend creates see one wrong value
+    /// (`LocalProvider::inject_selftest_fault`). For tests of the failure paths only.
+    #[doc(hidden)]
+    pub fn inject_selftest_fault(&mut self) {
+        self.selftest_fault = true;
     }
 
     fn device_list(&mut self) -> &[DeviceInfo] {
@@ -51,6 +67,9 @@ impl RealBackend {
                     tn_runtime::DeviceKind::Software => DeviceKind::SoftwareGpu,
                     tn_runtime::DeviceKind::VirtualGpu | tn_runtime::DeviceKind::Other => DeviceKind::OtherGpu,
                 };
+                if self.refused.contains(&d.id) {
+                    continue;
+                }
                 let mut g = DeviceInfo::gpu(&d.name, &d.backend, kind, &d.detail);
                 g.runtime_id = d.id.clone();
                 gpus.push(g);
@@ -70,15 +89,60 @@ impl RealBackend {
         (dev, id)
     }
 
-    /// The provider for (device, model folder); a new one when either changed.
-    fn provider(&mut self, device_id: &str, model_dir: Option<&Path>) -> &mut LocalProvider {
-        let same = self.slot.as_ref().is_some_and(|s| s.device_id == device_id && s.model_dir.as_deref() == model_dir);
+    /// The provider for (device, model folder); a new one when either changed. `fallback`:
+    /// the device was picked by "Automatic", so a graphics card that cannot be used means the
+    /// CPU (`LocalProvider::set_cpu_fallback`), as `auto` does on the command line.
+    fn provider(&mut self, device_id: &str, fallback: bool, model_dir: Option<&Path>) -> &mut LocalProvider {
+        let same = self.slot.as_ref().is_some_and(|s| s.device_id == device_id && s.fallback == fallback && s.model_dir.as_deref() == model_dir);
         if !same {
             // drop the old engines first: they hold device memory
             self.slot = None;
-            self.slot = Some(Slot { device_id: device_id.to_string(), model_dir: model_dir.map(|p| p.to_path_buf()), provider: LocalProvider::with_hooks(model_dir.map(|p| p.to_path_buf()), device_id, Hooks::quiet()) });
+            let mut provider = LocalProvider::with_hooks(model_dir.map(|p| p.to_path_buf()), device_id, Hooks::quiet());
+            provider.set_cpu_fallback(fallback);
+            if self.selftest_fault {
+                provider.inject_selftest_fault();
+            }
+            self.slot = Some(Slot { device_id: device_id.to_string(), fallback, model_dir: model_dir.map(|p| p.to_path_buf()), provider });
         }
         &mut self.slot.as_mut().unwrap().provider
+    }
+
+    /// Whether the GPU `dev` that "Automatic" picked was given up for the CPU in the last run
+    /// (the provider says so); then the card is not offered again in this session.
+    fn gave_up_gpu(&mut self, dev: &Option<DeviceInfo>) -> bool {
+        let Some(f) = self.slot.as_mut().and_then(|s| s.provider.take_fallback()) else { return false };
+        let Some(d) = dev.as_ref().filter(|d| d.kind.is_gpu()) else { return false };
+        let why = match f.gpu_error {
+            Some(tn_runtime::GpuError::WrongResults { .. }) => "it gives wrong results".to_string(),
+            _ => "it could not run the model".to_string(),
+        };
+        self.refuse(d, &format!("{} is not used: {why}; the CPU was used instead", d.label()));
+        true
+    }
+
+    /// Stop offering a graphics card for the rest of the session.
+    fn refuse(&mut self, d: &DeviceInfo, notice: &str) {
+        if !self.refused.contains(&d.runtime_id) {
+            self.refused.push(d.runtime_id.clone());
+            self.devices = None;
+            self.devices_changed = true;
+            self.notices.push(notice.to_string());
+        }
+    }
+
+    /// After a calibration or a job on `dev`: a graphics card that failed the self-test, or
+    /// that "Automatic" gave up for the CPU, is not offered again. Returns the device that
+    /// really ran (the CPU after a fallback).
+    fn after_run<T>(&mut self, dev: &Option<DeviceInfo>, result: &Result<T, UserError>) -> Option<DeviceInfo> {
+        if self.gave_up_gpu(dev) {
+            return Some(DeviceInfo::cpu(device::cpu_threads()));
+        }
+        if let (Err(e), Some(d)) = (result, dev.as_ref().filter(|d| d.kind.is_gpu())) {
+            if e.kind == crate::errors::ErrorKind::GpuUnusable {
+                self.refuse(d, &format!("{} is not used: it gives wrong results", d.label()));
+            }
+        }
+        dev.clone()
     }
 
     fn compress(&mut self, spec: &JobSpec, live: &Live, dev: Option<DeviceInfo>, device_id: &str) -> Result<JobSummary, UserError> {
@@ -102,7 +166,7 @@ impl RealBackend {
         // to one made by the command-line tool with the same input and settings
         let params = Params { max_streams: spec.streams.max(1), ..Default::default() };
         let write = WriteOptions { overwrite: spec.overwrite, verify: spec.verify, no_metadata: spec.no_metadata };
-        let provider = self.provider(device_id, spec.model_dir.as_deref());
+        let provider = self.provider(device_id, spec.device == DeviceChoice::Auto, spec.model_dir.as_deref());
         provider.set_progress(Some(prog.clone()));
         let mut tap = Tap { inner: provider, live, decoding: false };
         let (st, skipped) = tn_codec::files::compress_paths_with(&spec.inputs, &spec.output, write, &params, &mut tap, &prog).map_err(err)?;
@@ -143,7 +207,7 @@ impl RealBackend {
         let idx = tn_codec::inspect_file(input, false).map_err(err)?;
         let archive = idx.trailer.entries.is_some();
         let text_bytes: u64 = idx.blocks.iter().map(|b| b.meta.text_len()).sum();
-        let provider = self.provider(device_id, spec.model_dir.as_deref());
+        let provider = self.provider(device_id, spec.device == DeviceChoice::Auto, spec.model_dir.as_deref());
         provider.set_progress(Some(prog.clone()));
         let mut tap = Tap { inner: provider, live, decoding: true };
         let (mut files, mut skipped) = (1u64, Vec::new());
@@ -201,12 +265,12 @@ impl RealBackend {
         })
     }
 
-    fn calibrate_inner(&mut self, live: &Live, dev: Option<DeviceInfo>, device_id: &str, model_dir: Option<&Path>) -> Result<Calibration, UserError> {
+    fn calibrate_inner(&mut self, live: &Live, dev: Option<DeviceInfo>, device_id: &str, fallback: bool, model_dir: Option<&Path>) -> Result<Calibration, UserError> {
         let on_gpu = dev.as_ref().is_some_and(|d| d.kind.is_gpu());
         let err = |e: anyhow::Error| UserError::from_anyhow(&e, on_gpu);
         let prog = Arc::new(Progress::new());
         follow(live, &prog);
-        let provider = self.provider(device_id, model_dir);
+        let provider = self.provider(device_id, fallback, model_dir);
         provider.set_progress(Some(prog.clone()));
         // the runtime's own measurement: one compression batch and a few decoding steps at
         // 1, 8 and 32 streams (about a second on a GPU, several on a CPU, plus the model load)
@@ -433,17 +497,40 @@ impl CodecBackend for RealBackend {
         let (dev, id) = self.resolve(device);
         live.set_device(dev.clone());
         live.set_phase(Phase::Preparing);
-        self.guarded(|me| me.calibrate_inner(live, dev, &id, model_dir))
+        let auto = *device == DeviceChoice::Auto;
+        let r = self.guarded(|me| me.calibrate_inner(live, dev.clone(), &id, auto, model_dir));
+        // after a fallback the CPU was measured: the figures belong to the CPU
+        let ran = self.after_run(&dev, &r);
+        r.map(|mut c| {
+            if let Some(d) = ran.filter(|d| d.kind == DeviceKind::Cpu && dev.as_ref().is_some_and(|g| g.kind.is_gpu())) {
+                c.device_key = d.key();
+                c.device_label = d.label();
+            }
+            c
+        })
     }
 
     fn run(&mut self, spec: &JobSpec, live: &Live) -> Result<JobSummary, UserError> {
         let (dev, id) = self.resolve(&spec.device);
         live.set_device(dev.clone());
         live.set_phase(Phase::Preparing);
-        self.guarded(|me| match spec.op {
-            Op::Compress => me.compress(spec, live, dev, &id),
-            Op::Extract | Op::Test => me.extract(spec, live, dev, &id),
+        let r = self.guarded(|me| match spec.op {
+            Op::Compress => me.compress(spec, live, dev.clone(), &id),
+            Op::Extract | Op::Test => me.extract(spec, live, dev.clone(), &id),
+        });
+        let ran = self.after_run(&dev, &r);
+        r.map(|mut s| {
+            s.device = ran;
+            s
         })
+    }
+
+    fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
+    }
+
+    fn take_devices_changed(&mut self) -> bool {
+        std::mem::take(&mut self.devices_changed)
     }
 
     fn tools(&self) -> Tools {

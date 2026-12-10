@@ -1581,6 +1581,7 @@ impl App {
                 }
                 self.measurement_over();
             }
+            Event::Notice(text) => self.say(&text, 15.0),
             Event::Calibrated { device, result } => {
                 let was_cancelled = self.measuring.take().is_some_and(|m| m.cancelled_at.is_some());
                 self.forget_model_status();

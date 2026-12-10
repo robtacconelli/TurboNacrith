@@ -24,6 +24,8 @@ pub enum ErrorKind {
     OutOfGpuMemory,
     /// the graphics card or its driver failed in another way
     GpuProblem,
+    /// the graphics card computes wrong results (the engine's self-test): it is not used
+    GpuUnusable,
     OutputExists,
     DiskFull,
     NoPermission,
@@ -206,6 +208,13 @@ impl UserError {
                 ),
             },
             K::Gpu(G::OutOfMemory) => UserError::gpu_out_of_memory(d),
+            K::Gpu(G::WrongResults { .. }) => UserError::new(
+                ErrorKind::GpuUnusable,
+                "This graphics card cannot be used",
+                "It gives wrong results in TurboNacrith's self-test, so files made with it could not be opened on other computers.",
+                Some("Switch the device to CPU or Automatic in the device panel."),
+                d,
+            ),
             K::Gpu(_) => UserError::new(
                 ErrorKind::GpuProblem,
                 "The graphics card had a problem",
@@ -308,6 +317,10 @@ mod tests {
         assert_eq!(oom.kind, ErrorKind::OutOfGpuMemory);
         assert!(oom.hint.as_deref().unwrap().contains("fewer streams") && oom.hint.as_deref().unwrap().contains("CPU"));
         assert_eq!(of(GpuError::DeviceLost("driver reset".into()).into()).kind, ErrorKind::GpuProblem);
+        let wrong = of(GpuError::WrongResults { adapter: "Apple Paravirtual device (Metal)".into(), at: "forward call 1 of 10".into() }.into());
+        assert_eq!(wrong.kind, ErrorKind::GpuUnusable);
+        assert!(wrong.message.contains("wrong results") && wrong.hint.as_deref().unwrap().contains("CPU"));
+        assert!(wrong.details.contains("Apple Paravirtual device (Metal)") && wrong.details.contains("forward call 1 of 10"));
         assert_eq!(of(ModelError::Missing { dir: "/x".into(), files: vec!["model.safetensors".into()], chosen_by: "$TURBONACRITH_MODEL_DIR".into() }.into()).kind, ErrorKind::ModelMissing);
         assert_eq!(of(ModelError::Download { url: "https://example.org/x".into(), reason: "timeout".into() }.into()).kind, ErrorKind::ModelDownload);
         assert_eq!(of(ModelError::Mismatch { path: "/m/model.safetensors".into(), expected_sha256: "aa".into(), found_sha256: "bb".into() }.into()).kind, ErrorKind::ModelMismatch);

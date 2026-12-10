@@ -26,6 +26,8 @@ pub enum Command {
 #[derive(Debug)]
 pub enum Event {
     Devices(Vec<DeviceInfo>),
+    /// a line for the user from the backend (e.g. a graphics card that is no longer used)
+    Notice(String),
     Calibrated { device: DeviceChoice, result: Result<Calibration, UserError> },
     JobFinished { id: u64, result: Result<JobSummary, UserError> },
     /// a `.tnc` file was read: `full` = every payload checked (else header and tables only)
@@ -65,6 +67,17 @@ fn notify(waker: &Arc<Mutex<Option<Waker>>>) {
     }
 }
 
+/// What the backend has to say after a command: notices, and the device list when it changed
+/// (a graphics card it no longer uses).
+fn after(backend: &mut dyn CodecBackend, emit: &dyn Fn(Event)) {
+    for n in backend.take_notices() {
+        emit(Event::Notice(n));
+    }
+    if backend.take_devices_changed() {
+        emit(Event::Devices(backend.devices()));
+    }
+}
+
 type Started = (Sender<Command>, Receiver<Event>, Tools, bool, &'static str, std::thread::JoinHandle<()>);
 
 fn start(make: &MakeBackend, waker: &Arc<Mutex<Option<Waker>>>) -> Started {
@@ -89,10 +102,12 @@ fn start(make: &MakeBackend, waker: &Arc<Mutex<Option<Waker>>>) -> Started {
                     Command::Calibrate { device, model_dir, live } => {
                         let result = if live.is_cancelled() { Err(UserError::cancelled()) } else { backend.calibrate(&device, model_dir.as_deref(), &live) };
                         emit(Event::Calibrated { device, result });
+                        after(&mut *backend, &emit);
                     }
                     Command::Run { spec, live } => {
                         let result = if live.is_cancelled() { Err(UserError::cancelled()) } else { backend.run(&spec, &live) };
                         emit(Event::JobFinished { id: spec.id, result });
+                        after(&mut *backend, &emit);
                     }
                     Command::Shutdown => break,
                 }

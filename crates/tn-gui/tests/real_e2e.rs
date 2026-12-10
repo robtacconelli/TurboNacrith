@@ -256,3 +256,71 @@ fn real_compress_and_extract_on_cpu() {
     assert!(!out.join("damaged.txt").exists());
     run.app.shutdown();
 }
+
+/// A graphics card whose self-test fails (a fault is injected into the comparison: no device
+/// here computes wrongly): measured as the chosen device, it is reported as not usable and no
+/// longer offered; with "Automatic" the CPU is measured instead and the user is told why.
+/// Needs the model and a GPU adapter, a real one for the "Automatic" part (Automatic never
+/// picks a software adapter; scripts/gui-test.sh shows only lavapipe). TN_GOLDEN_DEVICES, as
+/// for the golden test, must list a GPU when set (CI sets it to `cpu`: skipped).
+#[test]
+fn real_wrong_gpu_is_refused_and_automatic_measures_the_cpu() {
+    if installed_model().is_none() {
+        eprintln!("SKIPPED: the model is not installed (set TURBONACRITH_MODEL_DIR, or run `tn model download`)");
+        return;
+    }
+    if std::env::var("TN_GOLDEN_DEVICES").is_ok_and(|d| !d.split(',').any(|x| x.trim().starts_with("gpu"))) {
+        eprintln!("SKIPPED: TN_GOLDEN_DEVICES lists no GPU");
+        return;
+    }
+    let dir = tn_gui::testutil::temp_dir("real-e2e-selftest");
+    let faulty = || -> Box<dyn CodecBackend> {
+        let mut b = RealBackend::new();
+        b.inject_selftest_fault();
+        Box::new(b)
+    };
+    let mut run = Run { app: App::new(faulty, ConfigStore::at(&dir.join("config"))), start: Instant::now(), entries: Vec::new() };
+    run.until("devices", 60, |app| app.devices_known);
+    let gpus: Vec<_> = run.app.devices.iter().filter(|d| d.kind.is_gpu()).cloned().collect();
+    let Some(gpu) = gpus.iter().find(|d| d.kind.is_real_gpu()).or(gpus.first()).cloned() else {
+        eprintln!("SKIPPED: no GPU adapter");
+        return;
+    };
+    println!("GPU: {}", gpu.label());
+
+    // chosen by hand: the measurement fails with the self-test's explanation
+    run.app.set_device(gpu.choice.clone());
+    run.app.start_calibration();
+    run.until("the measurement", 180, |app| !app.is_calibrating());
+    match &run.app.dialog {
+        Dialog::Error(e) => {
+            println!("error: {} / {} / {:?} / {}", e.title, e.message, e.hint, e.details);
+            assert_eq!(e.kind, tn_gui::errors::ErrorKind::GpuUnusable, "{e:?}");
+            assert!(e.details.contains("wrong results") && e.details.contains(&gpu.name), "{}", e.details);
+        }
+        d => panic!("expected the error dialog, got {d:?}"),
+    }
+    run.until("the new device list", 30, |app| !app.devices.iter().any(|d| d.choice == gpu.choice));
+    println!("notice: {:?}; device now {:?}", run.app.notice, run.app.config.device);
+    assert!(run.app.notice.as_ref().is_some_and(|(n, _)| n.contains(&gpu.name) && n.contains("wrong results")));
+    assert_eq!(run.app.config.device, DeviceChoice::Auto, "a card that is gone means Automatic");
+
+    if !gpu.kind.is_real_gpu() {
+        eprintln!("SKIPPED (the Automatic part): no real GPU");
+        return;
+    }
+    // Automatic, in a fresh session: the GPU is given up for the CPU, which is measured
+    let dir = tn_gui::testutil::temp_dir("real-e2e-selftest-auto");
+    let mut run = Run { app: App::new(faulty, ConfigStore::at(&dir.join("config"))), start: Instant::now(), entries: Vec::new() };
+    run.until("devices", 60, |app| app.devices_known);
+    run.app.set_device(DeviceChoice::Auto);
+    run.app.start_calibration();
+    run.until("the measurement", 300, |app| !app.is_calibrating());
+    assert!(!matches!(run.app.dialog, Dialog::Error(_)), "{:?}", run.app.dialog);
+    run.until("the new device list", 30, |app| !app.devices.iter().any(|d| d.choice == gpu.choice));
+    println!("notice: {:?}", run.app.notice);
+    assert!(run.app.notice.as_ref().is_some_and(|(n, _)| n.contains(&gpu.name) && n.contains("wrong results") && n.contains("CPU")));
+    let cpu = run.app.devices.iter().find(|d| d.choice == DeviceChoice::Cpu).unwrap().clone();
+    assert!(run.app.config.speed_for_mut(&cpu.key()).is_some(), "the CPU's speed was measured");
+    assert!(run.app.config.speed_for_mut(&gpu.key()).is_none(), "no speed recorded for the refused GPU");
+}

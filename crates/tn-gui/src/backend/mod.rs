@@ -512,6 +512,15 @@ pub trait CodecBackend {
     fn run(&mut self, spec: &JobSpec, live: &Live) -> Result<JobSummary, UserError>;
     /// Functions that need neither the model nor the worker thread.
     fn tools(&self) -> Tools;
+    /// Lines for the user since the last call (e.g. a graphics card that is no longer used
+    /// because it gives wrong results).
+    fn take_notices(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Whether [`CodecBackend::devices`] changed since the last call (a device was dropped).
+    fn take_devices_changed(&mut self) -> bool {
+        false
+    }
 }
 
 /// Quick, model-free functions of a backend. They can be called from any thread while a job
