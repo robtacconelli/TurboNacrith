@@ -181,6 +181,7 @@ fn hint(e: &anyhow::Error) -> String {
         ErrorKind::Gpu(GpuError::OutOfMemory) => ". Close other programs that use the GPU, or use --device cpu".into(),
         ErrorKind::Gpu(GpuError::DeviceLost(_)) => ". Run the command again, or use --device cpu".into(),
         ErrorKind::Gpu(GpuError::NoAdapter(_)) => " (`tn devices` lists the choices)".into(),
+        ErrorKind::Gpu(GpuError::WrongResults { .. }) => " (--device cpu)".into(),
         _ => String::new(),
     }
 }
@@ -213,6 +214,9 @@ fn run() -> Result<()> {
                                 .collect();
                             println!("    compress {:.0} tok/s ({:.0} at the start of a stream); decode {}; load {:.1} s{}; device memory {} MB", s.compress_tokens_per_sec, s.compress_tokens_per_sec_start, steps.join(", "), s.load_secs, if s.load_included_download { " including the download" } else { "" }, s.engine.device_bytes >> 20);
                             println!("    estimate for a 150 KB text (42,000 tokens): extract {:.0} s as written by default (10 streams), {:.0} s with 1 stream", s.decode_secs(10, 4200), s.decode_secs(1, 42_000));
+                            if s.engine.is_gpu {
+                                println!("    {}", s.engine.self_test);
+                            }
                         }
                         Err(e) => println!("    not usable: {e:#}"),
                     }

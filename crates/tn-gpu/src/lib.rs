@@ -13,9 +13,16 @@ use tn_model::ints::{self, Dy};
 use tn_model::{Backend, BackendOpts, QModel, Row};
 
 pub use kernels::Kernels;
+use kernels::Kernel;
 
 /// Longest attention window the GPU kernels support (workgroup score buffer).
 pub const W_MAX: usize = 2048;
+/// Keys per attention chunk (att_common.wgsl CH): one workgroup per row, KV group and chunk,
+/// so a row with more keys than this combines several chunks.
+pub fn att_chunk() -> usize {
+    kernels::att_ch()
+}
+
 /// keys per attention chunk (att_common.wgsl CH) and chunks per row
 fn maxch() -> usize {
     W_MAX / kernels::att_ch()
@@ -47,7 +54,7 @@ pub(crate) fn verbose() -> bool {
 }
 
 /// One line of the verbose stage log: seconds since the first line of this process.
-pub(crate) fn stage(msg: std::fmt::Arguments) {
+pub fn stage(msg: std::fmt::Arguments) {
     if verbose() {
         static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         let t = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
@@ -112,6 +119,11 @@ pub enum GpuError {
     Device(String),
     /// no adapter of this machine matches the requested name or index
     NoAdapter(String),
+    /// The engine's self-test (`tn-runtime`) found an output that differs from the CPU
+    /// backend's: the device computes integers wrongly, and a file compressed on it could not
+    /// be decompressed anywhere else. `adapter`: name and graphics API; `at`: the first
+    /// difference (which call, row and value).
+    WrongResults { adapter: String, at: String },
 }
 
 impl std::fmt::Display for GpuError {
@@ -122,6 +134,10 @@ impl std::fmt::Display for GpuError {
             GpuError::Device(what) => write!(f, "GPU device error: {what}"),
             GpuError::NoAdapter(which) if which.is_empty() => write!(f, "no GPU adapter found"),
             GpuError::NoAdapter(which) => write!(f, "no adapter matching '{which}'"),
+            GpuError::WrongResults { adapter, at } => write!(
+                f,
+                "this GPU gives wrong results and cannot be used for compression: {adapter} does not compute the same numbers as the CPU (self-test, first difference: {at}); use the CPU instead"
+            ),
         }
     }
 }
@@ -221,6 +237,13 @@ impl Gpu {
 
     pub fn name(&self) -> String {
         format!("{} ({:?}{})", self.info.name, self.info.backend, if self.native_dot { ", dot4I8Packed" } else { ", manual dot4" })
+    }
+
+    /// What tells this adapter apart from every other one of the machine: name, graphics API,
+    /// type, vendor and device ids, driver.
+    pub fn identity(&self) -> String {
+        let i = &self.info;
+        format!("{} | {:?} | {:?} | {:04x}:{:04x} | {} {}", i.name, i.backend, i.device_type, i.vendor, i.device, i.driver, i.driver_info)
     }
 
     pub fn buf_init<T: bytemuck::Pod>(&self, label: &str, data: &[T], usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -547,11 +570,11 @@ impl GpuBackend {
             // up to 8 rows per workgroup (weights read once per 8 rows)
             let r = self.k.gemm_v.iter().map(|x| x.0).find(|&r| r >= n.min(8)).unwrap_or(8);
             let kk = &self.k.gemm_v.iter().find(|x| x.0 == r).unwrap().1;
-            d.push(Disp { name, pipe: &kk.pipeline, bg: &g.bg, wg: [(g.ncols / 16) as u32, n.div_ceil(r) as u32, 1] });
+            d.push(Disp { name, k: kk, bg: &g.bg, wg: [(g.ncols / 16) as u32, n.div_ceil(r) as u32, 1] });
         } else if n <= self.small_max {
-            d.push(Disp { name, pipe: &self.k.gemm_small.pipeline, bg: &g.bg, wg: [(g.ncols / 4) as u32, n.div_ceil(8) as u32, 1] });
+            d.push(Disp { name, k: &self.k.gemm_small, bg: &g.bg, wg: [(g.ncols / 4) as u32, n.div_ceil(8) as u32, 1] });
         } else {
-            d.push(Disp { name, pipe: &self.k.gemm_tiled.pipeline, bg: &g.bg, wg: [(g.ncols / 64) as u32, n.div_ceil(64) as u32, 1] });
+            d.push(Disp { name, k: &self.k.gemm_tiled, bg: &g.bg, wg: [(g.ncols / 64) as u32, n.div_ceil(64) as u32, 1] });
         }
     }
 
@@ -560,9 +583,9 @@ impl GpuBackend {
         if let (Some(nbg), true) = (&g.nbg, n <= self.fuse_max) {
             let r = self.k.gemm_vn.iter().map(|x| x.0).find(|&r| r >= n).unwrap();
             let kk = &self.k.gemm_vn.iter().find(|x| x.0 == r).unwrap().1;
-            d.push(Disp { name, pipe: &kk.pipeline, bg: nbg, wg: [(g.ncols / 16) as u32, n.div_ceil(r) as u32, 1] });
+            d.push(Disp { name, k: kk, bg: nbg, wg: [(g.ncols / 16) as u32, n.div_ceil(r) as u32, 1] });
         } else {
-            d.push(Disp { name: "rmsnorm", pipe: &self.k.rmsnorm.pipeline, bg: nb, wg: [n as u32, 1, 1] });
+            d.push(Disp { name: "rmsnorm", k: &self.k.rmsnorm, bg: nb, wg: [n as u32, 1, 1] });
             self.gemm(d, name, g, n);
         }
     }
@@ -585,24 +608,51 @@ impl GpuBackend {
         let k = &self.k;
         let nn = n as u32;
         let mut d: Vec<Disp> = Vec::with_capacity(16 * c.n_layers + 8);
-        d.push(Disp { name: "embed", pipe: &k.embed.pipeline, bg: &self.embed_bg, wg: [nn, 1, 1] });
+        d.push(Disp { name: "embed", k: &k.embed, bg: &self.embed_bg, wg: [nn, 1, 1] });
         for lb in &self.layers {
             self.norm_gemm(&mut d, "gemm_qkv", &lb.norm1, &lb.qkv, n);
-            d.push(Disp { name: "qkv_post", pipe: &k.qkv_post.pipeline, bg: &lb.post, wg: [nn, (c.n_heads + 2 * c.n_kv) as u32, 1] });
+            d.push(Disp { name: "qkv_post", k: &k.qkv_post, bg: &lb.post, wg: [nn, (c.n_heads + 2 * c.n_kv) as u32, 1] });
             let ag = [nn, c.n_kv as u32, maxch() as u32];
             let (ksc, kex) = if n <= self.gemv_max { (&k.att_score, &k.att_exp) } else { (&k.att_score64, &k.att_exp64) };
-            d.push(Disp { name: "att_score", pipe: &ksc.pipeline, bg: &lb.att, wg: ag });
-            d.push(Disp { name: "att_exp", pipe: &kex.pipeline, bg: &lb.att, wg: ag });
+            d.push(Disp { name: "att_score", k: ksc, bg: &lb.att, wg: ag });
+            d.push(Disp { name: "att_exp", k: kex, bg: &lb.att, wg: ag });
             let kpv = if n <= self.gemv_max || std::env::var_os("TN_PV256").is_some() { &k.att_pv } else { &k.att_pv64 };
-            d.push(Disp { name: "att_pv", pipe: &kpv.pipeline, bg: &lb.att, wg: ag });
-            d.push(Disp { name: "att_out", pipe: &k.att_out.pipeline, bg: &lb.att_out, wg: [nn, 1, 1] });
+            d.push(Disp { name: "att_pv", k: kpv, bg: &lb.att, wg: ag });
+            d.push(Disp { name: "att_out", k: &k.att_out, bg: &lb.att_out, wg: [nn, 1, 1] });
             self.gemm(&mut d, "gemm_o", &lb.o, n);
             self.norm_gemm(&mut d, "gemm_gu", &lb.norm2, &lb.gu, n);
-            d.push(Disp { name: "swiglu", pipe: &k.swiglu.pipeline, bg: &lb.swiglu, wg: [nn, 1, 1] });
+            d.push(Disp { name: "swiglu", k: &k.swiglu, bg: &lb.swiglu, wg: [nn, 1, 1] });
             self.gemm(&mut d, "gemm_down", &lb.d, n);
         }
         self.norm_gemm(&mut d, "gemm_head", &self.normf, &self.head, n);
         d
+    }
+
+    /// The compiled pipelines a forward call of `n` rows dispatches (the row count selects the
+    /// GEMM and attention variants; see `gemm`, `norm_gemm`, `dispatches`), plus `cdf` when the
+    /// CDF is computed on the device. Each name once, in dispatch order.
+    pub fn kernels_for(&self, n: usize, cdf: bool) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for d in self.dispatches(n.max(1)) {
+            if !out.iter().any(|x| *x == d.k.name) {
+                out.push(d.k.name.clone());
+            }
+        }
+        if cdf {
+            out.push(self.k.cdf.name.clone());
+        }
+        out
+    }
+
+    /// Every pipeline compiled for this engine (some are reached only with diagnostic
+    /// settings, e.g. `gemm_small` and `gemm_vn*`).
+    pub fn kernel_names(&self) -> Vec<String> {
+        self.k.all().iter().map(|k| k.name.clone()).collect()
+    }
+
+    /// The options the engine was made with.
+    pub fn opts(&self) -> BackendOpts {
+        self.opts
     }
 
     /// Record, submit and wait for one forward pass; optionally read back the logits (Q.16).
@@ -643,7 +693,7 @@ impl GpuBackend {
         let mut enc = self.gpu.device.create_command_encoder(&Default::default());
         let mut disp = self.dispatches(n);
         if let Out::Cdf(_) = read {
-            disp.push(Disp { name: "cdf", pipe: &self.k.cdf.pipeline, bg: &self.cdf_bg, wg: [n as u32, 1, 1] });
+            disp.push(Disp { name: "cdf", k: &self.k.cdf, bg: &self.cdf_bg, wg: [n as u32, 1, 1] });
         }
         match &self.prof {
             None => {
@@ -658,7 +708,7 @@ impl GpuBackend {
                     {
                         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
                         for d in &disp[i..end] {
-                            pass.set_pipeline(d.pipe);
+                            pass.set_pipeline(&d.k.pipeline);
                             pass.set_bind_group(0, d.bg, &[]);
                             pass.dispatch_workgroups(d.wg[0], d.wg[1], d.wg[2]);
                         }
@@ -681,7 +731,7 @@ impl GpuBackend {
                             end_of_pass_write_index: Some(2 * i as u32 + 1),
                         }),
                     });
-                    pass.set_pipeline(d.pipe);
+                    pass.set_pipeline(&d.k.pipeline);
                     pass.set_bind_group(0, d.bg, &[]);
                     pass.dispatch_workgroups(d.wg[0], d.wg[1], d.wg[2]);
                 }
@@ -730,7 +780,7 @@ enum Out<'a> {
 /// One recorded dispatch.
 struct Disp<'a> {
     name: &'static str,
-    pipe: &'a wgpu::ComputePipeline,
+    k: &'a Kernel,
     bg: &'a wgpu::BindGroup,
     wg: [u32; 3],
 }

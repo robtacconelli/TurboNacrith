@@ -16,6 +16,8 @@ pub enum B {
 }
 
 pub struct Kernel {
+    /// what tells this pipeline apart from the others (the variants carry their row count)
+    pub name: String,
     pub pipeline: wgpu::ComputePipeline,
     pub layout: wgpu::BindGroupLayout,
     pub bindings: Vec<u32>,
@@ -375,7 +377,7 @@ pub fn build(gpu: &Gpu, header: &str, body: &str, label: &str, binds: &[(u32, B)
         cache: None,
     });
     crate::stage(format_args!("kernel {label}: pipeline created in {:.3} s", t1.elapsed().as_secs_f64()));
-    Kernel { pipeline, layout, bindings: binds.iter().map(|b| b.0).collect() }
+    Kernel { name: label.to_string(), pipeline, layout, bindings: binds.iter().map(|b| b.0).collect() }
 }
 
 fn seq(kinds: &[B]) -> Vec<(u32, B)> {
@@ -396,9 +398,9 @@ impl Kernels {
             qkv_post: build(gpu, &h, include_str!("shaders/qkv_post.wgsl"), "qkv_post", &seq(&[U, U, Ro, Ro, Ro, Rw, Rw, Rw, Rw, Rw, Rw, Ro])),
             att_score: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_score.wgsl")), "att_score", &att_b),
             att_exp: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_exp.wgsl")), "att_exp", &att_b),
-            att_exp64: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_exp64.wgsl")), "att_exp", &att_b),
-            att_pv64: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_pv64.wgsl")), "att_pv", &att_b),
-            att_score64: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_score64.wgsl")), "att_score", &att_b),
+            att_exp64: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_exp64.wgsl")), "att_exp64", &att_b),
+            att_pv64: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_pv64.wgsl")), "att_pv64", &att_b),
+            att_score64: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_score64.wgsl")), "att_score64", &att_b),
             att_pv: build(gpu, &h, &format!("{}\n{}", ATT_SRC.replace("const CH: u32 = 128u;", &format!("const CH: u32 = {}u;", att_ch())), include_str!("shaders/att_pv.wgsl")), "att_pv", &att_b),
             att_out: build(
                 gpu,
@@ -409,10 +411,10 @@ impl Kernels {
             ),
             gemm_small: build(gpu, &h, include_str!("shaders/gemm_small.wgsl"), "gemm_small", &gemm_b),
             cdf: build(gpu, &h, include_str!("shaders/cdf.wgsl"), "cdf", &seq(&[U, U, Rw, Ro, Ro, Rw])),
-            gemm_v: [1usize, 2, 4, 8].iter().map(|&r| (r, build(gpu, &h, &gemm_v_src(r), "gemm_v", &gemm_b))).collect(),
+            gemm_v: [1usize, 2, 4, 8].iter().map(|&r| (r, build(gpu, &h, &gemm_v_src(r), &format!("gemm_v{r}"), &gemm_b))).collect(),
             gemm_vn: [1usize, 2, 4]
                 .iter()
-                .map(|&r| (r, build(gpu, &h, &gemm_vn_src(r), "gemm_vn", &[(0, U), (1, U), (2, Ro), (3, Ro), (4, Ro), (5, Ro), (6, Rw), (8, Ro)])))
+                .map(|&r| (r, build(gpu, &h, &gemm_vn_src(r), &format!("gemm_vn{r}"), &[(0, U), (1, U), (2, Ro), (3, Ro), (4, Ro), (5, Ro), (6, Rw), (8, Ro)])))
                 .collect(),
             gemm_tiled: build(gpu, &h, &gemm_t_src(), "gemm_tiled", &gemm_b),
             device: gpu.device.clone(),
@@ -421,6 +423,29 @@ impl Kernels {
             anyhow::bail!("shader/pipeline error: {e}");
         }
         Ok(k)
+    }
+
+    /// Every compiled pipeline.
+    pub fn all(&self) -> Vec<&Kernel> {
+        let mut v = vec![
+            &self.embed,
+            &self.rmsnorm,
+            &self.swiglu,
+            &self.qkv_post,
+            &self.att_score,
+            &self.att_exp,
+            &self.att_score64,
+            &self.att_exp64,
+            &self.att_pv64,
+            &self.att_pv,
+            &self.att_out,
+            &self.gemm_small,
+            &self.cdf,
+            &self.gemm_tiled,
+        ];
+        v.extend(self.gemm_v.iter().map(|x| &x.1));
+        v.extend(self.gemm_vn.iter().map(|x| &x.1));
+        v
     }
 
     /// Bind group for kernel `k`; buffers in the order of its bindings.

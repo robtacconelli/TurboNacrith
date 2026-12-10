@@ -75,7 +75,7 @@ mod tests {
 
     #[test]
     fn estimate_interpolates_streams_and_context() {
-        let engine = EngineInfo { name: "x".into(), is_gpu: true, max_seqs: 32, max_batch: 256, device_bytes: 0 };
+        let engine = EngineInfo { name: "x".into(), is_gpu: true, max_seqs: 32, max_batch: 256, device_bytes: 0, self_test: crate::SelfTest::NotGpu };
         // the figures measured on the RTX 5060 (ms per step, window full / start of a stream)
         let s = Speed {
             engine,

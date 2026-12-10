@@ -2,6 +2,7 @@
 //! + engine reuse.
 
 use crate::model_store::{self, DirSource, Hooks, ModelSpec};
+use crate::selftest::{self, SelfTest};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,6 +36,21 @@ pub struct LocalProvider {
     lent: Option<EngineReq>,
     /// the engine made or reused last
     last: Option<EngineInfo>,
+    /// a GPU that cannot be used means the CPU (as for `auto`); see `set_cpu_fallback`
+    cpu_fallback: bool,
+    /// why the GPU was given up for the CPU, until `take_fallback`
+    fallback: Option<Fallback>,
+    /// make the self-test see a wrong value (tests of the failure paths)
+    selftest_fault: bool,
+}
+
+/// Why a provider that may fall back to the CPU (`auto`) gave up its GPU.
+#[derive(Clone, Debug)]
+pub struct Fallback {
+    /// the line said through `Hooks::say`
+    pub message: String,
+    /// the device error, if it was one (`GpuError::WrongResults`: the self-test failed)
+    pub gpu_error: Option<GpuError>,
 }
 
 /// The engine a provider handed out last: what `auto` resolved to and the real batch limits
@@ -51,6 +67,8 @@ pub struct EngineInfo {
     /// bytes of device memory the engine's buffers take (weights, key/value cache,
     /// activations); 0 on the CPU
     pub device_bytes: u64,
+    /// what the GPU self-test did before this engine was handed out
+    pub self_test: SelfTest,
 }
 
 // A provider can be built on one thread and used on another (it is not `Sync`: one run at a time).
@@ -65,6 +83,8 @@ struct GpuInfo {
     name: String,
     software: bool,
     max_binding: u64,
+    /// identity and code path, for the self-test's records
+    adapter: String,
 }
 
 struct Pooled {
@@ -92,7 +112,42 @@ impl LocalProvider {
 
     /// Like `new`, with the messages, download progress and cancellation routed through `hooks`.
     pub fn with_hooks(model_dir_flag: Option<PathBuf>, device: &str, hooks: Hooks) -> LocalProvider {
-        LocalProvider { model_dir_flag, device: device.to_string(), hooks, spec: None, dir: None, qm: None, tk: None, gpu: None, pool: Vec::new(), lent: None, last: None }
+        LocalProvider {
+            model_dir_flag,
+            device: device.to_string(),
+            hooks,
+            spec: None,
+            dir: None,
+            qm: None,
+            tk: None,
+            gpu: None,
+            pool: Vec::new(),
+            lent: None,
+            last: None,
+            cpu_fallback: false,
+            fallback: None,
+            selftest_fault: false,
+        }
+    }
+
+    /// Treat the chosen GPU like `auto` does: when its engine cannot be created or fails the
+    /// self-test, say why (`Hooks::say`) and run on the CPU instead of returning the error.
+    /// For a GPU picked on the user's behalf (an application's "automatic" choice).
+    pub fn set_cpu_fallback(&mut self, on: bool) {
+        self.cpu_fallback = on;
+    }
+
+    /// Why the GPU was given up for the CPU since the last call (`auto` or `set_cpu_fallback`).
+    pub fn take_fallback(&mut self) -> Option<Fallback> {
+        self.fallback.take()
+    }
+
+    /// Make the GPU self-test of this provider's engines see one wrong value, as on a device
+    /// that computes wrongly. For tests of the failure paths only: no front end calls it, and
+    /// its outcomes are not recorded for other providers.
+    #[doc(hidden)]
+    pub fn inject_selftest_fault(&mut self) {
+        self.selftest_fault = true;
     }
 
     /// Route the model download's progress and cancellation to the `Progress` of the next
@@ -137,6 +192,55 @@ impl LocalProvider {
         self.hooks.say(&format!("model loaded and quantized in {:.1} s", t.elapsed().as_secs_f64()));
         self.qm = Some(m.clone());
         Ok(m)
+    }
+}
+
+impl LocalProvider {
+    /// A GPU engine for `req` with at most `max_batch` rows per call and `max_seqs` sequences
+    /// (fewer sequences when the device memory is short), checked by the self-test. Returns the
+    /// engine and its real limits.
+    fn gpu_engine(&mut self, m: &Arc<QModel>, req: &EngineReq, g: &GpuInfo, manual: bool, max_batch: usize, max_seqs: usize) -> Result<(tn_gpu::GpuBackend, usize, usize, SelfTest)> {
+        let fault = self.selftest_fault;
+        // an adapter that failed the self-test in this process is refused at once
+        if let Some(e) = selftest::known_failure(&g.adapter).filter(|_| !fault) {
+            return Err(e.into());
+        }
+        let (mut max_batch, mut max_seqs) = (max_batch, max_seqs);
+        let opts = BackendOpts { window: req.window, sinks: req.sinks, att16: req.att16, max_batch, max_seqs };
+        let mut reference = None;
+        if fault || (selftest::enabled() && !selftest::passed_before(&g.adapter, &opts)) {
+            // The test's prefill call needs this many rows in one call (an engine for
+            // decoding is asked for one row per sequence). Its CPU reference is computed
+            // while the engine is created.
+            let (b, s) = gpu_capacity(g.max_binding, m, &EngineReq { max_batch: req.max_batch.max(selftest::prefill_rows()), ..req.clone() });
+            max_batch = max_batch.max(b);
+            max_seqs = max_seqs.min(s).max(1);
+            reference = Some(selftest::start_reference(m.clone(), req.window, req.sinks, req.att16));
+        }
+        let mut b = loop {
+            let opts = BackendOpts { window: req.window, sinks: req.sinks, att16: req.att16, max_batch, max_seqs };
+            match tn_gpu::GpuBackend::new(m.clone(), opts, &g.name, manual) {
+                Ok(b) => break b,
+                // idle engines hold device memory: free them and try once more
+                Err(_) if !self.pool.is_empty() => self.pool.clear(),
+                // Not enough device memory for this many sequences: decoding works with
+                // fewer (the streams are stepped in several groups), only slower.
+                Err(e) if matches!(e.downcast_ref::<GpuError>(), Some(GpuError::OutOfMemory)) && max_seqs > 1 => {
+                    self.hooks.say(&format!("not enough GPU memory to step {max_seqs} streams together; trying {}", max_seqs / 2));
+                    max_seqs /= 2;
+                }
+                Err(e) => return Err(e.context(format!("cannot create the engine on {}", g.name))),
+            }
+        };
+        let progress = self.hooks.progress.clone();
+        let cancel = move || -> Result<()> {
+            match &progress {
+                Some(p) => p.check(),
+                None => Ok(()),
+            }
+        };
+        let test = selftest::check(&mut b, m, reference, fault, &cancel)?;
+        Ok((b, max_batch, max_seqs, test))
     }
 }
 
@@ -219,6 +323,7 @@ impl ModelProvider for LocalProvider {
                         name: if filter.starts_with('#') { filter.clone() } else { g.info.name.clone() },
                         software: g.info.device_type == wgpu::DeviceType::Cpu,
                         max_binding: (g.limits.max_storage_buffer_binding_size as u64).min(g.limits.max_buffer_size),
+                        adapter: selftest::adapter_key(&g.identity(), g.native_dot),
                     })
                 }
                 Err(e) if spec == "auto" => {
@@ -233,7 +338,7 @@ impl ModelProvider for LocalProvider {
             // a software rasterizer (lavapipe, WARP) is slower than the CPU backend
             cpu_kernel = Some(tn_cpu::gemm::Kernel::Simd);
         }
-        let (max_batch, mut max_seqs) = match (&cpu_kernel, &self.gpu) {
+        let (max_batch, max_seqs) = match (&cpu_kernel, &self.gpu) {
             (Some(_), _) => (req.max_batch.min(CPU_BATCH).max(1), req.max_seqs.max(1)),
             (None, Some(g)) => gpu_capacity(g.max_binding, &m, req),
             (None, None) => unreachable!(),
@@ -250,33 +355,35 @@ impl ModelProvider for LocalProvider {
             self.last = Some(p.info);
             return Ok(e);
         }
-        let mut device_bytes = 0;
-        let backend: Box<dyn tn_model::Backend + Send> = match (cpu_kernel, self.gpu.clone()) {
-            (Some(k), _) => Box::new(tn_cpu::CpuBackend::new(m.clone(), k, BackendOpts { window: req.window, sinks: req.sinks, att16: req.att16, max_batch, max_seqs })),
-            (None, Some(g)) => loop {
-                let opts = BackendOpts { window: req.window, sinks: req.sinks, att16: req.att16, max_batch, max_seqs };
-                match tn_gpu::GpuBackend::new(m.clone(), opts, &g.name, manual) {
-                    Ok(b) => {
-                        device_bytes = b.gpu.allocated_bytes();
-                        break Box::new(b);
-                    }
-                    // idle engines hold device memory: free them and try once more
-                    Err(_) if !self.pool.is_empty() => self.pool.clear(),
-                    // Not enough device memory for this many sequences: decoding works with
-                    // fewer (the streams are stepped in several groups), only slower.
-                    Err(e) if matches!(e.downcast_ref::<GpuError>(), Some(GpuError::OutOfMemory)) && max_seqs > 1 => {
-                        self.hooks.say(&format!("not enough GPU memory to step {max_seqs} streams together; trying {}", max_seqs / 2));
-                        max_seqs /= 2;
-                    }
-                    Err(e) => return Err(e.context(format!("cannot create the engine on {}", g.name))),
+        let (backend, max_batch, max_seqs, device_bytes, self_test): (Box<dyn tn_model::Backend + Send>, usize, usize, u64, SelfTest) = match (cpu_kernel, self.gpu.clone()) {
+            (Some(k), _) => (Box::new(tn_cpu::CpuBackend::new(m.clone(), k, BackendOpts { window: req.window, sinks: req.sinks, att16: req.att16, max_batch, max_seqs })), max_batch, max_seqs, 0, SelfTest::NotGpu),
+            (None, Some(g)) => match self.gpu_engine(&m, req, &g, manual, max_batch, max_seqs) {
+                Ok((b, batch, seqs, test)) => {
+                    let bytes = b.gpu.allocated_bytes();
+                    (Box::new(b), batch, seqs, bytes, test)
                 }
+                // `auto` (or a GPU chosen on the user's behalf): run on the CPU instead
+                Err(e) if (spec == "auto" || self.cpu_fallback) && !tn_codec::is_cancelled(&e) => {
+                    let why = format!("{e:#}").replace(['\n', '\r'], " ");
+                    let message = match e.chain().find_map(|c| c.downcast_ref::<GpuError>()) {
+                        Some(GpuError::WrongResults { adapter, at }) => format!("{adapter} gives wrong results (GPU self-test, first difference: {at}); using the CPU"),
+                        _ => format!("the GPU cannot be used ({why}); using the CPU"),
+                    };
+                    self.hooks.say(&message);
+                    self.fallback = Some(Fallback { message, gpu_error: e.chain().find_map(|c| c.downcast_ref::<GpuError>()).cloned() });
+                    self.device = "cpu".into();
+                    // idle GPU engines of earlier runs are not handed out from now on
+                    self.pool.clear();
+                    return self.engine(req);
+                }
+                Err(e) => return Err(e),
             },
             (None, None) => unreachable!(),
         };
         let name = backend.name();
         // an engine serves any position
         self.lent = Some(EngineReq { max_pos: usize::MAX, ..req.clone() });
-        self.last = Some(EngineInfo { name: name.clone(), is_gpu: cpu_kernel.is_none(), max_seqs, max_batch, device_bytes });
+        self.last = Some(EngineInfo { name: name.clone(), is_gpu: cpu_kernel.is_none(), max_seqs, max_batch, device_bytes, self_test });
         Ok(Engine { backend, name, max_seqs, max_batch, vocab, cdf_lut: lut, device_cdf: true })
     }
 

@@ -63,10 +63,12 @@ pub fn long_version() -> &'static str {
 
 pub mod model_store;
 pub mod provider;
+pub mod selftest;
 pub mod speed;
 
 pub use model_store::{Hooks, ModelError};
-pub use provider::{EngineInfo, LocalProvider};
+pub use provider::{EngineInfo, Fallback, LocalProvider};
+pub use selftest::SelfTest;
 pub use speed::{benchmark, Speed};
 pub use tn_gpu::GpuError;
 /// The codec library (pipeline, container, progress).
