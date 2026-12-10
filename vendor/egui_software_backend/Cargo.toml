@@ -10,6 +10,10 @@ readme = "README.md"
 license = "MIT OR Apache-2.0"
 publish = false
 
+# TurboNacrith port: the doc examples need egui_demo_lib and egui_extras, which are not vendored
+[lib]
+doctest = false
+
 [dependencies]
 egui = { version = "0.38", default-features = false }
 strength_reduce = "0.2.4"
@@ -17,7 +21,9 @@ constify = "0.0.1"
 
 rayon = { version = "1.11.0", optional = true }
 log = { version = "0.4", optional = true }
-winit = { version = "0.30", default-features = false, optional = true }
+# rwh_06: egui-winit needs the window handle traits; x11, wayland: winit needs a Linux platform.
+# These matter when this crate is built alone (cargo test --workspace without tn-gui).
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"], optional = true }
 softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"], optional = true }
 egui-winit = { version = "0.38", default-features = false, optional = true }
 bytemuck = { version = "1.25", optional = true }

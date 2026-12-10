@@ -1,7 +1,7 @@
 //! CPU software render backend for egui
 //!
 //! ## Basic example usage:
-//! ```rust
+//! ```rust,ignore
 //!use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 //!let buffer = &mut vec![[0u8; 4]; 512 * 512];
 //!let mut buffer_ref = BufferMutRef::new(buffer, 512, 512);
@@ -24,7 +24,7 @@
 //!```
 //!
 //! ## Usage with optional winit backend:
-//! ```rust
+//! ```rust,ignore
 //!#[cfg(all(feature = "std", feature = "winit"))]
 //!mod example {
 //!    use egui::vec2;

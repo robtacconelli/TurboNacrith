@@ -32,5 +32,8 @@ dependency of `tn-gui` here (not a `[patch]`). Changes (search for `TurboNacrith
   `SetMonitor` and `RequestPaintWhileHidden` (ignored); texture deltas are cleared after use.
 - `src/winit.rs`: a delayed repaint (`request_repaint_after`) waits for its time (upstream drew at
   once, so the app redrew continuously); the viewport info (size, monitor, focus) and the system theme are
-  given to egui as eframe does; `App::on_exit` is also called when the app closes its own window; a pixel check of
-  the next presented frame (`request_pixel_check` / `take_pixel_check`).
+  given to egui as eframe does; `App::on_exit` is also called when the app closes its own window; a
+  pixel check of the next presented frame (`request_pixel_check` / `take_pixel_check`).
+- `Cargo.toml`: winit gets `rwh_06`, `x11` and `wayland` itself (needed when the crate is built
+  alone, as `cargo test --workspace` does); the two doc examples are marked `ignore` (they need
+  egui_demo_lib and egui_extras, which are not here).
