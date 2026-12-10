@@ -220,7 +220,8 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
             egui::ViewportId::ROOT,
             &self.window,
             Some(self.window.scale_factor() as f32),
-            None,
+            // TurboNacrith port: follow the system's light or dark theme, as eframe does
+            self.window.theme(),
             None,
         );
 

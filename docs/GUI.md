@@ -248,12 +248,88 @@ Library changes made for this (additive; the format and the numerics are unchang
 - `archive::select_entries`, `blocks_for`, `RangeFilter`, `free_name`;
 - `ExtractOptions::rename_existing` and `ExtractReport::renamed`.
 
+## Drawing the window, the log, and crashes at start
+
+A Windows PC without a graphics card (only the Microsoft Basic Render Driver, "WARP") showed a
+white window, and the app closed a few seconds later without any message. This section is what
+was built so that this cannot happen silently, and so that such a PC gets a working window.
+
+- **Two drawing modes.**
+  - `gpu`: eframe with wgpu (Vulkan, Metal, DirectX 12 or OpenGL). The adapter is chosen by
+    `gfx::pick`: one that can present to the window; hardware before software; discrete, then
+    integrated; Vulkan or Metal, then DirectX 12, then OpenGL.
+  - `software`: the CPU draws the window and softbuffer copies it to the screen (GDI on
+    Windows, X11 or Wayland shared memory on Linux, Core Graphics on macOS). No graphics API and no
+    graphics driver are involved. It uses `egui_software_backend`, vendored and ported to egui 0.38
+    (vendor/README.md). Not in this mode: screen-reader support (AccessKit).
+- **The choice at start** (`start.rs`, `main.rs`):
+  - `--renderer gpu|software`, or the environment variable `TURBONACRITH_RENDERER`, forces one.
+  - Otherwise the app lists the graphics adapters first (`gfx::probe`, the same listing as
+    `tn devices`; no device is created). If all of them are software rasterisers (WARP,
+    llvmpipe, lavapipe, SwiftShader), or there are none, the window is drawn in `software` mode.
+    Otherwise in `gpu` mode.
+  - If the `gpu` window cannot be opened, or a panic ends it before its first frame, the app
+    starts itself again in `software` mode and says why in the status bar.
+- **The crash marker.** A crash inside a driver (an access violation) cannot be caught by the
+  app. So at start the app writes `turbonacrith-gui.starting` in its settings folder, with the
+  mode it tries. The file is removed when the window has been up for 10 s after its first
+  presented frame, or when the app ends normally. If the next start finds the file, that start
+  died early: the mode is remembered in `turbonacrith-gui.avoid` (for this build of the app),
+  the window is drawn in `software` mode, and the status bar says so for 40 s.
+- **The log**: `turbonacrith-gui.log` in the settings folder (`%APPDATA%\turbonacrith\config` on
+  Windows, `~/.config/turbonacrith` on Linux, `~/Library/Application Support/turbonacrith` on
+  macOS, or `TURBONACRITH_CONFIG_DIR`).
+  - The previous start's log is kept as `turbonacrith-gui.previous.log`.
+  - It records: version and commit, the arguments, the CPU features, the adapters found, the
+    drawing mode and why, the window created, the adapter and surface format, the first frame,
+    the first frame presented, the start confirmed, and the end. Warnings and errors of eframe,
+    egui-wgpu and wgpu are added.
+  - A panic is written with a backtrace. On Windows an unhandled exception (an access violation,
+    say) is written with its code, the module it happened in (for example `d3d10warp.dll+0x...`),
+    and a backtrace; then Windows ends the process as before.
+  - Every line is written to the file at once. The log stops taking ordinary lines at 1 MiB.
+  - `TURBONACRITH_GUI_LOG=debug` adds the libraries' debug messages.
+- **Message boxes.** When the window cannot be opened, or a panic ends the app, a native message
+  box says what happened and where the log is (MessageBoxW on Windows, `rfd` elsewhere).
+  `TURBONACRITH_GUI_NO_DIALOGS=1` turns them off (the start tests use it).
+- **The start test** (`.github/scripts/gui-start.ps1` on Windows, `gui-start.sh` elsewhere; in
+  `ci.yml`, in `release.yml` on every package, and in `gui-start.yml`):
+  - the app starts, presents a frame, and the frame is read back and has more than a few
+    colours (`TURBONACRITH_GUI_CHECK=1` writes `drawn-frame check: ... drawn` to the log; in
+    `software` mode the check is always made);
+  - it is still running after 20 to 40 s;
+  - it ends with exit code 0 when asked: on Windows by a close request to its window
+    (`WM_CLOSE`), elsewhere by the hidden option `--exit-after <seconds>`.
+  - `gui-start.yml` also crashes the app on purpose at its first frame
+    (`TURBONACRITH_GUI_TEST_CRASH=1`, a write to address 0) and checks the crash note, the exit
+    code 0xC0000005 and the next start in `software` mode with the notice.
+
+What was observed (GitHub runners, 2026-12-10):
+- Windows runner (only WARP, Windows build 10.0.26100, release-style build with the static DXC):
+  the app before this change did not crash there. `--demo` and the normal start drew their
+  window through DirectX 12 on WARP, stayed up for 40 s and closed with exit code 0. So the
+  crash seen on the PC was not reproduced. What differs on that PC is not known; its CPU has no
+  AVX2, the runner's has.
+- With this change, on the same runner: the automatic choice is `software` and draws; `gpu`
+  forced draws on WARP; the forced crash leaves the crash note and the marker, and the next
+  start uses `software` and tells the user.
+- macOS runner: `gpu` (Metal, "Apple Paravirtual device") and `software` both draw.
+- Linux runner (Xvfb): see the CI logs; winit needs `libxkbcommon-x11` on X11.
+
+Compute on a software adapter: the app's device list and automatic choice do not use a software
+adapter; the user can still pick one by hand. On the Windows runner the release build (static
+DXC) refuses WARP with a clean error ("DXC compile error: Internal Compiler error" in pipeline
+`att_score`, device "not usable"); no crash. Builds with FXC crashed there at the first forward
+pass (earlier CI runs). A measurement in a separate process, which would contain such a crash,
+is not built.
+
 ## Running it
 
 ```
 cargo build -p tn-gui --release
 turbonacrith-gui [PATH]           # the app, starting in PATH (folder, .tnc or file)
 turbonacrith-gui --demo [PATH]    # simulated compression, no model needed
+turbonacrith-gui --renderer software   # the CPU draws the window (see above); or gpu
 ```
 
 - **Linux**: X11 or Wayland, Vulkan. File dialogs use the desktop portal (`rfd`).
