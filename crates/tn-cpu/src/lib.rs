@@ -15,24 +15,15 @@ use tn_model::ints::{self, Dy, FL, FR, FS, FX};
 use tn_model::quant::QMat;
 use tn_model::{Backend, BackendOpts, QModel, Row};
 
-/// Sink re-rotation rule (numerics-1 open point; A is the default):
-/// A = sink K kept before RoPE on the Q.16 grid (i32), rotated + quantized at query time
-///     exactly like a fresh key at the effective position;
-/// B = sink K kept as its quantized rotated int8/int16 key, rotated by (lo - S) with the
-///     table and re-quantized (CPU only, for the comparison).
-fn sink_rule_b() -> bool {
-    std::env::var("TN_SINK_RULE").map(|v| v == "b").unwrap_or(false)
-}
-
 /// Per-sequence KV cache (ring of `cap` slots per layer). K/V values are stored with their
 /// natural width (`es` = 1 byte for int8 attention, 2 for int16) as raw native-endian bytes.
 struct SeqKv {
     k: Vec<u8>, // [layer][slot][kv][64] elements
     ks: Vec<Dy>, // [layer][slot][kv]
     v: Vec<u8>,
-    // attention sinks per [layer][sink][kv]: K (rule A: Q.16 pre-RoPE; B: quantized rotated), V
+    // attention sinks per [layer][sink][kv]: K before RoPE on the Q.16 grid (sink rule A: rotated
+    // and quantized at query time exactly like a fresh key at its effective position), V
     sk: Vec<i32>,
-    sks: Vec<Dy>,
     sv: Vec<u8>,
 }
 
@@ -58,7 +49,6 @@ pub struct CpuBackend {
     cap: usize,
     kv: Vec<Option<SeqKv>>,
     pool: Arc<rayon::ThreadPool>,
-    rule_b: bool,
 }
 
 /// Raw pointer wrapper for disjoint parallel writes.
@@ -71,7 +61,7 @@ impl CpuBackend {
     pub fn new(m: Arc<QModel>, kernel: Kernel, opts: BackendOpts) -> CpuBackend {
         let cap = opts.window + opts.max_batch;
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().build().expect("thread pool"));
-        CpuBackend { kv: (0..opts.max_seqs).map(|_| None).collect(), m, kernel, opts, cap, pool, rule_b: sink_rule_b() }
+        CpuBackend { kv: (0..opts.max_seqs).map(|_| None).collect(), m, kernel, opts, cap, pool }
     }
 
     /// Exact W8A16 product: int16 activations x int8 weights -> i64
@@ -409,7 +399,6 @@ impl CpuBackend {
         }
         let att16 = self.opts.att16;
         let (qmax, pb): (i32, u32) = if att16 { (32767, 15) } else { (127, 16) };
-        let rule_b = self.rule_b;
         let es = if att16 { 2 } else { 1 };
         for (s, &k) in cnt.iter().enumerate() {
             if k > 0 && self.kv[s].is_none() {
@@ -418,7 +407,6 @@ impl CpuBackend {
                     ks: vec![Dy::ZERO; nl * cap * nkv],
                     v: vec![0; nl * cap * kvd * es],
                     sk: vec![0; nl * ns.max(1) * kvd],
-                    sks: vec![Dy::ZERO; nl * ns.max(1) * nkv],
                     sv: vec![0; nl * ns.max(1) * kvd * es],
                 });
             }
@@ -476,13 +464,13 @@ impl CpuBackend {
             mark("epilogue");
             // rope + quant; write K/V
             {
-                type Ptrs = (P<u8>, P<Dy>, P<u8>, P<i32>, P<Dy>, P<u8>);
+                type Ptrs = (P<u8>, P<Dy>, P<u8>, P<i32>, P<u8>);
                 let kvp: Vec<Option<Ptrs>> = self
                     .kv
                     .iter_mut()
                     .map(|s| {
                         s.as_mut().map(|s| {
-                            (P(s.k.as_mut_ptr()), P(s.ks.as_mut_ptr()), P(s.v.as_mut_ptr()), P(s.sk.as_mut_ptr()), P(s.sks.as_mut_ptr()), P(s.sv.as_mut_ptr()))
+                            (P(s.k.as_mut_ptr()), P(s.ks.as_mut_ptr()), P(s.v.as_mut_ptr()), P(s.sk.as_mut_ptr()), P(s.sv.as_mut_ptr()))
                         })
                     })
                     .collect();
@@ -497,7 +485,7 @@ impl CpuBackend {
                         so[hh] = key_from_q16(&yr[hh * 64..hh * 64 + 64], rope, att16, consts, &mut kq);
                         qo[hh * 64..hh * 64 + 64].copy_from_slice(&kq);
                     }
-                    let (kp, ksp, vp, skp, sksp, svp) = kvp[row.seq as usize].unwrap();
+                    let (kp, ksp, vp, skp, svp) = kvp[row.seq as usize].unwrap();
                     let pos = row.pos as usize;
                     let slot = pos % cap;
                     for g in 0..nkv {
@@ -519,9 +507,8 @@ impl CpuBackend {
                             let so = (l * ns + pos) * nkv + g;
                             unsafe {
                                 for i in 0..64 {
-                                    *skp.0.add(so * 64 + i) = if rule_b { kq[i] as i32 } else { kx[i] };
+                                    *skp.0.add(so * 64 + i) = kx[i];
                                 }
-                                *sksp.0.add(so) = ksc;
                                 put64(svp.0, so * 64, &vq, es);
                             }
                         }
@@ -547,30 +534,7 @@ impl CpuBackend {
                     for (i, sk) in sinks.iter_mut().enumerate() {
                         let so = (l * ns + i) * nkv + g;
                         let x = &s.sk[so * 64..so * 64 + 64];
-                        if !rule_b {
-                            sk.1 = key_from_q16(x, &m.tables.rope_at(lo - nsk + i), att16, consts, &mut sk.0);
-                        } else {
-                            // rotate the quantized key by (lo - nsk) and re-quantize
-                            let mut t = [0i32; 64];
-                            let cs = m.tables.rope_at(lo - nsk);
-                            for j in 0..32 {
-                                let (a, b) = (x[j], x[j + 32]);
-                                t[j] = a * cs[2 * j] - b * cs[2 * j + 1];
-                                t[j + 32] = b * cs[2 * j] + a * cs[2 * j + 1];
-                            }
-                            let base = s.sks[so].shl(-(ints::FROPE as i32));
-                            if att16 {
-                                let (am, k) = ints::quant16_i32(&t, &mut sk.0);
-                                sk.1 = ints::row_scale(base, am, k, consts.inv32767);
-                            } else {
-                                let mut o8 = [0i8; 64];
-                                let (am, k) = ints::quant8(&t, &mut o8);
-                                for j in 0..64 {
-                                    sk.0[j] = o8[j] as i16;
-                                }
-                                sk.1 = ints::row_scale(base, am, k, consts.inv127);
-                            }
-                        }
+                        sk.1 = key_from_q16(x, &m.tables.rope_at(lo - nsk + i), att16, consts, &mut sk.0);
                     }
                     scr.keys.clear();
                     let mut sk8 = vec![[0u8; 128]; nsk];
