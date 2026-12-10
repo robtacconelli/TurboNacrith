@@ -93,7 +93,9 @@ Wine 10.0, with the prefix, `HOME` and the XDG directories redirected into one w
 (see `scripts/wine-session.sh`); model from the Linux model folder through `Z:` unless stated. Linux reference:
 `tn` built from this same tree (`cargo build --release -p tn-cli`,
 `$CARGO_TARGET_DIR/release/tn`). Host: Ryzen 7 5700, RTX 5060 (driver 580.159.03).
-No speeds were measured (shared machine, and Wine).
+No speeds were measured (shared machine, and Wine). The sizes and the 9 golden files are those of the draft format
+of 0.1.0-preview.1, the release these tests ran on; format version 1 files are a few bytes larger (alice29.txt:
+18,257 B) and the golden set now has 19 files.
 
 | test | result |
 |---|---|

@@ -4,7 +4,7 @@ TurboNacrith for Windows (x86-64) - PREVIEW
 What it is
   TurboNacrith compresses plain text about two to three times smaller than zip or 7z by
   letting a small language model (SmolLM2-135M, run with integer arithmetic only) predict
-  the text (measured: alice29.txt, 152,089 bytes -> 18,253 bytes; gzip -9 54,191, xz -9e
+  the text (measured: alice29.txt, 152,089 bytes -> 18,257 bytes; gzip -9 54,191, xz -9e
   48,536).
   It is slow by design: kilobytes per second, not megabytes. Anything that is not text is
   stored with ordinary compression (Brotli).

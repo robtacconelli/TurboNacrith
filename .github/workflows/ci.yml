@@ -179,7 +179,7 @@ jobs:
       - name: "Probe: golden files on the first GPU adapter"
         if: always()
         continue-on-error: true
-        timeout-minutes: 12
+        timeout-minutes: 30
         run: |
           [ "$RUNNER_OS" = Windows ] && export TN_BACKENDS=dx12
           "$TN" golden check tests/golden --devices 'gpu#0' 2>&1 | tee "$PROBE/golden-gpu0.log"

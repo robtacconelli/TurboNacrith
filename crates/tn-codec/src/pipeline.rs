@@ -93,10 +93,10 @@ pub const DEFAULT_MIN_STREAM_TOKENS: usize = 4096;
 /// The size cost is per stream, not per byte, so the defaults bound it relative to the
 /// text: one stream per `DEFAULT_MIN_STREAM_TOKENS` (4096) tokens, at most 32 per block.
 /// A stream of 4096 tokens of prose is about 1.7 KB compressed, so the loss stays below
-/// about 2 % (alice29 gets 10 streams: 18,253 bytes, +1.7 %), and a full 4 MiB block with 32 streams
+/// about 2 % (alice29 gets 10 streams: 18,257 bytes, +1.7 %), and a full 4 MiB block with 32 streams
 /// loses 0.1 %. Above 32 the decoding speed still grows on a GPU, but the memory of the
 /// key/value cache grows with it (about 27 MB of device memory per stream at window 2048).
-/// On 1 MB of enwik8 (one block): 32 streams 105,869 bytes, 64: +1.1 %, decoding 35 % faster;
+/// On 1 MB of enwik8 (one block): 32 streams 105,873 bytes, 64: +1.1 %, decoding 35 % faster;
 /// 128: +3.3 %, 256: +7.4 % with ever smaller gains in time.
 ///
 /// The CPU column is from the kernels of that day's morning. With the CPU kernels of commit

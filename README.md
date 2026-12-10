@@ -3,7 +3,7 @@
 TurboNacrith is a lossless compressor for text. A small language model (SmolLM2-135M) predicts each next token
 from the text before it, and a range coder stores only how surprising the actual token was. On plain English
 text the files come out about two to three times smaller than with zip or 7z (alice29.txt, 152,089 bytes:
-18,253 bytes, against 54,191 with gzip -9 and 48,536 with xz -9e; zip and 7z use the same methods as gzip and
+18,257 bytes, against 54,191 with gzip -9 and 48,536 with xz -9e; zip and 7z use the same methods as gzip and
 xz). It runs on any GPU (through Vulkan, Metal or DirectX 12) or on the CPU, and the model is computed with
 **integer arithmetic only**: every device produces bit-identical predictions, so a `.tnc` file made on one
 machine decodes on any other. It is slow by design (kilobytes per second) and is meant for text you want to
@@ -111,14 +111,17 @@ settings, checksums per block and a BLAKE3 of the whole content ([docs/FORMAT.md
 Whole `.tnc` files including all headers; LLM only, int8 attention, window 2048 + 4 attention sinks. The sizes
 are exact: the same bytes come out of the CPU, an NVIDIA GPU (Vulkan) and lavapipe, and each row was decoded on
 another device than the one that wrote it. bpb = file bytes x 8 / original bytes.
+The two default-rule rows of alice29.txt and enwik8 are format version 1 files (0.2.0-preview.1); the other rows
+were measured with the draft format of 0.1.0-preview.1, and the version 1 files measured so far are 4 bytes larger
+than their draft files.
 
 | input | bytes | streams | `.tnc` bytes | bpb | xz -9e |
 |---|---|---|---|---|---|
 | alice29.txt (Canterbury corpus) | 152,089 | 1 | 17,943 | 0.944 | 48,536 |
-| | | 10 (default rule) | 18,253 | 0.960 | |
+| | | 10 (default rule) | 18,257 | 0.960 | |
 | | | 32 | 19,028 | 1.001 | |
 | enwik8, first 1 MB | 1,000,000 | 1 | 104,737 | 0.838 | |
-| | | 32 (default rule) | 105,869 | 0.847 | |
+| | | 32 (default rule) | 105,873 | 0.847 | |
 | | | 64 | 107,066 | 0.857 | |
 | a 50 KB English text | 51,200 | 2 (default rule) | 4,367 | 0.682 | 18,072 |
 | a 3 KB English text | 3,072 | 1 | 584 | 1.521 | 1,600 |
@@ -148,14 +151,14 @@ file slightly larger). Per-configuration numbers and the engine's details: [docs
 - **Verified bit-identical**: Linux CPU (portable scalar code and AVX2), an NVIDIA RTX 5060 (Vulkan) and lavapipe
   (Mesa's software Vulkan) on every check of the project's test set; files made on a real Windows PC (Intel Iris
   Plus graphics, Vulkan) are byte-identical to the Linux files.
-- **On GitHub's CI machines** (measured for 0.1.0-preview.1, draft format; 0.2.0-preview.1 has not run there yet):
-  on the CPU, the 9 golden files decode and re-encode identically and the reference sample compressed to the same
-  697 bytes on Linux x86-64, Windows x86-64 (AVX2),
-  macOS on Apple Silicon (portable scalar code) and macOS on Intel. Metal: the 9 golden files are identical on the
-  Apple Silicon machine's GPU, a virtual GPU ("Apple Paravirtual device") rather than a physical Mac, also with the
-  x86-64 package under Rosetta 2. GitHub's Intel macOS runner has a virtual GPU (Apple Paravirtual device) that
-  computes correctly at first and returns zeros or stalls later in the same job; the self-test refused it whenever
-  it had gone wrong, and one run stalled until it was cancelled. No physical Intel Mac has been tried: on an Intel
+- **On GitHub's CI machines** (0.2.0-preview.1): on the CPU, the 19 golden files (10 of format version 1, 9
+  draft) decode, the 17 made by the program re-encode identically, and the reference sample compressed to the same
+  701 bytes on Linux x86-64, Windows x86-64 (AVX2), macOS on Apple Silicon (portable scalar code) and macOS on
+  Intel. Metal: the 19 golden files are identical on the Apple Silicon machine's GPU, a virtual GPU ("Apple
+  Paravirtual device") rather than a physical Mac (for 0.1.0-preview.1 also with the x86-64 package under Rosetta
+  2). GitHub's Intel macOS runner has a virtual GPU (Apple Paravirtual device) that returns zeros, at once or
+  later in the same job, or stalls; the self-test refused it whenever it had gone wrong, and one earlier run
+  stalled until it was cancelled. No physical Intel Mac has been tried: on an Intel
   Mac prefer `--device cpu` until one has.
 - **Known problem: DirectX 12.** On Microsoft's software adapter (WARP, the Windows CI machine) the engine does not
   run with either shader compiler: a build with FXC crashed at the first forward pass, and with DXC, as in the
