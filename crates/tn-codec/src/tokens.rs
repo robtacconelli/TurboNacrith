@@ -257,7 +257,8 @@ pub fn plan_block(data: &[u8], tk: &TextTokenizer) -> Result<BlockPlan> {
 /// Rebuild a block from its plan (what the decoder does). Errors name the first problem.
 pub fn rebuild_block(segments: &[(bool, usize)], tokens: &[u32], blob: &[u8], table: &TokenTable) -> Result<Vec<u8>> {
     let total: usize = segments.iter().map(|s| s.1).sum();
-    let mut out = Vec::with_capacity(total);
+    // the block length comes from the file: memory grows with the bytes actually rebuilt
+    let mut out = Vec::with_capacity(total.min(1 << 24));
     let (mut ti, mut bi) = (0usize, 0usize);
     for (si, &(binary, len)) in segments.iter().enumerate() {
         if binary {

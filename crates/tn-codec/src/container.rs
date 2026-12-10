@@ -1,6 +1,9 @@
 //! `.tnc` container: header, block metadata, end record, TLV sections and the version
-//! registry. Draft v0 (revision 2), see docs/FORMAT.md. Not frozen until the user approves
-//! format version 1.
+//! registry. Format version 1 (frozen) and draft version 0, see docs/FORMAT.md.
+//!
+//! Format version 1 is read with strict rules (minimal varints, no reserved flag bits, only
+//! the values the v1 document defines). Draft files (version 0) are read with the lenient
+//! rules of release 0.1.0-preview.1, so that the files it wrote still open.
 
 use std::fmt;
 use std::io::Read;
@@ -12,12 +15,43 @@ pub const TAIL_MAGIC: &[u8; 4] = b"1CNT";
 pub const BLOCK_MARK: &[u8; 2] = b"TB";
 pub const END_MARK: &[u8; 2] = b"TE";
 
-/// Format versions this build can read (0 = draft, no compatibility promise).
-pub const SUPPORTED_FORMATS: &[u64] = &[0];
-/// The version this build writes.
-pub const FORMAT_VERSION: u64 = 0;
-/// Numerics versions this build implements (`tn_model::NUMERICS_VERSION` is the one it writes).
-pub const SUPPORTED_NUMERICS: &[&str] = &["numerics-1-draft"];
+/// Draft format version: no compatibility promise (release 0.1.0-preview.1 wrote only this).
+pub const FORMAT_DRAFT: u64 = 0;
+/// Format version 1: frozen. Every later release reads it.
+pub const FORMAT_V1: u64 = 1;
+/// Format versions this build can read.
+pub const SUPPORTED_FORMATS: &[u64] = &[FORMAT_DRAFT, FORMAT_V1];
+/// The numerics of format version 1 (frozen).
+pub const NUMERICS_V1: &str = tn_model::NUMERICS_VERSION;
+/// The numerics name of draft files: the same arithmetic for att8 / window 2048 / 4 sinks,
+/// no promise.
+pub const NUMERICS_DRAFT: &str = tn_model::NUMERICS_DRAFT;
+/// Numerics versions this build implements (for all format versions).
+pub const SUPPORTED_NUMERICS: &[&str] = &[NUMERICS_DRAFT, NUMERICS_V1];
+/// The only attention window, sink count and attention variant of format version 1.
+pub const V1_WINDOW: u64 = tn_model::NUMERICS_1_WINDOW as u64;
+pub const V1_SINKS: u64 = tn_model::NUMERICS_1_SINKS as u64;
+pub const V1_ATTENTION_BITS: u64 = 8;
+
+/// The numerics names a file of format version `v` may name.
+pub fn numerics_for(v: u64) -> &'static [&'static str] {
+    match v {
+        FORMAT_DRAFT => &[NUMERICS_DRAFT],
+        FORMAT_V1 => &[NUMERICS_V1],
+        _ => &[],
+    }
+}
+
+/// The format version and numerics a writer uses for these settings: version 1 with
+/// `numerics-1` when they are the frozen subset (8-bit attention, window 2048, 4 sinks, the
+/// language model alone), else the draft version 0 with `numerics-1-draft`.
+pub fn format_for(window: u64, sinks: u64, attention_bits: u64, predictor_empty: bool) -> (u64, &'static str) {
+    if window == V1_WINDOW && sinks == V1_SINKS && attention_bits == V1_ATTENTION_BITS && predictor_empty {
+        (FORMAT_V1, NUMERICS_V1)
+    } else {
+        (FORMAT_DRAFT, NUMERICS_DRAFT)
+    }
+}
 
 pub const FLAG_CRITICAL: u8 = 1;
 
@@ -57,12 +91,24 @@ pub const MAX_COMPONENT_LEN: usize = 255;
 /// Predictor keys (PREDICTOR section). Every key is critical: an unknown key is refused.
 pub const KEY_ADAPTIVE_HEAD: &str = "adaptive_head_shift";
 
-/// Hard limits of draft v0, enforced by the reader before it allocates anything.
+/// Limits (FORMAT.md section 6), enforced by the reader before it allocates anything. A
+/// reader of format version 1 accepts every file within them; the writer checks them too.
+/// Header and end record of a single file: section list at most 1 MiB.
 pub const MAX_HEADER_LEN: usize = 1 << 20;
-pub const MAX_META_LEN: u64 = 1 << 26;
-pub const MAX_BLOCK_SIZE: u64 = 1 << 30;
+/// Block metadata: at most 2^27 bytes. The metadata of a block of at most 2^26 bytes without
+/// extension sections stays below 2^26 + 2^16 bytes (the segment list takes at most one byte
+/// per byte of the block, 4096 streams at most 10 bytes each, a few fixed fields), so every
+/// such block fits.
+pub const MAX_META_LEN: u64 = 1 << 27;
+/// Block size: at most 2^26 bytes in format version 1 (and for every writer of this build).
+pub const MAX_BLOCK_SIZE: u64 = 1 << 26;
+/// Block size accepted in draft files (version 0).
+pub const MAX_BLOCK_SIZE_DRAFT: u64 = 1 << 30;
 pub const MAX_STREAMS: u64 = 4096;
 pub const MAX_STREAM_TOKENS: u64 = 1 << 24;
+/// Attention window accepted in draft files: the integer bounds of the numerics hold up to
+/// 2048 keys (NUMERICS.md).
+pub const MAX_WINDOW_DRAFT: u64 = 2048;
 
 /// Errors of the container layer. `Display` gives the user-facing message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,7 +295,8 @@ pub fn validate_entries(entries: &[Entry], content_size: u64) -> FResult<()> {
     Ok(())
 }
 
-fn encode_entries(entries: &[Entry]) -> Vec<u8> {
+/// The ENTRIES section and the length of the table before compression.
+fn encode_entries(entries: &[Entry]) -> (Vec<u8>, u64) {
     let mut t = Vec::with_capacity(entries.len() * 48);
     for e in entries {
         let kind = match e.kind {
@@ -284,11 +331,13 @@ fn encode_entries(entries: &[Entry]) -> Vec<u8> {
     put_varint(&mut d, method);
     put_varint(&mut d, t.len() as u64);
     d.extend_from_slice(&stored);
-    d
+    (d, t.len() as u64)
 }
 
-fn parse_entries(data: &[u8]) -> FResult<Vec<Entry>> {
-    let mut d = Reader::new(data);
+/// Parse the ENTRIES section. `strict`: the rules of format version 1 (minimal varints, mode
+/// and attribute values in range, no bytes after the Brotli stream).
+fn parse_entries(data: &[u8], strict: bool) -> FResult<Vec<Entry>> {
+    let mut d = Reader::with(data, strict);
     let count = d.varint()?;
     let method = d.varint()?;
     let raw_len = d.varint()?;
@@ -296,9 +345,11 @@ fn parse_entries(data: &[u8]) -> FResult<Vec<Entry>> {
         return corrupt("archive: file table size is implausible");
     }
     let stored = d.rest();
-    let table = crate::blob::unpack(method, stored, raw_len as usize).map_err(|e| FormatError::Corrupt(format!("archive: file table: {e}")))?;
-    let mut r = Reader::new(&table);
-    let mut out = Vec::with_capacity(count as usize);
+    let table = crate::blob::unpack_with(method, stored, raw_len as usize, strict).map_err(|e| FormatError::Corrupt(format!("archive: file table: {e}")))?;
+    let mut r = Reader::with(&table, strict);
+    // no allocation from the claimed count: entries are pushed as they are read, and a path
+    // that breaks the rules stops the parse at once
+    let mut out = Vec::new();
     for i in 0..count {
         let kf = r.u8()?;
         if kf >> 5 != 0 {
@@ -311,6 +362,9 @@ fn parse_entries(data: &[u8]) -> FResult<Vec<Entry>> {
             _ => return Err(FormatError::UnknownCritical(format!("archive entry {i}: unknown entry type"))),
         };
         let mut e = Entry { kind, path: r.str()?, ..Default::default() };
+        if let Some(why) = path_problem(&e.path) {
+            return corrupt(format!("archive entry {i}: {why}"));
+        }
         match kind {
             EntryKind::File => {
                 e.size = r.varint()?;
@@ -328,10 +382,18 @@ fn parse_entries(data: &[u8]) -> FResult<Vec<Entry>> {
             e.mtime = Some((s, ns as u32));
         }
         if kf & 8 != 0 {
-            e.unix_mode = Some((r.varint()? & 0o7777) as u32);
+            let m = r.varint()?;
+            if strict && m > 0o7777 {
+                return corrupt(format!("archive entry {i}: mode {m:#o} has bits above 0o7777"));
+            }
+            e.unix_mode = Some((m & 0o7777) as u32);
         }
         if kf & 16 != 0 {
-            e.win_attr = Some(r.varint()? as u32);
+            let a = r.varint()?;
+            if strict && a > u32::MAX as u64 {
+                return corrupt(format!("archive entry {i}: attributes {a:#x} do not fit 32 bits"));
+            }
+            e.win_attr = Some(a as u32);
         }
         out.push(e);
     }
@@ -380,11 +442,16 @@ pub fn put_str(b: &mut Vec<u8>, s: &str) {
 pub struct Reader<'a> {
     pub b: &'a [u8],
     pub i: usize,
+    /// refuse varints that are not in their shortest form (format version 1)
+    pub strict: bool,
 }
 
 impl<'a> Reader<'a> {
     pub fn new(b: &'a [u8]) -> Self {
-        Reader { b, i: 0 }
+        Reader { b, i: 0, strict: false }
+    }
+    pub fn with(b: &'a [u8], strict: bool) -> Self {
+        Reader { b, i: 0, strict }
     }
     pub fn done(&self) -> bool {
         self.i >= self.b.len()
@@ -421,6 +488,9 @@ impl<'a> Reader<'a> {
             }
             v |= ((byte & 0x7f) as u64) << (7 * k);
             if byte & 0x80 == 0 {
+                if self.strict && k > 0 && byte == 0 {
+                    return corrupt("non-minimal varint (format version 1 requires the shortest form)");
+                }
                 return Ok(v);
             }
         }
@@ -449,15 +519,19 @@ pub fn put_section(b: &mut Vec<u8>, tag: u16, critical: bool, data: &[u8]) {
     b.extend_from_slice(data);
 }
 
-/// Walk a TLV section list. `f` returns false for a tag it does not know.
-fn walk_sections<'a>(body: &'a [u8], what: &str, first: Option<u16>, mut f: impl FnMut(u16, &'a [u8]) -> FResult<bool>) -> FResult<Vec<Section>> {
-    let mut r = Reader::new(body);
+/// Walk a TLV section list. `f` returns false for a tag it does not know. `strict` (format
+/// version 1): reserved flag bits and non-minimal lengths are refused.
+fn walk_sections<'a>(body: &'a [u8], what: &str, first: Option<u16>, strict: bool, mut f: impl FnMut(u16, &'a [u8]) -> FResult<bool>) -> FResult<Vec<Section>> {
+    let mut r = Reader::with(body, strict);
     let mut seen = std::collections::HashSet::new();
     let mut unknown = Vec::new();
     let mut is_first = true;
     while !r.done() {
         let t = r.u16()?;
         let flags = r.u8()?;
+        if strict && flags & !FLAG_CRITICAL != 0 {
+            return corrupt(format!("{what}: section {t:#06x} has reserved flag bits set ({flags:#04x})"));
+        }
         let len = r.varint()?;
         if len > body.len() as u64 {
             return corrupt(format!("{what}: section {t:#06x} runs past the end"));
@@ -581,6 +655,7 @@ impl Header {
     fn parse_sections(body: &[u8]) -> FResult<Header> {
         let mut h = Header::default();
         let mut seen = Vec::new();
+        let version;
         // The version is checked before anything else is interpreted.
         {
             let mut r = Reader::new(body);
@@ -593,9 +668,12 @@ impl Header {
             if !SUPPORTED_FORMATS.contains(&v) {
                 return Err(FormatError::UnsupportedVersion(v));
             }
+            version = v;
         }
-        let unknown = walk_sections(body, "header", Some(tag::FORMAT_VERSION), |t, data| {
-            let mut d = Reader::new(data);
+        let strict = version >= FORMAT_V1;
+        let mut explicit_content = false;
+        let unknown = walk_sections(body, "header", Some(tag::FORMAT_VERSION), strict, |t, data| {
+            let mut d = Reader::with(data, strict);
             match t {
                 tag::FORMAT_VERSION => h.format_version = d.varint()?,
                 tag::NUMERICS => {
@@ -633,7 +711,10 @@ impl Header {
                     h.min_count = d.varint()?;
                 }
                 tag::CREATOR => h.creator = Some(d.str()?),
-                tag::CONTENT => h.content_kind = d.varint()?,
+                tag::CONTENT => {
+                    h.content_kind = d.varint()?;
+                    explicit_content = true;
+                }
                 _ => return Ok(false),
             }
             if !d.done() {
@@ -648,12 +729,31 @@ impl Header {
                 return corrupt(format!("header: missing section {need:#06x}"));
             }
         }
+        if strict && explicit_content && h.content_kind == CONTENT_FILE {
+            return corrupt("header: format version 1 writes no CONTENT section for a single file (found CONTENT = 0)");
+        }
         h.validate()?;
         Ok(h)
     }
 
-    /// Reject parameter values this build cannot decode.
+    /// Whether this file is of the frozen format (version 1 or later), as opposed to a draft.
+    pub fn is_frozen(&self) -> bool {
+        self.format_version >= FORMAT_V1
+    }
+
+    /// Reject parameter values this build cannot decode, or that the header's format version
+    /// does not allow.
     pub fn validate(&self) -> FResult<()> {
+        let v = self.format_version;
+        if !SUPPORTED_FORMATS.contains(&v) {
+            return Err(FormatError::UnsupportedVersion(v));
+        }
+        if !SUPPORTED_NUMERICS.contains(&self.numerics.as_str()) {
+            return Err(FormatError::UnsupportedNumerics(self.numerics.clone()));
+        }
+        if !numerics_for(v).contains(&self.numerics.as_str()) {
+            return corrupt(format!("header: format version {v} goes with numerics {:?}, not '{}'", numerics_for(v), self.numerics));
+        }
         if self.coder_id != CODER_RC56 || self.cdf_bits != 24 || self.min_count != 1 {
             return Err(FormatError::UnknownCritical(format!(
                 "coder id {} with {}-bit total and minimum count {} is not supported",
@@ -663,26 +763,40 @@ impl Header {
         if self.content_kind != CONTENT_FILE && self.content_kind != CONTENT_ARCHIVE {
             return Err(FormatError::UnknownCritical(format!("content kind {} is not supported", self.content_kind)));
         }
-        if self.attention_bits != 8 && self.attention_bits != 16 {
-            return Err(FormatError::UnknownCritical(format!("attention variant {} is not supported", self.attention_bits)));
-        }
-        for (k, v) in &self.predictor {
-            match k.as_str() {
-                KEY_ADAPTIVE_HEAD if (1..=24).contains(v) => {}
-                _ => return Err(FormatError::UnknownCritical(format!("predictor parameter '{k}' = {v} is not supported"))),
+        if v >= FORMAT_V1 {
+            // the frozen subset: the language model alone, 8-bit attention, window 2048 with 4 sinks
+            if self.attention_bits != V1_ATTENTION_BITS {
+                return corrupt(format!("header: format version 1 allows only 8-bit attention, found attention variant {}", self.attention_bits));
+            }
+            if let Some((k, val)) = self.predictor.first() {
+                return corrupt(format!("header: format version 1 has no predictor parameters, found '{k}' = {val}"));
+            }
+            if self.window != V1_WINDOW || self.sinks != V1_SINKS {
+                return corrupt(format!("header: format version 1 requires window {V1_WINDOW} with {V1_SINKS} sinks, found window {} with {} sinks", self.window, self.sinks));
+            }
+        } else {
+            if self.attention_bits != 8 && self.attention_bits != 16 {
+                return Err(FormatError::UnknownCritical(format!("attention variant {} is not supported", self.attention_bits)));
+            }
+            for (k, val) in &self.predictor {
+                match k.as_str() {
+                    KEY_ADAPTIVE_HEAD if (1..=24).contains(val) => {}
+                    _ => return Err(FormatError::UnknownCritical(format!("predictor parameter '{k}' = {val} is not supported"))),
+                }
+            }
+            if self.window < 2 || self.window > MAX_WINDOW_DRAFT || self.sinks >= self.window {
+                return corrupt(format!("header: window {} / sinks {} out of range (window 2..={MAX_WINDOW_DRAFT}, sinks below the window)", self.window, self.sinks));
             }
         }
-        if self.block_size == 0 || self.block_size > MAX_BLOCK_SIZE {
-            return corrupt(format!("header: block size {} out of range", self.block_size));
+        let max_block = if v >= FORMAT_V1 { MAX_BLOCK_SIZE } else { MAX_BLOCK_SIZE_DRAFT };
+        if self.block_size == 0 || self.block_size > max_block {
+            return corrupt(format!("header: block size {} out of range (1..={max_block})", self.block_size));
         }
         if self.max_streams == 0 || self.max_streams > MAX_STREAMS {
             return corrupt(format!("header: stream bound {} out of range", self.max_streams));
         }
         if self.max_stream_tokens == 0 || self.max_stream_tokens > MAX_STREAM_TOKENS {
             return corrupt(format!("header: stream length bound {} out of range", self.max_stream_tokens));
-        }
-        if self.window < 2 || self.window > 1 << 20 || self.sinks >= self.window {
-            return corrupt(format!("header: window {} / sinks {} out of range", self.window, self.sinks));
         }
         Ok(())
     }
@@ -764,7 +878,8 @@ impl BlockMeta {
     /// Parse the metadata bytes (after the checksum has been verified) and check them
     /// against the header bounds. `what` names the block in error messages.
     pub fn parse(m: &[u8], h: &Header, what: &str) -> FResult<BlockMeta> {
-        let mut r = Reader::new(m);
+        let strict = h.is_frozen();
+        let mut r = Reader::with(m, strict);
         let mut b = BlockMeta { index: r.varint()?, original_offset: r.varint()?, original_len: r.varint()?, ..Default::default() };
         b.original_xxh3 = r.u64()?;
         b.payload_xxh3 = r.u64()?;
@@ -828,8 +943,8 @@ impl BlockMeta {
             return corrupt(format!("{what}: extension runs past the metadata"));
         }
         b.ext = r.bytes(ext as usize)?.to_vec();
-        // v0 defines no block extension; a critical one must be refused
-        walk_sections(&b.ext, what, None, |_, _| Ok(false))?;
+        // no block extension section is defined; a critical one must be refused
+        walk_sections(&b.ext, what, None, strict, |_, _| Ok(false))?;
         if !r.done() {
             return corrupt(format!("{what}: trailing bytes in the metadata"));
         }
@@ -865,7 +980,7 @@ pub fn read_exact(r: &mut impl Read, buf: &mut [u8], what: &str) -> FResult<()> 
     }
 }
 
-fn read_varint(r: &mut impl Read, what: &str) -> FResult<u64> {
+fn read_varint(r: &mut impl Read, what: &str, strict: bool) -> FResult<u64> {
     let mut v = 0u64;
     for k in 0..10 {
         let mut b = [0u8; 1];
@@ -875,10 +990,24 @@ fn read_varint(r: &mut impl Read, what: &str) -> FResult<u64> {
         }
         v |= ((b[0] & 0x7f) as u64) << (7 * k);
         if b[0] & 0x80 == 0 {
+            if strict && k > 0 && b[0] == 0 {
+                return corrupt(format!("{what}: non-minimal varint (format version 1 requires the shortest form)"));
+            }
             return Ok(v);
         }
     }
     corrupt(format!("{what}: varint longer than 64 bits"))
+}
+
+/// Read `n` bytes that a file claims to have. Memory grows with the bytes actually present,
+/// so a short file that claims a large length costs nothing before it is found truncated.
+fn read_claimed(r: &mut impl Read, n: u64, what: &str) -> FResult<Vec<u8>> {
+    let mut v = Vec::new();
+    match (&mut *r).take(n).read_to_end(&mut v) {
+        Ok(_) if v.len() as u64 == n => Ok(v),
+        Ok(_) => Err(FormatError::Truncated(what.to_string())),
+        Err(e) => Err(FormatError::Corrupt(format!("read error ({e}) while reading: {what}"))),
+    }
 }
 
 /// Read the next item after the header or after a block's payload. `next_index` is the
@@ -894,12 +1023,11 @@ pub fn read_item(r: &mut impl Read, h: &Header, next_index: u64) -> FResult<Item
     if &mark == BLOCK_MARK {
         let what = format!("block {next_index}");
         let trunc = format!("the file ends inside the metadata of block {next_index}");
-        let n = read_varint(r, &trunc)?;
+        let n = read_varint(r, &trunc, h.is_frozen())?;
         if n > MAX_META_LEN {
             return corrupt(format!("{what}: metadata length {n} is implausible"));
         }
-        let mut m = vec![0u8; n as usize];
-        read_exact(r, &mut m, &trunc)?;
+        let m = read_claimed(r, n, &trunc)?;
         let mut ck = [0u8; 8];
         read_exact(r, &mut ck, &trunc)?;
         if xxh3(&m).to_le_bytes() != ck {
@@ -918,8 +1046,7 @@ pub fn read_item(r: &mut impl Read, h: &Header, next_index: u64) -> FResult<Item
         if n > if h.content_kind == CONTENT_ARCHIVE { MAX_ARCHIVE_END_LEN } else { MAX_HEADER_LEN } {
             return corrupt(format!("end record length {n} is implausible"));
         }
-        let mut body = vec![0u8; n];
-        read_exact(r, &mut body, trunc)?;
+        let body = read_claimed(r, n as u64, trunc)?;
         let mut tail = [0u8; 16];
         read_exact(r, &mut tail, trunc)?;
         if xxh3(&body).to_le_bytes() != tail[..8] {
@@ -928,7 +1055,7 @@ pub fn read_item(r: &mut impl Read, h: &Header, next_index: u64) -> FResult<Item
         if u32::from_le_bytes(tail[8..12].try_into().unwrap()) as usize != n + 14 || &tail[12..] != TAIL_MAGIC {
             return corrupt("end record tail is damaged");
         }
-        let t = Trailer::parse_sections(&body)?;
+        let t = Trailer::parse_sections(&body, h.is_frozen())?;
         Ok(Item::End(t))
     } else {
         corrupt(format!("expected block {next_index} or the end record, found bytes {:02x} {:02x}", mark[0], mark[1]))
@@ -939,8 +1066,33 @@ pub fn read_item(r: &mut impl Read, h: &Header, next_index: u64) -> FResult<Item
 
 impl Trailer {
     /// "TE" + u32 len + sections + xxh3_64(sections) + u32 (distance from "TE" to this
-    /// field) + "1CNT"
+    /// field) + "1CNT". No limit is checked: see [`Trailer::encode_checked`].
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_inner().0
+    }
+
+    /// [`Trailer::encode`] for a writer: refuses an end record that a reader would refuse
+    /// for its size (FORMAT.md section 6), so that a writer never produces a file its
+    /// reader cannot open. `content_kind` is the header's.
+    pub fn encode_checked(&self, content_kind: u64) -> Result<Vec<u8>, String> {
+        let (out, table_len) = self.encode_inner();
+        if let Some(e) = &self.entries {
+            if e.len() as u64 > MAX_ENTRIES {
+                return Err(format!("cannot write an archive of {} entries (at most {MAX_ENTRIES})", e.len()));
+            }
+            if table_len > MAX_TABLE_LEN {
+                return Err(format!("cannot write the archive: its file table has {table_len} bytes (at most {MAX_TABLE_LEN})"));
+            }
+        }
+        let limit = if content_kind == CONTENT_ARCHIVE { MAX_ARCHIVE_END_LEN } else { MAX_HEADER_LEN };
+        if out.len() - 22 > limit {
+            return Err(format!("cannot write the end record: {} bytes (at most {limit})", out.len() - 22));
+        }
+        Ok(out)
+    }
+
+    fn encode_inner(&self) -> (Vec<u8>, u64) {
+        let mut table_len = 0;
         let mut s = Vec::new();
         let mut d = Vec::new();
         put_varint(&mut d, self.original_size);
@@ -952,7 +1104,9 @@ impl Trailer {
         put_varint(&mut d, self.token_count);
         put_section(&mut s, tag::TOTALS, true, &d);
         if let Some(e) = &self.entries {
-            put_section(&mut s, tag::ENTRIES, true, &encode_entries(e));
+            let (d, n) = encode_entries(e);
+            table_len = n;
+            put_section(&mut s, tag::ENTRIES, true, &d);
         }
         for u in &self.unknown {
             put_section(&mut s, u.tag, u.critical, &u.data);
@@ -963,14 +1117,14 @@ impl Trailer {
         out.extend_from_slice(&xxh3(&s).to_le_bytes());
         out.extend_from_slice(&((s.len() + 14) as u32).to_le_bytes());
         out.extend_from_slice(TAIL_MAGIC);
-        out
+        (out, table_len)
     }
 
-    fn parse_sections(body: &[u8]) -> FResult<Trailer> {
+    fn parse_sections(body: &[u8], strict: bool) -> FResult<Trailer> {
         let mut t = Trailer::default();
         let mut seen = Vec::new();
-        let unknown = walk_sections(body, "end record", None, |tg, data| {
-            let mut d = Reader::new(data);
+        let unknown = walk_sections(body, "end record", None, strict, |tg, data| {
+            let mut d = Reader::with(data, strict);
             match tg {
                 tag::ORIGINAL => {
                     t.original_size = d.varint()?;
@@ -984,7 +1138,7 @@ impl Trailer {
                     t.block_count = d.varint()?;
                     t.token_count = d.varint()?;
                 }
-                tag::ENTRIES => t.entries = Some(parse_entries(d.rest())?),
+                tag::ENTRIES => t.entries = Some(parse_entries(d.rest(), strict)?),
                 _ => return Ok(false),
             }
             if !d.done() {
@@ -1005,8 +1159,16 @@ impl Trailer {
         Ok(t)
     }
 
-    /// Read the end record of a seekable file without walking the blocks (`tn info`).
+    /// Read the end record of a seekable file without walking the blocks, with the lenient
+    /// rules and the archive size limit (the header is not known). Prefer
+    /// [`Trailer::read_from_end_for`] when the header has been read.
     pub fn read_from_end<R: Read + std::io::Seek>(r: &mut R) -> FResult<Trailer> {
+        Self::read_from_end_for(r, &Header { content_kind: CONTENT_ARCHIVE, ..Header::default() })
+    }
+
+    /// Read the end record of a seekable file without walking the blocks (`tn info`), with
+    /// the rules and the size limit of the file's header `h`.
+    pub fn read_from_end_for<R: Read + std::io::Seek>(r: &mut R, h: &Header) -> FResult<Trailer> {
         use std::io::SeekFrom;
         let io = |e: std::io::Error| FormatError::Corrupt(format!("read error ({e}) at the end record"));
         let len = r.seek(SeekFrom::End(0)).map_err(io)?;
@@ -1025,8 +1187,8 @@ impl Trailer {
             return corrupt("end record tail is damaged");
         }
         r.seek(SeekFrom::End(-(back as i64) - 8)).map_err(io)?;
-        // read_item needs the header only for blocks and for the size limit
-        match read_item(r, &Header { content_kind: CONTENT_ARCHIVE, ..Header::default() }, 0)? {
+        // read_item needs the header only for blocks, the size limit and the version's rules
+        match read_item(r, h, 0)? {
             Item::End(t) => Ok(t),
             Item::Block(_) => corrupt("end record tail is damaged"),
         }
@@ -1243,7 +1405,190 @@ mod tests {
         put_varint(&mut d, BLOB_RAW);
         put_varint(&mut d, raw.len() as u64);
         d.extend(&raw);
-        assert!(matches!(parse_entries(&d), Err(FormatError::UnknownCritical(_))));
+        assert!(matches!(parse_entries(&d, false), Err(FormatError::UnknownCritical(_))));
+        assert!(matches!(parse_entries(&d, true), Err(FormatError::UnknownCritical(_))));
+    }
+
+    /// A header of format version 1 (the frozen subset).
+    fn sample_v1() -> Header {
+        Header { format_version: FORMAT_V1, numerics: NUMERICS_V1.into(), predictor: vec![], ..sample() }
+    }
+
+    /// The error message of decoding a header.
+    fn refusal(b: &[u8]) -> String {
+        Header::decode(b).unwrap_err().to_string()
+    }
+
+    /// Re-frame a header whose section list was edited: new length and checksum.
+    fn reframe(sections: &[u8]) -> Vec<u8> {
+        let mut out = MAGIC.to_vec();
+        out.extend_from_slice(&(sections.len() as u32).to_le_bytes());
+        out.extend_from_slice(sections);
+        out.extend_from_slice(&xxh3(sections).to_le_bytes());
+        out
+    }
+
+    fn sections_of(h: &Header) -> Vec<u8> {
+        let b = h.encode();
+        b[8..b.len() - 8].to_vec()
+    }
+
+    #[test]
+    fn version_1_header_rules() {
+        let v1 = sample_v1();
+        assert_eq!(Header::decode(&v1.encode()).unwrap().0, v1);
+        assert!(Header::decode(&v1.encode()).unwrap().0.is_frozen());
+        // the writer's choice: the frozen subset gives version 1, anything else a draft
+        assert_eq!(format_for(2048, 4, 8, true), (FORMAT_V1, NUMERICS_V1));
+        assert_eq!(format_for(2048, 4, 16, true), (FORMAT_DRAFT, NUMERICS_DRAFT));
+        assert_eq!(format_for(2048, 4, 8, false), (FORMAT_DRAFT, NUMERICS_DRAFT));
+        assert_eq!(format_for(1024, 4, 8, true), (FORMAT_DRAFT, NUMERICS_DRAFT));
+        let cases: Vec<(Header, &str)> = vec![
+            (Header { attention_bits: 16, ..v1.clone() }, "format version 1 allows only 8-bit attention"),
+            (Header { predictor: vec![(KEY_ADAPTIVE_HEAD.into(), 10)], ..v1.clone() }, "format version 1 has no predictor parameters"),
+            (Header { window: 1024, ..v1.clone() }, "format version 1 requires window 2048 with 4 sinks"),
+            (Header { window: 4096, ..v1.clone() }, "format version 1 requires window 2048 with 4 sinks"),
+            (Header { sinks: 2, ..v1.clone() }, "format version 1 requires window 2048 with 4 sinks"),
+            (Header { numerics: NUMERICS_DRAFT.into(), ..v1.clone() }, "format version 1 goes with numerics"),
+            (Header { block_size: MAX_BLOCK_SIZE + 1, ..v1.clone() }, "block size"),
+        ];
+        for (h, want) in &cases {
+            let e = refusal(&h.encode());
+            assert!(e.contains(want), "{want}: got {e}");
+        }
+        // the same settings in a draft header (version 0) are accepted, as release
+        // 0.1.0-preview.1 wrote them
+        let d = Header { format_version: FORMAT_DRAFT, numerics: NUMERICS_DRAFT.into(), ..v1.clone() };
+        for h in [Header { attention_bits: 16, ..d.clone() }, Header { predictor: vec![(KEY_ADAPTIVE_HEAD.into(), 10)], ..d.clone() }, Header { window: 1024, sinks: 2, ..d.clone() }, Header { block_size: 1 << 30, ..d.clone() }] {
+            assert_eq!(Header::decode(&h.encode()).unwrap().0, h);
+        }
+        // a draft file with the v1 numerics name, and windows above 2048 in any version
+        assert!(refusal(&Header { numerics: NUMERICS_V1.into(), ..d.clone() }.encode()).contains("format version 0 goes with numerics"));
+        assert!(refusal(&Header { window: 2049, ..d.clone() }.encode()).contains("window 2049"));
+        assert!(refusal(&Header { block_size: (1 << 30) + 1, ..d.clone() }.encode()).contains("block size"));
+    }
+
+    #[test]
+    fn version_1_byte_level_rules() {
+        let v1 = sample_v1();
+        let s = sections_of(&v1);
+        // FORMAT_VERSION is the first section: tag 01 00, flags 01, length 01, value 01
+        assert_eq!(&s[..5], &[1, 0, 1, 1, 1]);
+        // a reserved flag bit
+        let mut t = s.clone();
+        t[2] |= 0x02;
+        assert!(refusal(&reframe(&t)).contains("reserved flag bits"));
+        let ds = sections_of(&Header { format_version: FORMAT_DRAFT, numerics: NUMERICS_DRAFT.into(), ..v1.clone() });
+        assert_eq!(&ds[..5], &[1, 0, 1, 1, 0]);
+        let mut d = ds.clone();
+        d[2] |= 0x02;
+        assert!(Header::decode(&reframe(&d)).is_ok(), "the draft reader ignores reserved flag bits");
+        // a non-minimal varint: the version 1 written as 0x81 0x00
+        let mut t = s[..3].to_vec();
+        t.extend_from_slice(&[2, 0x81, 0x00]);
+        t.extend_from_slice(&s[5..]);
+        assert!(refusal(&reframe(&t)).contains("non-minimal varint"));
+        let mut d = ds[..3].to_vec();
+        d.extend_from_slice(&[2, 0x80, 0x00]);
+        d.extend_from_slice(&ds[5..]);
+        assert!(Header::decode(&reframe(&d)).is_ok(), "the draft reader accepts non-minimal varints");
+        // an explicit CONTENT = 0
+        let mut t = s.clone();
+        put_section(&mut t, tag::CONTENT, true, &[0]);
+        assert!(refusal(&reframe(&t)).contains("CONTENT"));
+        let mut d = ds.clone();
+        put_section(&mut d, tag::CONTENT, true, &[0]);
+        assert!(Header::decode(&reframe(&d)).is_ok());
+        // a critical flag on a known optional section, or none on a known critical one, is
+        // ignored; an unknown optional section is skipped
+        let mut t = s.clone();
+        let mut c = Vec::new();
+        put_str(&mut c, "x");
+        put_section(&mut t, tag::CREATOR, true, &c);
+        assert!(Header::decode(&reframe(&t)).is_err(), "CREATOR twice");
+        let mut v = v1.clone();
+        v.creator = None;
+        let mut t = sections_of(&v);
+        put_section(&mut t, tag::CREATOR, true, &c);
+        put_section(&mut t, 0x7000, false, &[1, 2, 3]);
+        let h = Header::decode(&reframe(&t)).unwrap().0;
+        assert_eq!(h.creator.as_deref(), Some("x"));
+        assert_eq!(h.unknown.len(), 1);
+    }
+
+    #[test]
+    fn writer_limits() {
+        let t = Trailer { original_size: 0, checksum_alg: CHECKSUM_BLAKE3_256, checksum: blake3_256(b""), block_count: 0, token_count: 0, entries: None, unknown: vec![] };
+        assert_eq!(t.encode_checked(CONTENT_FILE).unwrap(), t.encode());
+        // an end record above 1 MiB is refused for a single file, accepted for an archive
+        let big = Trailer { unknown: vec![Section { tag: 0x7001, critical: false, data: vec![0; MAX_HEADER_LEN] }], ..t.clone() };
+        assert!(big.encode_checked(CONTENT_FILE).is_err());
+        let mut c = std::io::Cursor::new(big.encode());
+        assert!(read_item(&mut c, &sample(), 0).is_err(), "the reader refuses what the writer refuses");
+        let arch = Trailer { entries: Some(vec![]), ..big };
+        assert!(arch.encode_checked(CONTENT_ARCHIVE).is_ok());
+    }
+
+    /// Small hostile inputs that claim large sizes: each gives an error, without allocating
+    /// what it claims (the reader allocates as the bytes arrive).
+    #[test]
+    fn hostile_sizes() {
+        let h = sample_v1();
+        let ha = Header { content_kind: CONTENT_ARCHIVE, ..h.clone() };
+        // block metadata that claims 2^27 bytes, end records that claim 1 MiB / 2 GiB
+        let mut b = BLOCK_MARK.to_vec();
+        put_varint(&mut b, MAX_META_LEN);
+        b.extend_from_slice(&[0; 40]);
+        assert!(matches!(read_item(&mut &b[..], &h, 0), Err(FormatError::Truncated(_))));
+        let mut b = BLOCK_MARK.to_vec();
+        put_varint(&mut b, MAX_META_LEN + 1);
+        assert!(matches!(read_item(&mut &b[..], &h, 0), Err(FormatError::Corrupt(_))));
+        for (hd, n) in [(&h, MAX_HEADER_LEN as u32), (&ha, MAX_ARCHIVE_END_LEN as u32)] {
+            let mut e = END_MARK.to_vec();
+            e.extend_from_slice(&n.to_le_bytes());
+            e.extend_from_slice(&[0; 64]);
+            assert!(matches!(read_item(&mut &e[..], hd, 0), Err(FormatError::Truncated(_))));
+        }
+        // a single file whose end record claims the archive size: refused by its size alone
+        let mut f = h.encode();
+        let te = f.len();
+        f.extend_from_slice(END_MARK);
+        f.extend_from_slice(&(MAX_ARCHIVE_END_LEN as u32).to_le_bytes());
+        f.extend_from_slice(&[0; 24]);
+        let back = (f.len() - te) as u32;
+        f.extend_from_slice(&back.to_le_bytes());
+        f.extend_from_slice(TAIL_MAGIC);
+        let e = Trailer::read_from_end_for(&mut std::io::Cursor::new(&f), &h).unwrap_err();
+        assert!(e.to_string().contains("implausible"), "{e}");
+        // a file table that claims 2^30 entries in 2^30 bytes, stored in a few bytes
+        for method in [BLOB_RAW, BLOB_BROTLI] {
+            for strict in [false, true] {
+                let mut d = Vec::new();
+                put_varint(&mut d, MAX_TABLE_LEN);
+                put_varint(&mut d, method);
+                put_varint(&mut d, MAX_TABLE_LEN);
+                d.extend_from_slice(&[0x1b, 0xff, 0xff, 0x0f]);
+                assert!(parse_entries(&d, strict).is_err());
+            }
+        }
+        // a table of 2^16 entries whose first entry breaks the path rules: refused at once
+        let raw = vec![0u8; 1 << 16];
+        let (m, st) = crate::blob::pack(&raw, 5);
+        let mut d = Vec::new();
+        put_varint(&mut d, 1 << 16);
+        put_varint(&mut d, m);
+        put_varint(&mut d, raw.len() as u64);
+        d.extend_from_slice(&st);
+        assert!(parse_entries(&d, true).unwrap_err().to_string().contains("empty path"));
+        // metadata of a 2^26-byte text block with 4096 streams of 2^24 tokens: more tokens
+        // than bytes of text
+        let hb = Header { block_size: MAX_BLOCK_SIZE, max_streams: MAX_STREAMS, max_stream_tokens: MAX_STREAM_TOKENS, ..h.clone() };
+        let bm = BlockMeta { original_len: MAX_BLOCK_SIZE, segments: vec![Segment { binary: false, len: MAX_BLOCK_SIZE }], streams: vec![(MAX_STREAM_TOKENS, 0); MAX_STREAMS as usize], ..Default::default() };
+        let e = bm.encode();
+        match read_item(&mut &e[..], &hb, 0) {
+            Err(e) => assert!(e.to_string().contains("tokens for"), "{e}"),
+            Ok(_) => panic!("accepted"),
+        }
     }
 
     #[test]
@@ -1252,7 +1597,9 @@ mod tests {
             let mut b = Vec::new();
             put_varint(&mut b, v);
             assert_eq!(Reader::new(&b).varint().unwrap(), v);
-            assert_eq!(read_varint(&mut std::io::Cursor::new(&b), "x").unwrap(), v);
+            assert_eq!(read_varint(&mut std::io::Cursor::new(&b), "x", false).unwrap(), v);
+            assert_eq!(read_varint(&mut std::io::Cursor::new(&b), "x", true).unwrap(), v);
+            assert_eq!(Reader::with(&b, true).varint().unwrap(), v);
         }
         for v in [0i64, -1, 1, i64::MIN, i64::MAX] {
             let mut b = Vec::new();

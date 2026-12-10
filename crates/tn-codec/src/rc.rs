@@ -178,8 +178,11 @@ impl<'a> Decoder<'a> {
         sym
     }
 
-    /// True if every byte of the stream has been read (always the case after the last
-    /// symbol of a stream written by `Encoder::finish`).
+    /// True if every byte of the stream has been read. Always the case after the last symbol
+    /// of a stream written by `Encoder::finish`: the decoder has then read 7 + s byte
+    /// positions (s = renormalization shifts, the same in encoder and decoder) and the
+    /// encoder wrote at most s + 1 bytes. A reader of format version 1 refuses a stream for
+    /// which this is false.
     pub fn exhausted(&self) -> bool {
         self.pos >= self.data.len()
     }
@@ -325,7 +328,10 @@ mod tests {
         for (i, &(t, s)) in syms.iter().enumerate() {
             assert_eq!(d.decode_symbol(&tables[t]), s, "symbol {i}");
         }
+        // the decoder has read 7 + (shifts) positions, the encoder wrote at most shifts + 1
+        // bytes: every byte is read, with at least 6 positions to spare (CODER.md section 4)
         assert!(d.exhausted());
+        assert!(d.pos >= bytes.len() + 6, "read {} positions of {} bytes", d.pos, bytes.len());
         bytes
     }
 

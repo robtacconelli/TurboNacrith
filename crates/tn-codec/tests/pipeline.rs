@@ -329,12 +329,67 @@ fn damage_is_reported_with_its_block() {
     let mut newer = h.encode();
     newer.extend(&tnc[hl..]);
     assert_eq!(format_error(decompress(&newer, &mut prov, 0)), FormatError::UnsupportedVersion(3));
-    h.format_version = 0;
+    h.format_version = 1;
     h.model.revision = "f".repeat(40);
     let mut other = h.encode();
     other.extend(&tnc[hl..]);
     let e = decompress(&other, &mut prov, 0).unwrap_err().to_string();
     assert!(e.contains("not available"), "{e}");
+}
+
+/// Which format version a file gets: version 1 for the frozen subset, the draft version 0
+/// for draft-only settings or on request; and the rules only version 1 applies.
+#[test]
+fn format_version_per_file() {
+    let mut prov = provider!();
+    let d = text(3000).into_bytes();
+    let plain = Params { block_size: 1 << 20, max_streams: 2, min_stream_tokens: 64, ..Default::default() };
+    let version = |tnc: &[u8]| {
+        let h = container::Header::decode(tnc).unwrap().0;
+        (h.format_version, h.numerics)
+    };
+    let (v1, _) = roundtrip(&d, &plain, &mut prov);
+    assert_eq!(version(&v1), (1, "numerics-1".to_string()));
+    for p in [Params { att16: true, ..plain.clone() }, Params { adaptive_head: Some(10), ..plain.clone() }, Params { draft: true, ..plain.clone() }] {
+        let (tnc, _) = roundtrip(&d, &p, &mut prov);
+        assert_eq!(version(&tnc), (0, "numerics-1-draft".to_string()));
+    }
+    // the draft switch changes nothing but the two header fields
+    let (draft, _) = compress(&d, &Params { draft: true, ..plain.clone() }, &mut prov);
+    let (h1, l1) = container::Header::decode(&v1).unwrap();
+    let (h0, l0) = container::Header::decode(&draft).unwrap();
+    assert_eq!(container::Header { format_version: 1, numerics: "numerics-1".into(), ..h0 }, h1);
+    assert_eq!(v1[l1..], draft[l0..]);
+    // no window above 2048, in any version
+    assert!(pipeline::compress(&mut &d[..], None, &mut Vec::new(), &Params { window: 4096, ..plain.clone() }, &mut prov, &Progress::new()).is_err());
+
+    // A stream padded with zero bytes up to the metadata bound (3 * tokens + 8): the decoder
+    // reads zeros past the end anyway, so the tokens are the same, but the padding is never
+    // read. Version 1 refuses it, the draft reader accepts it.
+    let pad = |tnc: &[u8]| -> Vec<u8> {
+        let idx = pipeline::scan(&mut Cursor::new(tnc), true).unwrap();
+        assert_eq!(idx.blocks.len(), 1);
+        let b = &idx.blocks[0];
+        let mut meta = b.meta.clone();
+        let old = tnc[b.payload_pos as usize..(b.payload_pos + meta.payload_len()) as usize].to_vec();
+        let (t, l) = meta.streams[0];
+        let start = meta.blob_stored_len as usize;
+        let mut payload = old[..start + l as usize].to_vec();
+        payload.resize(start + (3 * t + 8) as usize, 0);
+        payload.extend_from_slice(&old[start + l as usize..]);
+        meta.streams[0].1 = 3 * t + 8;
+        meta.payload_xxh3 = container::xxh3(&payload);
+        let enc = meta.encode();
+        let mstart = b.payload_pos as usize - b.meta.encode().len();
+        let mut out = tnc[..mstart].to_vec();
+        out.extend(enc);
+        out.extend(payload);
+        out.extend(&tnc[(b.payload_pos + b.meta.payload_len()) as usize..]);
+        out
+    };
+    let e = decompress(&pad(&v1), &mut prov, 0).unwrap_err().to_string();
+    assert!(e.contains("stream 0 has bytes after its last symbol"), "{e}");
+    assert!(decompress(&pad(&draft), &mut prov, 0).unwrap() == d);
 }
 
 #[test]

@@ -244,7 +244,7 @@ pub fn read_ends(input: &Path) -> Result<(Header, Trailer)> {
     let f = File::open(input).with_context(|| format!("cannot open {}", input.display()))?;
     let mut r = BufReader::new(f);
     let h = Header::read(&mut r)?;
-    let t = Trailer::read_from_end(&mut r)?;
+    let t = Trailer::read_from_end_for(&mut r, &h)?;
     if t.entries.is_some() != (h.content_kind == container::CONTENT_ARCHIVE) {
         return Err(container::FormatError::Corrupt("the header's content kind and the end record's file table disagree".into()).into());
     }

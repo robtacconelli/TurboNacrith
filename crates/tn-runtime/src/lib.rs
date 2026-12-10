@@ -44,17 +44,15 @@ pub const BUILD_COMMIT: &str = env!("TN_BUILD_COMMIT");
 /// `BUILD_VERSION (commit BUILD_COMMIT)`, for `--version` and About boxes.
 pub const VERSION_LINE: &str = concat!(env!("TN_BUILD_VERSION"), " (commit ", env!("TN_BUILD_COMMIT"), ")");
 
-/// `VERSION_LINE` plus what the files written by this build are: format version, numerics,
+/// `VERSION_LINE` plus what the files written by this build are: format versions, numerics,
 /// model. For `tn --version`.
 pub fn long_version() -> &'static str {
     static S: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     S.get_or_init(|| {
-        let draft = if tn_codec::container::FORMAT_VERSION == 0 { " (draft: no compatibility promise; files may not open in later versions)" } else { "" };
+        use tn_codec::container::{FORMAT_DRAFT, FORMAT_V1, NUMERICS_DRAFT, NUMERICS_V1, SUPPORTED_FORMATS};
         let m = model_store::by_name(model_store::DEFAULT_MODEL).expect("default model");
         format!(
-            "{VERSION_LINE}\nwrites .tnc format version {}{draft}\nnumerics {}, model {} @ {}",
-            tn_codec::container::FORMAT_VERSION,
-            tn_model::NUMERICS_VERSION,
+            "{VERSION_LINE}\nwrites .tnc format version {FORMAT_V1} (frozen, numerics {NUMERICS_V1}); with --att16 or --adaptive-head: draft version {FORMAT_DRAFT} (numerics {NUMERICS_DRAFT}, no compatibility promise)\nreads format versions {SUPPORTED_FORMATS:?}; model {} @ {}",
             m.repo,
             &m.revision[..8]
         )
