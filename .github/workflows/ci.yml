@@ -6,6 +6,7 @@
 #     identically on the CPU, a fixed sample compresses to the Linux reference bytes, and the
 #     tests run again with the model;
 #   - on Windows, the GUI window suites (flow, screens), single-threaded;
+#   - the desktop app starts, draws, stays up and closes cleanly (every OS);
 # Informative only (never fail the run; logs are uploaded as artifacts):
 #   - what the runner's GPU adapter does: the GPU self-test (passed, or refused with the reason)
 #     and `auto` on the sample, `tn devices --speed --verbose`, and the golden check on that
@@ -78,6 +79,30 @@ jobs:
         run: |
           "$TN" --version
           rustc --version
+
+      # The desktop app starts, draws its window (a read-back of a presented frame), stays up and
+      # ends with exit code 0 when its window is closed (.github/scripts/gui-start.*; docs/GUI.md).
+      - name: "Desktop app start: Linux packages (Xvfb, xkbcommon)"
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y -q xvfb libxkbcommon-x11-0
+
+      - name: "Desktop app start (Windows: closed with WM_CLOSE)"
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $s = "$PWD/.github/scripts/gui-start.ps1"; $exe = "$PWD\target\release\turbonacrith-gui.exe"; $out = "$env:PROBE/gui-start"
+          & $s -Exe $exe -Name demo -AppArgs '--demo' -Seconds 30 -Out $out; $f = $LASTEXITCODE
+          & $s -Exe $exe -Name normal -Seconds 30 -Out $out; $f += $LASTEXITCODE
+          exit $f
+
+      - name: "Desktop app start (Linux on Xvfb, macOS)"
+        if: runner.os != 'Windows'
+        timeout-minutes: 10
+        run: |
+          X=(); [ "$RUNNER_OS" = Linux ] && X=(xvfb-run -a -s "-screen 0 1280x800x24")
+          "${X[@]}" .github/scripts/gui-start.sh "$PWD/target/release/turbonacrith-gui" demo "$PROBE/gui-start" 20 --demo
+          "${X[@]}" .github/scripts/gui-start.sh "$PWD/target/release/turbonacrith-gui" normal "$PROBE/gui-start" 20
 
       - name: Tests without the model
         run: scripts/ci-tests.sh

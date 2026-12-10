@@ -80,9 +80,9 @@ jobs:
           - { name: macos, os: macos-15 }
     steps:
       - uses: actions/checkout@v5
-      - name: Linux packages (Xvfb, Mesa's software Vulkan)
+      - name: Linux packages (Xvfb, Mesa's software Vulkan, xkbcommon for winit on X11)
         if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -y -q xvfb mesa-vulkan-drivers libvulkan1 imagemagick
+        run: sudo apt-get update -q && sudo apt-get install -y -q xvfb mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 imagemagick
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build

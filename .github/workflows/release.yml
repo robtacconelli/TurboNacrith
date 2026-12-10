@@ -150,6 +150,32 @@ jobs:
             "$PKG/TurboNacrith.app/Contents/MacOS/turbonacrith-gui" --help | head -1
           fi
 
+      # The packaged desktop app starts, draws its window (a read-back of a presented frame),
+      # stays up and ends with exit code 0 when closed (.github/scripts/gui-start.*; docs/GUI.md).
+      - name: "Desktop app start: Linux packages (Xvfb, xkbcommon, software Vulkan)"
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q xvfb libxkbcommon-x11-0 mesa-vulkan-drivers libvulkan1
+
+      - name: "Desktop app start of the package (Windows: closed with WM_CLOSE)"
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $s = "$PWD/.github/scripts/gui-start.ps1"; $exe = "$env:W/unpacked/$env:PKG/turbonacrith-gui.exe"; $out = "$env:W/probe/gui-start"
+          & $s -Exe $exe -Name demo -AppArgs '--demo' -Seconds 30 -Out $out; $f = $LASTEXITCODE
+          & $s -Exe $exe -Name normal -Seconds 30 -Out $out; $f += $LASTEXITCODE
+          exit $f
+
+      - name: "Desktop app start of the package (Linux on Xvfb, macOS)"
+        if: runner.os != 'Windows'
+        timeout-minutes: 10
+        run: |
+          APP="$W/unpacked/$PKG/turbonacrith-gui"
+          [ "${{ matrix.pkg }}" = macos ] && APP="$W/unpacked/$PKG/TurboNacrith.app/Contents/MacOS/turbonacrith-gui"
+          X=(); [ "$RUNNER_OS" = Linux ] && X=(xvfb-run -a -s "-screen 0 1280x800x24")
+          "${X[@]}" .github/scripts/gui-start.sh "$APP" demo "$W/probe/gui-start" 20 --demo
+          "${X[@]}" .github/scripts/gui-start.sh "$APP" normal "$W/probe/gui-start" 20
+
       - name: "Probe: GPU self-test on the first adapter, and auto on the sample"
         continue-on-error: true
         timeout-minutes: 12
