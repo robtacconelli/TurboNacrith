@@ -22,6 +22,14 @@ fn golden_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden")
 }
 
+/// Golden files of format version 1 (frozen) and of the draft version 0.
+fn v1() -> PathBuf {
+    golden_dir().join("v1")
+}
+fn draft() -> PathBuf {
+    golden_dir().join("draft")
+}
+
 fn tmp(name: &str) -> PathBuf {
     let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join("tn-cli-tests");
     std::fs::create_dir_all(&d).unwrap();
@@ -80,28 +88,36 @@ fn golden_files_decode_and_reencode_on_every_backend() {
 
 #[test]
 fn info_prints_the_header() {
-    let o = tn_no_model().arg("info").arg(golden_dir().join("streams.tnc")).arg("--blocks").output().unwrap();
+    let o = tn_no_model().arg("info").arg(v1().join("streams.tnc")).arg("--blocks").output().unwrap();
     let t = text(&o);
     assert!(o.status.success(), "{t}");
-    for want in ["format version   0", "numerics-1-draft", "HuggingFaceTB/SmolLM2-135M @ 93efa2f097d58c2a74874c7e644dbc9b0cee75a2", "window 2048 + 4 attention sinks, int8 attention", "LLM only", "rc56", "original size    2,600 B", "blocks           2", "block    1", "payload checksums OK"] {
+    for want in ["format version   1 (frozen format", "numerics         numerics-1\n", "window 2048 + 4 attention sinks, int8 attention", "LLM only", "original size    2,600 B", "blocks           2"] {
         assert!(t.contains(want), "missing '{want}' in:\n{t}");
     }
-    let o = tn_no_model().arg("info").arg(golden_dir().join("head.tnc")).output().unwrap();
+    let o = tn_no_model().arg("info").arg(draft().join("streams.tnc")).arg("--blocks").output().unwrap();
+    let t = text(&o);
+    assert!(o.status.success(), "{t}");
+    for want in ["format version   0 (draft: no compatibility promise)", "numerics-1-draft", "HuggingFaceTB/SmolLM2-135M @ 93efa2f097d58c2a74874c7e644dbc9b0cee75a2", "window 2048 + 4 attention sinks, int8 attention", "LLM only", "rc56", "original size    2,600 B", "blocks           2", "block    1", "payload checksums OK"] {
+        assert!(t.contains(want), "missing '{want}' in:\n{t}");
+    }
+    let o = tn_no_model().arg("info").arg(draft().join("head.tnc")).output().unwrap();
     assert!(text(&o).contains("adaptive_head_shift=10"));
-    let o = tn_no_model().arg("info").arg(golden_dir().join("att16.tnc")).output().unwrap();
+    let o = tn_no_model().arg("info").arg(draft().join("att16.tnc")).output().unwrap();
     assert!(text(&o).contains("int16 attention"));
 }
 
 #[test]
 fn files_without_text_need_no_model() {
-    for (name, len) in [("empty", 0usize), ("one-byte", 1)] {
-        let out = tmp(&format!("{name}.out"));
-        let o = tn_no_model().arg("decompress").arg(golden_dir().join(format!("{name}.tnc"))).arg("-o").arg(&out).args(["--force", "--quiet"]).output().unwrap();
-        assert!(o.status.success(), "{}", text(&o));
-        let got = std::fs::read(&out).unwrap();
-        assert_eq!(got.len(), len);
-        assert_eq!(got, std::fs::read(golden_dir().join(format!("{name}.orig"))).unwrap());
-        assert!(text(&o).contains("BLAKE3 verified"));
+    for dir in [v1(), draft()] {
+        for (name, len) in [("empty", 0usize), ("one-byte", 1)] {
+            let out = tmp(&format!("{name}.out"));
+            let o = tn_no_model().arg("decompress").arg(dir.join(format!("{name}.tnc"))).arg("-o").arg(&out).args(["--force", "--quiet"]).output().unwrap();
+            assert!(o.status.success(), "{}", text(&o));
+            let got = std::fs::read(&out).unwrap();
+            assert_eq!(got.len(), len);
+            assert_eq!(got, std::fs::read(dir.join(format!("{name}.orig"))).unwrap());
+            assert!(text(&o).contains("BLAKE3 verified"));
+        }
     }
 }
 
@@ -119,7 +135,7 @@ fn decompress_err(file: &Path) -> String {
 
 #[test]
 fn clear_errors_for_bad_files() {
-    let good = std::fs::read(golden_dir().join("streams.tnc")).unwrap();
+    let good = std::fs::read(v1().join("streams.tnc")).unwrap();
     let write = |name: &str, bytes: &[u8]| {
         let p = tmp(name);
         std::fs::write(&p, bytes).unwrap();
@@ -128,7 +144,7 @@ fn clear_errors_for_bad_files() {
     // not a .tnc file
     let t = decompress_err(&write("zip.tnc", b"PK\x03\x04 definitely something else"));
     assert!(t.contains("not a .tnc file"), "{t}");
-    let t = decompress_err(&golden_dir().join("streams.orig"));
+    let t = decompress_err(&v1().join("streams.orig"));
     assert!(t.contains("not a .tnc file"), "{t}");
     let t = decompress_err(&write("zero.tnc", b""));
     assert!(t.contains("not a .tnc file"), "{t}");
@@ -188,22 +204,33 @@ fn clear_errors_for_bad_files() {
     assert!(!o.status.success() && text(&o).contains("payload of block 1"));
 }
 
+/// Settings no format version allows are refused before any work.
+#[test]
+fn settings_beyond_the_format_are_refused() {
+    let o = tn_no_model().arg("compress").arg(v1().join("text-en.orig")).args(["--block-size", "65M", "-o"]).arg(tmp("big.tnc")).output().unwrap();
+    assert!(!o.status.success() && text(&o).contains("above 64M"), "{}", text(&o));
+    let o = tn_no_model().args(["logits", "--window", "4096"]).arg(v1().join("text-en.orig")).output().unwrap();
+    assert!(!o.status.success() && text(&o).contains("outside 2..=2048"), "{}", text(&o));
+    let o = tn_no_model().args(["compress", "--help"]).output().unwrap();
+    assert!(text(&o).contains("writes a draft file"), "{}", text(&o));
+}
+
 #[test]
 fn existing_output_is_not_overwritten() {
     let out = tmp("keep.out");
     std::fs::write(&out, b"precious").unwrap();
-    let o = tn_no_model().arg("decompress").arg(golden_dir().join("one-byte.tnc")).arg("-o").arg(&out).arg("--quiet").output().unwrap();
+    let o = tn_no_model().arg("decompress").arg(v1().join("one-byte.tnc")).arg("-o").arg(&out).arg("--quiet").output().unwrap();
     assert!(!o.status.success());
     assert!(text(&o).contains("exists (use --force"));
     assert_eq!(std::fs::read(&out).unwrap(), b"precious");
-    let o = tn_no_model().arg("decompress").arg(golden_dir().join("one-byte.tnc")).arg("-o").arg(&out).args(["--quiet", "--force"]).output().unwrap();
+    let o = tn_no_model().arg("decompress").arg(v1().join("one-byte.tnc")).arg("-o").arg(&out).args(["--quiet", "--force"]).output().unwrap();
     assert!(o.status.success());
     assert_eq!(std::fs::read(&out).unwrap(), b"A");
     // missing input
     let o = tn_no_model().arg("decompress").arg(tmp("nope.tnc")).output().unwrap();
     assert!(!o.status.success() && text(&o).contains("cannot open"));
     // a model directory that lacks the files is an error, not a download
-    let o = tn_no_model().arg("compress").arg(golden_dir().join("text-en.orig")).arg("-o").arg(tmp("x.tnc")).output().unwrap();
+    let o = tn_no_model().arg("compress").arg(v1().join("text-en.orig")).arg("-o").arg(tmp("x.tnc")).output().unwrap();
     assert!(!o.status.success() && text(&o).contains("lacks"), "{}", text(&o));
     assert!(!tmp("x.tnc").exists() && !tmp("x.tnc.part").exists());
 }

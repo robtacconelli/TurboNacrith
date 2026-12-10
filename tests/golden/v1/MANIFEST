@@ -1,0 +1,22 @@
+# Golden files of format version 1 (frozen) with numerics-1. These bytes never change: every
+# later release must decode them. A release that cannot re-encode an original to the same
+# bytes must say so (the promise covers decoding; re-encoding is a regression test).
+#
+# name: flags of `tn compress` used to write NAME.tnc from NAME.orig (or NAME.dir).
+# `--hand-built` (MANIFEST only): NAME.tnc is built field by field by
+# `cargo test -p tn-codec --test golden_v1`, which also checks its bytes; `tn golden check`
+# only decodes it and compares the content with NAME.orig (for an archive: the files' bytes
+# one after the other).
+# `tn golden check tests/golden` decodes every .tnc on every backend and re-encodes every
+# original; all bytes must match.
+
+empty:          # 0 bytes: header + end record only
+one-byte:       # "A": stored raw, no model
+text-en:        --streams 1                                   # English prose with CRLF line ends
+crlf-utf8:      --streams 1                                   # German, French, Russian, Japanese, emoji, tabs, CRLF, no final newline
+mixed:          --streams 1                                   # text + invalid UTF-8 + bytes the tokenizer drops + NULs + a truncated character
+streams:        --streams 4 --min-stream-tokens 64 --block-size 1500   # 2 blocks, several streams per block
+archive:        --streams 2 --min-stream-tokens 64 --block-size 700    # folder archive.dir: 6 files in 3 folders (text, binary, empty), 2+ blocks shared by the files
+long-en:        --streams 1                                   # chapter I of Alice's Adventures in Wonderland (Lewis Carroll, 1865; public domain) up to the cake, CRLF: 3,059 tokens in one stream, so the window of 2048 slides and the sinks are used
+archive-meta:   --hand-built                                  # archive: times (one before 1970), Unix modes, Windows attributes, empty folder, empty file, symbolic link; no model needed
+extensions:     --hand-built                                  # single file: unknown optional sections in the header and the end record, an optional block metadata extension; no model needed

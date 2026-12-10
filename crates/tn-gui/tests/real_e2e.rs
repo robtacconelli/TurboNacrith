@@ -2,7 +2,7 @@
 //! CPU with the real SmolLM2 model (`TURBONACRITH_MODEL_DIR`, else the per-user cache), compresses
 //! a small text file and a folder, extracts them again and compares every byte. Skipped with a
 //! note when the model is not there (tests never download it). The text is `TN_TEST_SAMPLE`
-//! (at least 2,000 bytes), else `tests/golden/streams.orig`.
+//! (at least 2,000 bytes), else `tests/golden/v1/streams.orig`.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ use tn_gui::jobs::JobState;
 
 /// The text file to compress: `TN_TEST_SAMPLE`, else a golden original of the repository.
 fn sample() -> PathBuf {
-    std::env::var_os("TN_TEST_SAMPLE").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/streams.orig"))
+    std::env::var_os("TN_TEST_SAMPLE").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/v1/streams.orig"))
 }
 
 /// The model folder if the model is complete there: `TURBONACRITH_MODEL_DIR`, else the runtime's cache.

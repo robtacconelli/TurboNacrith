@@ -15,7 +15,7 @@ setting from the environment (defaults in brackets; `common.sh` holds the shared
 | `TN_GPU_LOCK` | lock file: GPU and timing work runs under `flock` on it when set [none] |
 | `TN_GUI_TARGET_DIR` | separate target folder for `gui-test.sh` [`$CARGO_TARGET_DIR`] |
 | `TURBONACRITH_TEST_DIR` | where the GUI tests make their files [`$TMPDIR/tn-gui-test`] |
-| `TN_TEST_SAMPLE` | text file for the GUI's end-to-end test, at least 2,000 bytes [`tests/golden/streams.orig`] |
+| `TN_TEST_SAMPLE` | text file for the GUI's end-to-end test, at least 2,000 bytes [`tests/golden/v1/streams.orig`] |
 | `XTOOLS`, `TN_WINE_ROOT`, `TN_WIN_EXE_DIR`, `TN_WIN_MODEL_DIR` | Xvfb/xdotool location, Wine work folder, Windows build, model folder for Wine (see the scripts) |
 
 ## Checks (used regularly)

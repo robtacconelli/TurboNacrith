@@ -60,7 +60,7 @@ enum Cmd {
         /// tokens per forward call
         #[arg(long, default_value_t = 512)]
         batch: usize,
-        #[arg(long, default_value_t = 2048)]
+        #[arg(long, default_value_t = 2048, value_parser = crate::parse_window)]
         window: usize,
         /// attention sinks kept when the window slides
         #[arg(long, default_value_t = 4)]
@@ -112,6 +112,16 @@ enum Cmd {
 
 struct LegacyCli {
     model: PathBuf,
+}
+
+/// An attention window for the model commands: 2 to 2048 keys. The integer bounds of the
+/// numerics hold up to 2048 (docs/NUMERICS.md); no file format version allows more.
+pub fn parse_window(s: &str) -> Result<usize, String> {
+    match s.trim().parse::<usize>() {
+        Ok(w) if (2..=tn_model::NUMERICS_1_WINDOW).contains(&w) => Ok(w),
+        Ok(w) => Err(format!("window {w} is outside 2..={}", tn_model::NUMERICS_1_WINDOW)),
+        Err(_) => Err(format!("'{s}' is not a number")),
+    }
 }
 
 pub fn tokenize(model: &Path, file: &Path) -> Result<Vec<u32>> {

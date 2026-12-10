@@ -38,7 +38,7 @@ limited() {
 }
 
 LOG=$OUT/selftest-gpu0-verbose.log
-limited env TN_GPU_VERBOSE=1 "$TN" compress "$ROOT/tests/golden/streams.orig" -o "$OUT/selftest.tnc" --device 'gpu#0' --force >"$LOG" 2>&1
+limited env TN_GPU_VERBOSE=1 "$TN" compress "$ROOT/tests/golden/v1/streams.orig" -o "$OUT/selftest.tnc" --device 'gpu#0' --force >"$LOG" 2>&1
 code=$?
 {
   grep -E "adapter '|self-test|^error" "$LOG"

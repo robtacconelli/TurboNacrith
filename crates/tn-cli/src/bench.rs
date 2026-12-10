@@ -38,7 +38,7 @@ pub enum BenchCmd {
         /// positions to evaluate
         #[arg(long, default_value_t = 8192)]
         n: usize,
-        #[arg(long, default_value_t = 2048)]
+        #[arg(long, default_value_t = 2048, value_parser = crate::parse_window)]
         window: usize,
         /// attention sinks kept when the window slides
         #[arg(long, default_value_t = 4)]
@@ -63,7 +63,7 @@ pub enum BenchCmd {
         context: usize,
         #[arg(long, default_value_t = 64)]
         steps: usize,
-        #[arg(long, default_value_t = 2048)]
+        #[arg(long, default_value_t = 2048, value_parser = crate::parse_window)]
         window: usize,
         /// attention sinks kept when the window slides
         #[arg(long, default_value_t = 4)]

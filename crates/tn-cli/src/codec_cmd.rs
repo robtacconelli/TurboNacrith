@@ -15,6 +15,15 @@ use tn_codec::pipeline::{self, DecodeOptions, Params};
 use tn_runtime::provider::CliProvider;
 use tn_codec::Progress;
 
+/// A block size: a size of at most 64 MiB (the largest block of format version 1).
+fn parse_block_size(s: &str) -> Result<usize, String> {
+    let v = parse_size(s)?;
+    if v as u64 > container::MAX_BLOCK_SIZE {
+        return Err(format!("'{s}' is above 64M, the largest block the format allows"));
+    }
+    Ok(v)
+}
+
 /// "4M", "512k", "1048576" -> bytes
 fn parse_size(s: &str) -> Result<usize, String> {
     let t = s.trim();
@@ -36,16 +45,19 @@ pub struct CodecOpts {
     /// a block gets one stream per this many tokens (up to --streams)
     #[arg(long, default_value_t = pipeline::DEFAULT_MIN_STREAM_TOKENS)]
     pub min_stream_tokens: usize,
-    /// original bytes per block, e.g. 4M
-    #[arg(long, default_value = "4M", value_parser = parse_size)]
+    /// original bytes per block, e.g. 4M (at most 64M)
+    #[arg(long, default_value = "4M", value_parser = parse_block_size)]
     pub block_size: usize,
     /// longest stream in tokens (bounds the model's position table)
     #[arg(long, default_value_t = pipeline::DEFAULT_STREAM_TOKEN_CAP)]
     pub max_stream_tokens: usize,
-    /// numerics-1 attention variant int16 (default: int8)
+    /// int16 attention (default: int8). Not in format version 1: writes a draft file
+    /// (format version 0, no compatibility promise)
     #[arg(long)]
     pub att16: bool,
-    /// adaptive head (per-stream logit bias learned online); optional value K = learning rate 2^-K
+    /// adaptive head (per-stream logit bias learned online); optional value K = learning rate
+    /// 2^-K. Not in format version 1: writes a draft file (format version 0, no compatibility
+    /// promise)
     #[arg(long, value_name = "K", num_args = 0..=1, default_missing_value = "10")]
     pub adaptive_head: Option<u32>,
     /// Brotli quality for binary data (0-11)
@@ -126,7 +138,8 @@ pub struct DecompressArgs {
 pub enum GoldenCmd {
     /// decode every golden file on every device and re-encode its original: all bytes must match
     Check {
-        /// folder with MANIFEST, NAME.orig and NAME.tnc files
+        /// folder with MANIFEST, NAME.orig and NAME.tnc files, or a folder of such folders
+        /// (tests/golden: v1 and draft)
         dir: PathBuf,
         /// comma-separated devices (default: cpu and every wgpu adapter)
         #[arg(long)]
@@ -135,7 +148,8 @@ pub enum GoldenCmd {
         #[arg(long)]
         no_encode: bool,
     },
-    /// (re)create the .tnc files of a folder from its MANIFEST and .orig files
+    /// (re)create the .tnc files of a folder from its MANIFEST and .orig files (hand-built
+    /// entries are made by `cargo test -p tn-codec --test golden_v1`)
     Make {
         dir: PathBuf,
         #[arg(long, default_value = "cpu")]
@@ -148,10 +162,25 @@ pub enum GoldenCmd {
 struct ManifestFlags {
     #[command(flatten)]
     codec: CodecOpts,
+    /// write format version 0 (the draft goldens) also with settings that give version 1
+    #[arg(long)]
+    draft_format: bool,
+    /// a file built by a test (`cargo test -p tn-codec --test golden_v1`), not by the
+    /// writer: only decoded here, and NAME.orig is its content (for an archive: the files'
+    /// bytes one after the other)
+    #[arg(long)]
+    hand_built: bool,
+}
+
+/// One MANIFEST entry.
+struct GoldenEntry {
+    name: String,
+    params: Params,
+    hand_built: bool,
 }
 
 /// MANIFEST lines: `name: compress flags`; `#` starts a comment.
-fn read_manifest(dir: &Path) -> Result<Vec<(String, Params)>> {
+fn read_manifest(dir: &Path) -> Result<Vec<GoldenEntry>> {
     use clap::Parser;
     let path = dir.join("MANIFEST");
     let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
@@ -164,11 +193,33 @@ fn read_manifest(dir: &Path) -> Result<Vec<(String, Params)>> {
         let (name, flags) = line.split_once(':').with_context(|| format!("MANIFEST line without ':': {line}"))?;
         let f = ManifestFlags::try_parse_from(flags.split_whitespace()).map_err(|e| anyhow::anyhow!("MANIFEST entry {name}: {e}"))?;
         let mut p = f.codec.params();
+        p.draft = f.draft_format;
         // golden bytes must not depend on the tool version
         p.creator = Some("tn golden".to_string());
-        out.push((name.trim().to_string(), p));
+        out.push(GoldenEntry { name: name.trim().to_string(), params: p, hand_built: f.hand_built });
     }
     Ok(out)
+}
+
+/// The golden folders below `dir`: `dir` itself if it has a MANIFEST, else its subfolders
+/// that have one (tests/golden: `draft`, `v1`), each with the prefix its names get.
+fn golden_sets(dir: &Path) -> Result<Vec<(PathBuf, String)>> {
+    if dir.join("MANIFEST").is_file() {
+        return Ok(vec![(dir.to_path_buf(), String::new())]);
+    }
+    let mut sets = Vec::new();
+    for e in std::fs::read_dir(dir).with_context(|| format!("cannot list {}", dir.display()))? {
+        let p = e?.path();
+        if p.join("MANIFEST").is_file() {
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            sets.push((p, format!("{name}/")));
+        }
+    }
+    sets.sort();
+    if sets.is_empty() {
+        bail!("{} has no MANIFEST, and no folder in it has one", dir.display());
+    }
+    Ok(sets)
 }
 
 /// cpu + one `gpu:<name>` per wgpu adapter
@@ -247,16 +298,25 @@ pub fn golden(model_dir: Option<PathBuf>, cmd: GoldenCmd) -> Result<()> {
     match cmd {
         GoldenCmd::Make { dir, device } => {
             let mut prov = CliProvider::new(model_dir, &device, true);
-            for (name, p) in read_manifest(&dir)? {
-                let orig = golden_orig(&dir, &name)?;
-                let (tnc, st) = golden_encode(&orig, &p, &mut prov)?;
-                std::fs::write(dir.join(format!("{name}.tnc")), &tnc)?;
-                println!("{name:<12} {:>6} B -> {:>5} B  {:>4} tokens, {} block(s), up to {} stream(s)", st.original, tnc.len(), st.tokens, st.blocks, st.max_streams);
+            for (set, prefix) in golden_sets(&dir)? {
+                for g in read_manifest(&set)? {
+                    if g.hand_built {
+                        println!("{prefix}{:<12} hand-built: made by `cargo test -p tn-codec --test golden_v1` with TN_WRITE_GOLDEN=1", g.name);
+                        continue;
+                    }
+                    let orig = golden_orig(&set, &g.name)?;
+                    let (tnc, st) = golden_encode(&orig, &g.params, &mut prov)?;
+                    std::fs::write(set.join(format!("{}.tnc", g.name)), &tnc)?;
+                    println!("{prefix}{:<12} {:>6} B -> {:>5} B  {:>4} tokens, {} block(s), up to {} stream(s)", g.name, st.original, tnc.len(), st.tokens, st.blocks, st.max_streams);
+                }
             }
             Ok(())
         }
         GoldenCmd::Check { dir, devices, no_encode } => {
-            let entries = read_manifest(&dir)?;
+            let mut sets = Vec::new();
+            for (set, prefix) in golden_sets(&dir)? {
+                sets.push((read_manifest(&set)?, set, prefix));
+            }
             let devices: Vec<String> = match devices {
                 Some(d) => d.split(',').map(|s| s.trim().to_string()).collect(),
                 None => all_devices(),
@@ -266,44 +326,49 @@ pub fn golden(model_dir: Option<PathBuf>, cmd: GoldenCmd) -> Result<()> {
                 let mut prov = CliProvider::new(model_dir.clone(), dev, true);
                 let t_dev = Instant::now();
                 let mut engine = String::new();
-                for (name, p) in &entries {
-                    let orig = golden_orig(&dir, name)?;
-                    let tnc = std::fs::read(dir.join(format!("{name}.tnc"))).with_context(|| format!("{name}.tnc"))?;
-                    let t = Instant::now();
-                    let dec = match golden_decode(&orig, &tnc, &mut prov) {
-                        Ok((same, eng)) => {
-                            if let Some(e) = eng {
-                                engine = e;
-                            }
-                            if same {
-                                "decode OK".to_string()
-                            } else {
-                                failures += 1;
-                                "decode DIFFERS".to_string()
-                            }
-                        }
-                        Err(e) => {
-                            failures += 1;
-                            format!("decode FAILED ({e:#})")
-                        }
-                    };
-                    let td = t.elapsed().as_secs_f64();
-                    let enc = if no_encode {
-                        "encode skipped".to_string()
-                    } else {
-                        match golden_encode(&orig, p, &mut prov) {
-                            Ok((again, _)) if again == tnc => "encode identical".to_string(),
-                            Ok(_) => {
-                                failures += 1;
-                                "encode DIFFERS".to_string()
+                for (entries, set, prefix) in &sets {
+                    for g in entries {
+                        let name = format!("{prefix}{}", g.name);
+                        let orig = if g.hand_built { GoldenOrig::File(std::fs::read(set.join(format!("{}.orig", g.name))).with_context(|| format!("{name}.orig"))?) } else { golden_orig(set, &g.name)? };
+                        let tnc = std::fs::read(set.join(format!("{}.tnc", g.name))).with_context(|| format!("{name}.tnc"))?;
+                        let t = Instant::now();
+                        let dec = match golden_decode(&orig, &tnc, &mut prov) {
+                            Ok((same, eng)) => {
+                                if let Some(e) = eng {
+                                    engine = e;
+                                }
+                                if same {
+                                    "decode OK".to_string()
+                                } else {
+                                    failures += 1;
+                                    "decode DIFFERS".to_string()
+                                }
                             }
                             Err(e) => {
                                 failures += 1;
-                                format!("encode FAILED ({e:#})")
+                                format!("decode FAILED ({e:#})")
                             }
-                        }
-                    };
-                    println!("{dev:<22} {name:<12} {dec:<10} {td:>6.1}s  {enc} {:>6.1}s", t.elapsed().as_secs_f64() - td);
+                        };
+                        let td = t.elapsed().as_secs_f64();
+                        let enc = if no_encode {
+                            "encode skipped".to_string()
+                        } else if g.hand_built {
+                            "encode: hand-built (cargo test)".to_string()
+                        } else {
+                            match golden_encode(&orig, &g.params, &mut prov) {
+                                Ok((again, _)) if again == tnc => "encode identical".to_string(),
+                                Ok(_) => {
+                                    failures += 1;
+                                    "encode DIFFERS".to_string()
+                                }
+                                Err(e) => {
+                                    failures += 1;
+                                    format!("encode FAILED ({e:#})")
+                                }
+                            }
+                        };
+                        println!("{dev:<22} {name:<18} {dec:<10} {td:>6.1}s  {enc} {:>6.1}s", t.elapsed().as_secs_f64() - td);
+                    }
                 }
                 println!("{dev:<22} done in {:.1}s on [{}]", t_dev.elapsed().as_secs_f64(), if engine.is_empty() { "no model needed" } else { &engine });
             }
@@ -366,11 +431,15 @@ pub fn compress(model_dir: Option<PathBuf>, a: CompressArgs) -> Result<()> {
         _ => bail!("several inputs make an archive: name it with -o FILE.tnc"),
     };
     let archive = files::needs_archive(&a.inputs);
+    let params = a.codec.params();
+    if params.format().0 == container::FORMAT_DRAFT {
+        eprintln!("warning: --att16 and --adaptive-head are not part of format version 1: the output is a draft file (format version 0) with no compatibility promise");
+    }
     let mut prov = CliProvider::new(model_dir, &a.device, a.quiet);
     let prog = Arc::new(Progress::new());
     let ui = ProgressUi::start("Compressing", prog.clone(), !a.quiet);
     let w = files::WriteOptions { overwrite: a.force, verify: a.verify, no_metadata: a.no_meta };
-    let res = files::compress_paths_with(&a.inputs, &output, w, &a.codec.params(), &mut prov, &prog);
+    let res = files::compress_paths_with(&a.inputs, &output, w, &params, &mut prov, &prog);
     ui.finish(res.is_ok());
     let (st, skipped) = res?;
     let wall = t0.elapsed().as_secs_f64();
@@ -516,7 +585,7 @@ pub fn info(path: &Path, list_blocks: bool) -> Result<()> {
     let h = container::Header::read(&mut r).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
     let header_len = r.stream_position()?;
     println!("{}: TurboNacrith container, {} B", path.display(), commas(file_len));
-    println!("  format version   {}{}", h.format_version, if h.format_version == 0 { " (draft: no compatibility promise)" } else { "" });
+    println!("  format version   {}{}", h.format_version, if h.is_frozen() { " (frozen format: readable by every later release)" } else { " (draft: no compatibility promise)" });
     println!("  numerics         {}", h.numerics);
     println!("  model            {} @ {}", h.model.repo, h.model.revision);
     println!("  weights sha256   {}", hex(&h.model.weights_sha256));

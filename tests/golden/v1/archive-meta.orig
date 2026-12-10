@@ -1,0 +1,3 @@
+short note
+#!/bin/sh
+echo hi

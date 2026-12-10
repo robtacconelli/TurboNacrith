@@ -49,7 +49,7 @@ pub enum CheckCmd {
         /// batch splits to try (tokens per call), comma separated
         #[arg(long, default_value = "1,7,64,300")]
         splits: String,
-        #[arg(long, default_value_t = 2048)]
+        #[arg(long, default_value_t = 2048, value_parser = crate::parse_window)]
         window: usize,
         /// attention sinks kept when the window slides
         #[arg(long, default_value_t = 4)]
