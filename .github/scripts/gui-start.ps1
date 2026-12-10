@@ -1,15 +1,16 @@
 # Start the desktop app on a Windows runner, watch it, and close it the way a user would.
 #
 #   gui-start.ps1 -Exe <turbonacrith-gui.exe> -Name <case> -Out <folder>
-#                 [-AppArgs '--demo'] [-Env 'K=V;K2=V2'] [-Seconds 40] [-Expect alive|any]
-#                 [-Config <folder>]
+#                 [-AppArgs '--demo'] [-Env 'K=V;K2=V2'] [-Seconds 40] [-Expect alive|crash|any]
+#                 [-Config <folder>] [-MustLog 'regex', ...]
 #
-# Writes into <Out>\<Name>\: the app's log files, screenshots of the desktop (after 6 s and at the
-# end), and one result line, also appended to <Out>\results.txt:
-#   <name>: alive after 40 s, first frame drawn, closed with exit code 0
-#   <name>: ended after 7 s with exit code 0xC0000005
-# -Expect alive (the gate): exit 1 unless the app drew a frame, stayed up for -Seconds and
-# ended with exit code 0 after the close request. -Expect any: always exit 0 (a probe).
+# Writes into <Out>\<Name>\: the app's log files and screenshots of the desktop (after 6 s and
+# at the end), and appends one result line to <Out>\results.txt.
+# -Expect alive (a gate): the app drew a frame (the log's "drawn-frame check ... drawn"), stayed
+#   up for -Seconds, and ended with exit code 0 after the close request (WM_CLOSE).
+# -Expect crash: the app ended with 0xC0000005 and its log has the crash note.
+# -MustLog: every pattern must be found in the log. -Expect any: report only.
+# The exit code is 1 when an expectation fails.
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
     [Parameter(Mandatory = $true)][string]$Name,
@@ -17,8 +18,9 @@ param(
     [string]$AppArgs = '',
     [string]$Env = '',
     [int]$Seconds = 40,
-    [ValidateSet('alive', 'any')][string]$Expect = 'any',
-    [string]$Config = ''
+    [ValidateSet('alive', 'crash', 'any')][string]$Expect = 'alive',
+    [string]$Config = '',
+    [string[]]$MustLog = @()
 )
 $ErrorActionPreference = 'Continue'
 $dir = Join-Path $Out $Name
@@ -35,14 +37,14 @@ function Shot([string]$file) {
         $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
         $bmp.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
         $g.Dispose(); $bmp.Dispose()
-        Write-Host "screenshot: $file ($($b.Width)x$($b.Height))"
     } catch {
         Write-Host "screenshot failed: $($_.Exception.Message)"
     }
 }
 
-# the app's environment: its own settings folder, no message boxes (they would wait for a click)
-$set = @{ 'TURBONACRITH_CONFIG_DIR' = $Config; 'TURBONACRITH_GUI_NO_DIALOGS' = '1' }
+# the app's environment: its own settings folder, no message boxes (they would wait for a
+# click), and the read-back of a drawn frame
+$set = @{ 'TURBONACRITH_CONFIG_DIR' = $Config; 'TURBONACRITH_GUI_NO_DIALOGS' = '1'; 'TURBONACRITH_GUI_CHECK' = '1' }
 foreach ($kv in ($Env -split ';')) {
     if ($kv -match '^([^=]+)=(.*)$') { $set[$Matches[1]] = $Matches[2] }
 }
@@ -54,7 +56,9 @@ $sp = @{ FilePath = $Exe; PassThru = $true; WorkingDirectory = $dir }
 if ($AppArgs -ne '') { $sp['ArgumentList'] = $AppArgs }
 $p = Start-Process @sp
 $null = $p.Handle   # keeps the exit code readable after the process ends
-foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
+foreach ($k in $saved.Keys) {
+    if ($null -eq $saved[$k]) { Remove-Item -ErrorAction SilentlyContinue "Env:$k" } else { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
+}
 
 $t0 = Get-Date
 $shot1 = $false
@@ -63,33 +67,42 @@ while (-not $p.HasExited -and ((Get-Date) - $t0).TotalSeconds -lt $Seconds) {
     if (-not $shot1 -and ((Get-Date) - $t0).TotalSeconds -ge 6) { $shot1 = $true; Shot (Join-Path $dir 'screen-6s.png') }
 }
 $secs = [int]((Get-Date) - $t0).TotalSeconds
-$log = Join-Path $Config 'turbonacrith-gui.log'
+$alive = $false
+$code = $null
 if ($p.HasExited) {
     $code = '0x{0:X8}' -f $p.ExitCode
     $result = "${Name}: ended after $secs s with exit code $code"
-    $ok = $false
 } else {
+    $alive = $true
     $p.Refresh()
-    Write-Host "window: handle $($p.MainWindowHandle) title '$($p.MainWindowTitle)'"
     Shot (Join-Path $dir 'screen-end.png')
     $closed = $p.CloseMainWindow()
     if (-not $p.WaitForExit(30000)) {
         $p.Kill(); $p.WaitForExit(5000) | Out-Null
         $result = "${Name}: alive after $Seconds s; did NOT end within 30 s of the close request (killed)"
-        $ok = $false
     } else {
         $code = '0x{0:X8}' -f $p.ExitCode
-        $result = "${Name}: alive after $Seconds s; close request sent ($closed); ended with exit code $code"
-        $ok = ($p.ExitCode -eq 0)
+        $result = "${Name}: alive after $Seconds s, window '$($p.MainWindowTitle)'; close request sent ($closed); ended with exit code $code"
     }
 }
-$drawn = $false
-if (Test-Path $log) {
-    $text = Get-Content -Raw $log
-    $drawn = $text -match 'first frame presented'
-    if ($text -match 'drawing with (.*)') { $result += "; renderer: $($Matches[1].Trim())" }
+$log = Join-Path $Config 'turbonacrith-gui.log'
+$text = ''
+if (Test-Path $log) { $text = Get-Content -Raw $log }
+if ($text -match 'drawing mode: (\S+)') { $result += "; mode $($Matches[1])" }
+if ($text -match 'first frame: ([^;]*)') { $result += "; $($Matches[1].Trim())" }
+$drawn = $text -match 'drawn-frame check: .*: drawn'
+if ($text -match '(drawn-frame check: [^\r\n]*)') { $result += "; $($Matches[1])" } else { $result += '; no drawn-frame check in the log' }
+
+$ok = $true
+switch ($Expect) {
+    'alive' { $ok = $alive -and ($code -eq '0x00000000') -and $drawn }
+    'crash' { $ok = ($code -eq '0xC0000005') -and ($text -match 'CRASH: exception 0xC0000005') }
+    'any' { $ok = $true }
 }
-if ($drawn) { $result += '; first frame presented' } else { $result += '; NO frame presented according to the log'; $ok = $false }
+foreach ($m in $MustLog) {
+    if ($text -notmatch $m) { $ok = $false; $result += "; MISSING in the log: '$m'" }
+}
+$result = $(if ($ok) { 'PASS ' } else { 'FAIL ' }) + $result
 Write-Host $result
 Add-Content -Path (Join-Path $Out 'results.txt') -Value $result
 foreach ($f in @('turbonacrith-gui.previous.log', 'turbonacrith-gui.log')) {
@@ -97,9 +110,9 @@ foreach ($f in @('turbonacrith-gui.previous.log', 'turbonacrith-gui.log')) {
     if (Test-Path $lf) {
         Copy-Item $lf (Join-Path $dir $f)
         Write-Host "----- $f"
-        Get-Content $lf | Select-Object -First 400 | ForEach-Object { Write-Host $_ }
+        Get-Content $lf | Select-Object -First 300 | ForEach-Object { Write-Host $_ }
     }
 }
 Write-Host "-----"
-if ($Expect -eq 'alive' -and -not $ok) { exit 1 }
+if (-not $ok -and $Expect -ne 'any') { exit 1 }
 exit 0

@@ -1,0 +1,31 @@
+# egui_software_backend 0.0.3 (crates.io), ported to egui 0.38 for TurboNacrith: see
+# vendor/README.md. Not published from here.
+[package]
+name = "egui_software_backend"
+description = "A CPU software render backend for egui."
+version = "0.0.3"
+edition = "2024"
+repository = "https://github.com/DGriffin91/egui_software_backend"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+egui = { version = "0.38", default-features = false }
+strength_reduce = "0.2.4"
+constify = "0.0.1"
+
+rayon = { version = "1.11.0", optional = true }
+log = { version = "0.4", optional = true }
+winit = { version = "0.30", default-features = false, optional = true }
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"], optional = true }
+egui-winit = { version = "0.38", default-features = false, optional = true }
+bytemuck = { version = "1.25", optional = true }
+
+[features]
+default = ["std", "winit"]
+std = []
+log = ["dep:log"]
+rayon = ["dep:rayon"]
+raster_stats = ["std"]
+winit = ["dep:winit", "softbuffer", "egui-winit", "bytemuck"]

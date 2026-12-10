@@ -1,0 +1,145 @@
+//! The window around [`Gui`], for both drawing modes: eframe with wgpu ([`eframe::App`]) and
+//! the CPU ([`egui_software_backend::App`]). Besides drawing it follows the first frames
+//! ([`FrameWatch`]), writes to the log what draws the window, and can look at the pixels of a
+//! presented frame to tell a drawn window from a blank one (the start test does that).
+
+use crate::diag;
+use crate::start::{FrameWatch, Mode};
+use crate::ui::Gui;
+use egui::Context;
+use std::time::{Duration, Instant};
+
+/// `TURBONACRITH_GUI_CHECK=1`: after the first frames, read back a presented frame and write
+/// how many colours it has to the log (`drawn-frame check: ...`). Always done in software mode.
+pub const CHECK_ENV: &str = "TURBONACRITH_GUI_CHECK";
+/// `TURBONACRITH_GUI_TEST_CRASH=1` (tests only): an access violation at the first frame, as a
+/// driver crash would be, to test the crash note, the marker and the next start.
+pub const TEST_CRASH_ENV: &str = "TURBONACRITH_GUI_TEST_CRASH";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Check {
+    Off,
+    Pending,
+    Requested,
+    Done,
+}
+
+pub struct Window {
+    pub gui: Gui,
+    pub watch: FrameWatch,
+    started: Instant,
+    /// told to the user once the window is up (the previous start crashed)
+    notice: Option<String>,
+    check: Check,
+}
+
+/// The line that says a frame was drawn: `distinct` colours among the sampled pixels. A window
+/// that stays white or black has one or two.
+pub fn check_line(w: usize, h: usize, distinct: usize) -> String {
+    let verdict = if distinct >= 8 { "drawn" } else { "BLANK (nothing drawn?)" };
+    format!("drawn-frame check: {w}x{h} pixels, {distinct} distinct colours sampled: {verdict}")
+}
+
+/// Distinct colours among every 13th pixel.
+pub fn distinct_colours(pixels: &[egui::Color32]) -> usize {
+    pixels.iter().step_by(13).collect::<std::collections::HashSet<_>>().len()
+}
+
+impl Window {
+    pub fn new(gui: Gui, watch: FrameWatch, started: Instant, notice: Option<String>) -> Window {
+        let check = if watch.mode == Mode::Software || std::env::var_os(CHECK_ENV).is_some_and(|v| v == "1") { Check::Pending } else { Check::Off };
+        Window { gui, watch, started, notice, check }
+    }
+
+    /// Before drawing: the frame bookkeeping. `what` describes the renderer (first frame only).
+    fn before(&mut self, ctx: &Context, what: impl FnOnce() -> String) {
+        let a = self.watch.frame(self.started.elapsed().as_secs_f64());
+        if a.first {
+            let (monitor, ppp, inner) = ctx.input(|i| (i.viewport().monitor_size, i.pixels_per_point, i.viewport().inner_rect));
+            diag::line(&format!("first frame: {}; window {inner:?} points, {ppp} pixels per point, monitor {monitor:?}", what()));
+            if std::env::var_os(TEST_CRASH_ENV).is_some_and(|v| v == "1") {
+                diag::line("TURBONACRITH_GUI_TEST_CRASH=1: crashing on purpose (a write to address 0)");
+                // SAFETY: none; this is the point (a test of what a driver crash leaves behind)
+                unsafe { std::ptr::write_volatile(std::ptr::null_mut::<u64>(), 1) };
+            }
+            if let Some(n) = self.notice.take() {
+                diag::line(&format!("told the user: {n}"));
+                self.gui.app.say(&n, 40.0);
+            }
+        }
+        if let Some(s) = a.repaint_after {
+            ctx.request_repaint_after(Duration::from_secs_f64(s.max(0.0)));
+        }
+        if a.close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn after_exit(&mut self) {
+        self.watch.exit();
+        self.gui.app.shutdown();
+    }
+}
+
+impl eframe::App for Window {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.before(&ctx, || match frame.wgpu_render_state() {
+            Some(rs) => format!("gpu mode, wgpu {} , surface format {:?}", crate::gfx::describe(&rs.adapter.get_info()), rs.target_format),
+            None => "gpu mode, no wgpu render state".to_string(),
+        });
+        // the pixel check: egui-wgpu reads a rendered frame back and calls us with it
+        if self.check == Check::Pending && self.watch.frames >= 3 {
+            ctx.request_screenshot(|img| diag::line(&check_line(img.width(), img.height(), distinct_colours(img.pixels()))));
+            self.check = Check::Done;
+            ctx.request_repaint();
+        }
+        self.gui.draw(ui);
+    }
+
+    fn on_exit(&mut self) {
+        self.after_exit();
+    }
+}
+
+impl egui_software_backend::App for Window {
+    fn ui(&mut self, ui: &mut egui::Ui, backend: &mut egui_software_backend::SoftwareBackend) {
+        let ctx = ui.ctx().clone();
+        self.before(&ctx, || "software mode, the CPU draws into the window (softbuffer)".to_string());
+        match self.check {
+            Check::Pending if self.watch.frames >= 2 => {
+                backend.request_pixel_check();
+                self.check = Check::Requested;
+                ctx.request_repaint();
+            }
+            Check::Requested => match backend.take_pixel_check() {
+                Some((w, h, n)) => {
+                    diag::line(&check_line(w, h, n));
+                    self.check = Check::Done;
+                }
+                None => ctx.request_repaint_after(Duration::from_millis(50)),
+            },
+            _ => {}
+        }
+        self.gui.draw(ui);
+    }
+
+    fn on_exit(&mut self, _ctx: &Context) {
+        self.after_exit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_and_drawn_frames() {
+        let white = vec![egui::Color32::WHITE; 10_000];
+        assert_eq!(distinct_colours(&white), 1);
+        assert!(check_line(100, 100, 1).contains("BLANK"));
+        let mixed: Vec<egui::Color32> = (0..10_000u32).map(|i| egui::Color32::from_gray((i % 251) as u8)).collect();
+        assert!(distinct_colours(&mixed) > 100);
+        assert!(check_line(100, 100, 200).ends_with(": drawn"));
+    }
+}

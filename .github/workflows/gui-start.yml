@@ -1,8 +1,9 @@
-# The packaged desktop app on a Windows runner, whose only graphics adapter is WARP (the
-# Microsoft Basic Render Driver, DirectX 12 in software), as on a PC without a hardware GPU.
-# Built as the release builds it (MSVC, static DXC). Each case starts the app, waits, takes
-# screenshots, closes the window and reports what happened (.github/scripts/gui-start.ps1).
-name: GUI start (Windows)
+# The desktop app's start, on runners without a hardware GPU: Windows (only WARP, the
+# Microsoft Basic Render Driver, as on a PC without a graphics card), Linux (Xvfb, Mesa's
+# software drivers) and macOS. Each case starts the app, checks that it draws a frame, stays up
+# and ends cleanly (.github/scripts/gui-start.ps1 / gui-start.sh). The Windows build is made as
+# the release builds it (MSVC, static DXC).
+name: GUI start
 
 on:
   push:
@@ -37,22 +38,23 @@ jobs:
           key: x86_64-pc-windows-msvc
       - name: Build (as release.yml)
         run: cargo build --release --locked --target x86_64-pc-windows-msvc -p tn-cli -p tn-gui --features tn-cli/static-dxc,tn-gui/static-dxc
-      - name: Devices
-        run: |
-          B=target/x86_64-pc-windows-msvc/release
-          "$B/tn.exe" --version
-          "$B/tn.exe" adapters || true
       - name: Start the app
         shell: pwsh
         run: |
           $exe = "$PWD\target\x86_64-pc-windows-msvc\release\turbonacrith-gui.exe"
           $out = "$env:RUNNER_TEMP\gui-start"
           $s = "$PWD/.github/scripts/gui-start.ps1"
-          & $s -Exe $exe -Name demo-default -AppArgs '--demo' -Out $out
-          & $s -Exe $exe -Name normal-default -Out $out
-          & $s -Exe $exe -Name demo-fxc -AppArgs '--demo' -Env 'WGPU_DX12_COMPILER=fxc' -Out $out
-          & $s -Exe $exe -Name demo-gl -AppArgs '--demo' -Env 'WGPU_BACKEND=gl' -Out $out
-          exit 0
+          $fail = 0
+          # automatic choice (only WARP here: the CPU draws)
+          & $s -Exe $exe -Name demo-auto -AppArgs '--demo' -Out $out -MustLog 'drawing mode: software'; $fail += $LASTEXITCODE
+          & $s -Exe $exe -Name normal-auto -Out $out; $fail += $LASTEXITCODE
+          # drawing forced onto WARP (DirectX 12, DXC)
+          & $s -Exe $exe -Name demo-gpu -AppArgs '--demo --renderer gpu' -Out $out -MustLog 'drawing mode: gpu'; $fail += $LASTEXITCODE
+          # a crash at the first frame (as in a driver), then the next start with the same settings
+          $cfg = "$out\crash-config"
+          & $s -Exe $exe -Name crash -AppArgs '--demo --renderer gpu' -Env 'TURBONACRITH_GUI_TEST_CRASH=1' -Config $cfg -Seconds 20 -Expect crash -Out $out; $fail += $LASTEXITCODE
+          & $s -Exe $exe -Name after-crash -AppArgs '--demo' -Config $cfg -Seconds 20 -Out $out -MustLog 'the previous start \(mode Some\("gpu"\)', 'told the user: ', 'drawing mode: software'; $fail += $LASTEXITCODE
+          exit $fail
       - name: Summary
         if: always()
         shell: pwsh
@@ -63,5 +65,47 @@ jobs:
         if: always()
         with:
           name: gui-start-windows
+          path: ${{ runner.temp }}/gui-start
+          if-no-files-found: ignore
+
+  unix:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux, os: ubuntu-22.04 }
+          - { name: macos, os: macos-15 }
+    steps:
+      - uses: actions/checkout@v5
+      - name: Linux packages (Xvfb, Mesa's software Vulkan)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q xvfb mesa-vulkan-drivers libvulkan1 imagemagick
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked -p tn-gui
+      - name: Start the app
+        run: |
+          APP=$PWD/target/release/turbonacrith-gui
+          OUT=$RUNNER_TEMP/gui-start
+          S=.github/scripts/gui-start.sh
+          X=()
+          [ "$RUNNER_OS" = Linux ] && X=(xvfb-run -a -s "-screen 0 1280x800x24")
+          fail=0
+          "${X[@]}" $S "$APP" demo-auto "$OUT" 20 --demo || fail=1
+          "${X[@]}" $S "$APP" demo-gpu "$OUT" 20 --demo --renderer gpu || fail=1
+          "${X[@]}" $S "$APP" demo-software "$OUT" 20 --demo --renderer software || fail=1
+          exit $fail
+      - name: Summary
+        if: always()
+        run: |
+          [ -f "$RUNNER_TEMP/gui-start/results.txt" ] && sed 's/^/- /' "$RUNNER_TEMP/gui-start/results.txt" >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gui-start-${{ matrix.name }}
           path: ${{ runner.temp }}/gui-start
           if-no-files-found: ignore

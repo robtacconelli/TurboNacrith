@@ -1,12 +1,21 @@
 //! `turbonacrith-gui`: the desktop app.
 //!
-//! `turbonacrith-gui [--demo] [PATH]`
+//! `turbonacrith-gui [--demo] [--renderer gpu|software] [PATH]`
 //! - `--demo`: simulated compression (no model, no GPU work), to look at the interface;
+//! - `--renderer`: how the window is drawn (default: chosen at start, see `start.rs`);
 //! - `PATH`: start in this folder, inside this `.tnc` file, or in the folder of this file
 //!   (with it selected).
+//!
+//! Hidden test option: `--exit-after <seconds>` closes the window after that long.
+//!
+//! The start sequence: open the log, choose the drawing mode (forced, crash marker, adapter
+//! check), write the crash marker, open the window. If the `gpu` window fails or panics before
+//! its first frame, the app starts itself again in `software` mode and says why.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::path::PathBuf;
+use std::time::Instant;
 use tn_gui::app::App;
 use tn_gui::backend::mock::{MockBackend, MockOptions};
 use tn_gui::backend::real::RealBackend;
@@ -14,108 +23,219 @@ use tn_gui::backend::CodecBackend;
 use tn_gui::config::ConfigStore;
 use tn_gui::diag;
 use tn_gui::picker::NativePicker;
+use tn_gui::start::{self, FrameWatch, Mode};
 use tn_gui::ui::Gui;
+use tn_gui::window::Window;
 
-/// The app inside eframe, plus a note in the log for the first frames.
-struct Watched {
-    gui: Gui,
-    frames: u64,
+const USAGE: &str = "Usage: turbonacrith-gui [--demo] [--renderer gpu|software] [PATH]
+
+  --demo        simulated compression, to try the interface without the language model
+  --renderer    how the window is drawn: gpu (graphics card) or software (the processor);
+                default: chosen at start (also TURBONACRITH_RENDERER)
+  PATH          start in this folder, inside this .tnc file, or next to this file";
+
+struct Args {
+    demo: bool,
+    path: Option<PathBuf>,
+    renderer: Vec<String>,
+    exit_after: Option<f64>,
+    /// the arguments to pass on when the app starts itself again
+    passthrough: Vec<std::ffi::OsString>,
 }
 
-impl eframe::App for Watched {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.frames += 1;
-        if self.frames == 1 {
-            match frame.wgpu_render_state() {
-                Some(rs) => {
-                    let i = rs.adapter.get_info();
-                    diag::line(&format!("first frame: drawing with wgpu {:?} on \"{}\" ({:?}, driver \"{}\" {}), format {:?}", i.backend, i.name, i.device_type, i.driver, i.driver_info, rs.target_format));
-                }
-                None => diag::line("first frame: no wgpu render state"),
-            }
-        }
-        if self.frames == 2 {
-            diag::line("first frame presented (the second frame has started)");
-        }
-        self.gui.draw(ui);
-        if self.frames <= 3 {
-            diag::line(&format!("frame {} laid out", self.frames));
-            ui.ctx().request_repaint();
+fn parse_args() -> Result<Option<Args>, String> {
+    let mut a = Args { demo: false, path: None, renderer: Vec::new(), exit_after: None, passthrough: Vec::new() };
+    let mut it = std::env::args_os().skip(1);
+    while let Some(x) = it.next() {
+        let s = x.to_string_lossy().to_string();
+        if s == "--demo" {
+            a.demo = true;
+            a.passthrough.push(x);
+        } else if s == "--help" || s == "-h" {
+            println!("TurboNacrith {}\n\n{USAGE}", tn_gui::APP_BUILD);
+            return Ok(None);
+        } else if s == "--renderer" {
+            let v = it.next().ok_or("--renderer needs a value: gpu or software")?;
+            a.renderer = vec!["--renderer".into(), v.to_string_lossy().to_string()];
+        } else if s.starts_with("--renderer=") {
+            a.renderer = vec![s];
+        } else if s == "--exit-after" {
+            let v = it.next().ok_or("--exit-after needs a number of seconds")?;
+            a.exit_after = Some(v.to_string_lossy().parse::<f64>().map_err(|_| "--exit-after needs a number of seconds")?);
+            a.passthrough.extend(["--exit-after".into(), v]);
+        } else {
+            a.path = Some(PathBuf::from(&x));
+            a.passthrough.push(x);
         }
     }
+    Ok(Some(a))
+}
 
-    fn on_exit(&mut self) {
-        diag::line(&format!("window closing after {} frames", self.frames));
-        self.gui.app.shutdown();
+/// Facts about the machine for the log.
+fn system_line() -> String {
+    let mut s = format!("system: {} {}, {} threads", std::env::consts::OS, std::env::consts::ARCH, std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0));
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f = [
+            ("sse4.1", std::arch::is_x86_feature_detected!("sse4.1")),
+            ("sse4.2", std::arch::is_x86_feature_detected!("sse4.2")),
+            ("avx", std::arch::is_x86_feature_detected!("avx")),
+            ("avx2", std::arch::is_x86_feature_detected!("avx2")),
+            ("fma", std::arch::is_x86_feature_detected!("fma")),
+        ];
+        s += &format!(", cpu features: {}", f.iter().map(|(n, on)| format!("{n}{}", if *on { "+" } else { "-" })).collect::<Vec<_>>().join(" "));
+    }
+    if let Some(p) = std::env::var_os("PROCESSOR_IDENTIFIER") {
+        s += &format!(", processor: {}", p.to_string_lossy());
+    }
+    s
+}
+
+fn make_gui(demo: bool, path: Option<PathBuf>) -> Gui {
+    let mut app = App::new(
+        move || -> Box<dyn CodecBackend> {
+            if demo {
+                Box::new(MockBackend::new(MockOptions::default()).0)
+            } else {
+                Box::new(RealBackend::new())
+            }
+        },
+        ConfigStore::standard(),
+    );
+    app.picker = Some(Box::new(NativePicker));
+    match &path {
+        Some(p) => app.start_at(p),
+        None => app.open_start_folder(),
+    }
+    Gui::new(app)
+}
+
+fn viewport() -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default().with_title(tn_gui::APP_NAME).with_app_id("turbonacrith").with_inner_size([1180.0, 760.0]).with_min_inner_size([760.0, 480.0]).with_drag_and_drop(true)
+}
+
+/// Open the window in `mode` and run until it closes. `Err`: it could not be opened or ended
+/// by a panic (the text says which).
+fn run(mode: Mode, args: &Args, dir: Option<PathBuf>, notice: Option<String>, started: Instant) -> Result<(), String> {
+    let (demo, path, exit_after) = (args.demo, args.path.clone(), args.exit_after);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || -> Result<(), String> {
+        let watch = FrameWatch::new(dir, mode, exit_after);
+        match mode {
+            Mode::Gpu => {
+                let options = eframe::NativeOptions { viewport: viewport(), wgpu_options: tn_gui::gfx::wgpu_options(), ..Default::default() };
+                diag::line("window: opening (gpu mode: eframe with wgpu)");
+                eframe::run_native(
+                    tn_gui::APP_NAME,
+                    options,
+                    Box::new(move |_cc| {
+                        diag::line("window: created, renderer ready");
+                        Ok(Box::new(Window::new(make_gui(demo, path), watch, started, notice)))
+                    }),
+                )
+                .map_err(|e| e.to_string())
+            }
+            Mode::Software => {
+                let cfg = egui_software_backend::SoftwareBackendAppConfiguration::new().viewport_builder(viewport());
+                diag::line("window: opening (software mode: the CPU draws, softbuffer presents)");
+                let mut slot = Some((make_gui(demo, path), watch, notice));
+                egui_software_backend::run_app_with_software_backend(cfg, move |_ctx| {
+                    diag::line("window: created");
+                    let (gui, watch, notice) = slot.take().expect("the window is created once");
+                    Window::new(gui, watch, started, notice)
+                })
+                .map_err(|e| {
+                    let source = std::error::Error::source(&e).map(|s| format!(": {s}")).unwrap_or_default();
+                    format!("{e}{source} ({e:?})")
+                })
+            }
+        }
+    }));
+    match result {
+        Ok(r) => r,
+        Err(payload) => Err(format!("internal error: {}", diag::last_panic().unwrap_or_else(|| diag::panic_text(&*payload)))),
     }
 }
 
 fn main() {
-    let mut demo = false;
-    let mut path: Option<std::path::PathBuf> = None;
-    for a in std::env::args_os().skip(1) {
-        if a == "--demo" {
-            demo = true;
-        } else if a == "--help" || a == "-h" {
-            println!("TurboNacrith {}\n\nUsage: turbonacrith-gui [--demo] [PATH]\n\n  --demo   simulated compression, to try the interface without the language model\n  PATH     start in this folder, inside this .tnc file, or next to this file", tn_gui::APP_BUILD);
-            return;
-        } else {
-            path = Some(std::path::PathBuf::from(a));
+    let started = Instant::now();
+    let args = match parse_args() {
+        Ok(Some(a)) => a,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("{e}\n\n{USAGE}");
+            std::process::exit(2);
         }
-    }
-    let log = diag::init(tn_gui::config::config_dir().as_deref());
+    };
+    let dir = tn_gui::config::config_dir();
+    let log = diag::init(dir.as_deref());
     diag::install_panic_hook();
     diag::install_crash_note();
-    diag::line(&format!("args: demo={demo} path={path:?}; os {} {}", std::env::consts::OS, std::env::consts::ARCH));
-    for v in ["WGPU_BACKEND", "WGPU_DX12_COMPILER", "WGPU_ADAPTER_NAME", "WGPU_POWER_PREF", "TN_BACKENDS"] {
+    diag::line(&format!("args: demo={} path={:?} renderer={:?} exit_after={:?}", args.demo, args.path, args.renderer, args.exit_after));
+    diag::line(&system_line());
+    for v in ["WGPU_BACKEND", "WGPU_DX12_COMPILER", "WGPU_ADAPTER_NAME", "WGPU_POWER_PREF", "TN_BACKENDS", start::RENDERER_ENV] {
         if let Some(x) = std::env::var_os(v) {
             diag::line(&format!("environment: {v}={}", x.to_string_lossy()));
         }
     }
     let where_log = log.as_ref().map(|p| format!("\n\nDetails are in the log file:\n{}", p.display())).unwrap_or_default();
+    let build = tn_gui::APP_BUILD;
 
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let mut app = App::new(
-            move || -> Box<dyn CodecBackend> {
-                if demo {
-                    Box::new(MockBackend::new(MockOptions::default()).0)
-                } else {
-                    Box::new(RealBackend::new())
+    // the drawing mode
+    let forced = match start::forced_mode(&args.renderer, std::env::var(start::RENDERER_ENV).ok()) {
+        Ok(f) => f,
+        Err(bad) => {
+            diag::line(&format!("unknown drawing mode \"{bad}\" (gpu or software): chosen automatically"));
+            None
+        }
+    };
+    let failed = dir.as_deref().and_then(start::read_marker);
+    if let (Some(f), Some(d)) = (&failed, dir.as_deref()) {
+        diag::line(&format!("the previous start (mode {:?}, started {} UTC) ended before its window was confirmed: see {}", f.mode.map(|m| m.name()), f.started, diag::PREVIOUS_LOG_FILE));
+        if let Some(m) = f.mode {
+            start::add_avoid(d, build, m);
+        }
+    }
+    let avoid = dir.as_deref().map(|d| start::read_avoid(d, build)).unwrap_or_default();
+    let mut choice = start::choose(forced, &avoid, failed.as_ref());
+    if choice.mode == Mode::Gpu && forced.is_none() {
+        choice = start::with_adapters(choice, false, &tn_gui::gfx::probe());
+    }
+    diag::line(&format!("drawing mode: {} ({})", choice.mode.name(), choice.reason));
+    let notice = std::env::var(start::NOTICE_ENV).ok().filter(|n| !n.is_empty()).or(choice.notice.clone());
+    if let Some(d) = dir.as_deref() {
+        if let Err(e) = start::write_marker(d, choice.mode, build) {
+            diag::line(&format!("could not write the crash marker: {e}"));
+        }
+    }
+
+    match run(choice.mode, &args, dir.clone(), notice, started) {
+        Ok(()) => diag::line("ended normally"),
+        Err(e) => {
+            let presented = start::PRESENTED.load(std::sync::atomic::Ordering::SeqCst);
+            diag::line_always(&format!("the window failed ({} mode, {}): {e}", choice.mode.name(), if presented { "after drawing" } else { "before its first frame" }));
+            if let Some(d) = dir.as_deref() {
+                start::clear_marker(d);
+            }
+            if choice.mode == Mode::Gpu && !presented && forced.is_none() {
+                // the same start once more, drawn by the CPU, in a new process (an event loop
+                // cannot be created twice in one)
+                if let Some(d) = dir.as_deref() {
+                    start::add_avoid(d, build, Mode::Gpu);
                 }
-            },
-            ConfigStore::standard(),
-        );
-        app.picker = Some(Box::new(NativePicker));
-        match &path {
-            Some(p) => app.start_at(p),
-            None => app.open_start_folder(),
-        }
-        diag::line("app state ready; opening the window (eframe, wgpu renderer)");
-        let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default().with_title(tn_gui::APP_NAME).with_app_id("turbonacrith").with_inner_size([1180.0, 760.0]).with_min_inner_size([760.0, 480.0]).with_drag_and_drop(true),
-            ..Default::default()
-        };
-        eframe::run_native(
-            tn_gui::APP_NAME,
-            options,
-            Box::new(move |_cc| {
-                diag::line("renderer ready; creating the window contents");
-                Ok(Box::new(Watched { gui: Gui::new(app), frames: 0 }))
-            }),
-        )
-    }));
-    match result {
-        Ok(Ok(())) => diag::line("ended normally"),
-        Ok(Err(e)) => {
-            diag::line_always(&format!("could not start: {e}"));
-            diag::message_box("TurboNacrith could not start", &format!("The window could not be opened: {e}{where_log}"));
+                let text = format!("The graphics card could not draw the window ({e}). The processor draws it instead.");
+                diag::line("starting again in software mode");
+                let status = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(&args.passthrough).args(["--renderer", "software"]).env(start::NOTICE_ENV, &text).status());
+                match status {
+                    Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+                    Err(err) => diag::line_always(&format!("could not start again: {err}")),
+                }
+            }
+            if presented {
+                diag::message_box("TurboNacrith stopped", &format!("TurboNacrith stopped because of an error:\n{e}{where_log}"));
+                std::process::exit(101);
+            }
+            diag::message_box("TurboNacrith could not start", &format!("The window could not be opened ({} mode): {e}{where_log}", choice.mode.name()));
             std::process::exit(1);
-        }
-        Err(payload) => {
-            let msg = diag::last_panic().unwrap_or_else(|| diag::panic_text(&*payload));
-            diag::line_always("ended by a panic (see above)");
-            diag::message_box("TurboNacrith stopped", &format!("TurboNacrith stopped because of an internal error:\n{msg}{where_log}"));
-            std::process::exit(101);
         }
     }
 }

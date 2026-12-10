@@ -6,7 +6,9 @@
 //! - [`jobs`], [`files`], [`estimate`], [`config`], [`errors`], [`device`], [`fmt`]: the app's logic,
 //!   free of any UI type and tested without a window;
 //! - [`app`]: the application state and what every button does;
-//! - [`ui`]: drawing with egui (the only module that needs a renderer).
+//! - [`ui`]: drawing with egui (the only module that needs a renderer);
+//! - [`window`], [`gfx`], [`start`], [`diag`]: the window in its two drawing modes (wgpu or
+//!   the CPU), the choice between them, the crash marker, the log and the panic hook.
 
 pub mod app;
 pub mod backend;
@@ -19,12 +21,15 @@ pub mod estimate;
 pub mod explorer;
 pub mod files;
 pub mod fmt;
+pub mod gfx;
 pub mod jobs;
 pub mod location;
 pub mod picker;
 pub mod shell;
+pub mod start;
 pub mod testutil;
 pub mod ui;
+pub mod window;
 pub mod worker;
 
 pub const APP_NAME: &str = "TurboNacrith";
