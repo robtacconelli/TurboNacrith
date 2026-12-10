@@ -813,7 +813,7 @@ fn info_body(ui: &mut Ui, info: &TncInfo) {
             row(ui, "Context", format!("window {} + {} anchors, {}-bit attention", info.window, info.sinks, info.attention_bits));
             row(ui, "Prediction", info.predictor.clone());
             row(ui, "Coder", info.coder.clone());
-            row(ui, "File format", format!("version {}{}", info.format_version, if info.format_version == 0 { " (draft)" } else { "" }));
+            row(ui, "File format", format!("version {}{}", info.format_version, if info.format_version == 0 { " (draft: no compatibility promise)" } else { " (frozen: every later release opens it)" }));
             if let Some(c) = &info.creator {
                 row(ui, "Made with", c.clone());
             }
@@ -974,7 +974,7 @@ fn about(app: &mut App, ui: &mut Ui) -> Act {
     ui.add_space(4.0);
     ui.label("Files that are not text are stored with ordinary compression (Brotli).");
     ui.add_space(4.0);
-    ui.label(RichText::new("The file format is still a draft: files made with this preview may not open in later versions. Keep your originals.").color(pal(ui).warn));
+    ui.label(RichText::new("Files are written in format version 1, which every later release will open. Files made with the first preview (draft format) still open, without that promise.").weak());
     ui.add_space(8.0);
     egui::Grid::new("about_grid").num_columns(2).spacing([18.0, 4.0]).show(ui, |ui| {
         row(ui, "Engine", if app.is_simulated() { "simulation (demo mode)".to_string() } else { format!("{}, integer arithmetic, identical on every device", app.backend_name()) });

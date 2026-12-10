@@ -560,8 +560,8 @@ pub fn sample_info(path: PathBuf, file_bytes: u64, original: u64, text_bytes: u6
     TncInfo {
         path,
         file_bytes,
-        format_version: 0,
-        numerics: "numerics-1-draft".into(),
+        format_version: 1,
+        numerics: "numerics-1".into(),
         model_repo: "HuggingFaceTB/SmolLM2-135M".into(),
         model_revision: "93efa2f097d58c2a74874c7e644dbc9b0cee75a2".into(),
         weights_sha256: "80521b40281d6ce74e35c9282c22539e75aa0ac8578892b2a59955ef78d55da1".into(),
