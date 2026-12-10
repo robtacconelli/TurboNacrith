@@ -474,22 +474,44 @@ pub fn windows_name_problem(c: &str) -> Option<&'static str> {
 }
 
 /// Whether a relative link target, resolved lexically from the directory of `link_path`,
-/// stays inside the archive root.
+/// stays inside the archive root. Does not look at other links: see
+/// [`link_target_is_safe_with`].
 pub fn link_target_is_safe(link_path: &str, target: &str) -> bool {
+    link_target_is_safe_with(link_path, target, &|_| false)
+}
+
+/// Extraction rule 3 of FORMAT.md section 5: a link target is safe if it is relative,
+/// stays inside the archive root when resolved lexically from the directory of `link_path`,
+/// and does not pass through a symbolic link: every component of the lexical path that is
+/// followed by another component must not be a link. `is_link` is asked for each such
+/// component, with its path relative to the root (`a/b`).
+///
+/// Without the last condition `dir d`, `d/up -> ..` and `esc -> d/up/..` would escape: the
+/// lexical path of `esc` is `d`, but the system resolves `d/up` to the root first and `..`
+/// from there to the folder above it.
+pub fn link_target_is_safe_with(link_path: &str, target: &str, is_link: &dyn Fn(&str) -> bool) -> bool {
     if target.is_empty() || target.starts_with('/') || target.contains('\0') || target.contains('\\') || target.contains(':') {
         return false;
     }
-    let mut depth = link_path.split('/').count() as i64 - 1;
-    for c in target.split('/') {
-        match c {
+    // the link's own folder: real directories (extraction rule 2)
+    let mut stack: Vec<&str> = link_path.split('/').collect();
+    stack.pop();
+    let parts: Vec<&str> = target.split('/').collect();
+    for (k, c) in parts.iter().enumerate() {
+        match *c {
             "" | "." => {}
             ".." => {
-                depth -= 1;
-                if depth < 0 {
+                if stack.pop().is_none() {
                     return false;
                 }
             }
-            _ => depth += 1,
+            _ => {
+                stack.push(c);
+                let more = parts[k + 1..].iter().any(|p| !p.is_empty());
+                if more && is_link(&stack.join("/")) {
+                    return false;
+                }
+            }
         }
     }
     true
@@ -697,6 +719,15 @@ impl ArchiveSink {
             self.report.skipped.push(format!("{}: symbolic link to '{}' points outside the archive", e.path, e.target.escape_debug()));
             return Ok(());
         }
+        // a link of this archive or one already at the destination; names are compared
+        // without regard to case, which refuses more than needed on case-sensitive systems
+        let links: HashSet<String> = self.entries.iter().filter(|x| x.kind == EntryKind::Symlink).map(|x| x.path.to_lowercase()).collect();
+        let root = self.root.clone();
+        let is_link = |rel: &str| links.contains(&rel.to_lowercase()) || std::fs::symlink_metadata(root.join(rel)).map(|m| m.file_type().is_symlink()).unwrap_or(false);
+        if !link_target_is_safe_with(&e.path, &e.target, &is_link) {
+            self.report.skipped.push(format!("{}: symbolic link to '{}' passes through another link", e.path, e.target.escape_debug()));
+            return Ok(());
+        }
         let p = self.prepare(i)?;
         #[cfg(unix)]
         {
@@ -760,5 +791,60 @@ impl Drop for ArchiveSink {
         for d in self.created_dirs.iter().rev() {
             let _ = std::fs::remove_dir(d);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_targets() {
+        assert!(link_target_is_safe("a/b/link", "../c") && link_target_is_safe("link", "x/y") && link_target_is_safe("d/up", ".."));
+        assert!(!link_target_is_safe("a/link", "../../etc/passwd") && !link_target_is_safe("link", "/etc/passwd") && !link_target_is_safe("link", ".."));
+        // lexically inside, but through the link d/up
+        let is_link = |p: &str| p == "d/up";
+        assert!(link_target_is_safe("esc", "d/up/.."));
+        assert!(!link_target_is_safe_with("esc", "d/up/..", &is_link));
+        assert!(!link_target_is_safe_with("esc", "d/up/x", &is_link));
+        assert!(!link_target_is_safe_with("d/esc", "up/../..", &is_link));
+        assert!(!link_target_is_safe_with("esc", "d/up/.", &is_link));
+        // a link to a link (the last component) is resolved from that link's own folder,
+        // where it was checked itself
+        assert!(link_target_is_safe_with("l", "d/up", &is_link));
+        assert!(link_target_is_safe_with("l", "d/up/", &is_link));
+        assert!(link_target_is_safe_with("l", "d/x/../y", &is_link));
+    }
+
+    /// The three-entry escape of the format review: `dir d`, `d/up -> ..`, `esc -> d/up/..`.
+    #[cfg(unix)]
+    #[test]
+    fn link_through_a_link_is_not_created() {
+        let root = std::env::temp_dir().join(format!("tn-link-escape-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let entries = vec![
+            Entry { kind: EntryKind::Dir, path: "d".into(), ..Default::default() },
+            Entry { kind: EntryKind::Symlink, path: "d/up".into(), target: "..".into(), ..Default::default() },
+            Entry { kind: EntryKind::Symlink, path: "esc".into(), target: "d/up/..".into(), ..Default::default() },
+        ];
+        crate::container::validate_entries(&entries, 0).unwrap();
+        let sink = ArchiveSink::new(&root, entries.clone(), ExtractOptions::default()).unwrap();
+        let rep = sink.finish().unwrap();
+        assert_eq!(rep.links, 1);
+        assert!(std::fs::symlink_metadata(root.join("d/up")).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(root.join("esc")).is_err(), "esc must not be created");
+        assert!(rep.skipped.iter().any(|s| s.starts_with("esc:") && s.contains("passes through another link")), "{:?}", rep.skipped);
+        // the same with the links in the other order, and with a link already on disk
+        let _ = std::fs::remove_dir_all(&root);
+        let mut rev = entries.clone();
+        rev.swap(1, 2);
+        let rep = ArchiveSink::new(&root, rev, ExtractOptions::default()).unwrap().finish().unwrap();
+        assert!(std::fs::symlink_metadata(root.join("esc")).is_err());
+        assert_eq!(rep.links, 1);
+        let only_esc = vec![entries[2].clone()];
+        let rep = ArchiveSink::new(&root, only_esc, ExtractOptions::default()).unwrap().finish().unwrap();
+        assert!(std::fs::symlink_metadata(root.join("esc")).is_err(), "d/up on disk is a link too");
+        assert_eq!(rep.links, 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
