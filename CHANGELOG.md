@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Desktop app: no more silent exits; a window on PCs without a graphics card
+
+- The app keeps a log (`turbonacrith-gui.log` in its settings folder, with the previous start's log
+  next to it): start stages, adapters, drawing mode, first frame, panics with a backtrace and, on
+  Windows, crashes with the module they happened in. A failed start or a panic is shown in a message
+  box that names the log.
+- New drawing mode `software`: the processor draws the window, without a graphics driver. It is used
+  automatically when the only graphics adapters are software rasterisers (such as the Microsoft Basic
+  Render Driver), after a start that crashed before its window was ready, and when the graphics card
+  cannot open the window. `--renderer gpu|software` or `TURBONACRITH_RENDERER` forces one. See
+  docs/GUI.md.
+- CI and the release workflow now start the packaged app on every platform and check that it draws,
+  stays up and closes cleanly.
+
 ## 0.1.0-preview.1 (2026-12)
 
 First public preview.

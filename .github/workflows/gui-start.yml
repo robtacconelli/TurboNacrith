@@ -98,6 +98,12 @@ jobs:
           "${X[@]}" $S "$APP" demo-auto "$OUT" 20 --demo || fail=1
           "${X[@]}" $S "$APP" demo-gpu "$OUT" 20 --demo --renderer gpu || fail=1
           "${X[@]}" $S "$APP" demo-software "$OUT" 20 --demo --renderer software || fail=1
+          # the gpu window fails before drawing (on purpose): the app starts again in software mode
+          if [ "$RUNNER_OS" = macOS ]; then
+            TURBONACRITH_GUI_TEST_GPU_FAIL=1 $S "$APP" gpu-fails "$OUT" 20 --demo || fail=1
+            grep -q "told the user: The graphics card could not draw the window" "$OUT/gpu-fails/config/turbonacrith-gui.log" || { echo "FAIL gpu-fails: no notice"; fail=1; }
+            grep -q "starting again in software mode" "$OUT/gpu-fails/config/turbonacrith-gui.previous.log" || { echo "FAIL gpu-fails: no restart"; fail=1; }
+          fi
           exit $fail
       - name: Summary
         if: always()

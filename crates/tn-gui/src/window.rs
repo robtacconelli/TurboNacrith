@@ -106,6 +106,19 @@ impl egui_software_backend::App for Window {
     fn ui(&mut self, ui: &mut egui::Ui, backend: &mut egui_software_backend::SoftwareBackend) {
         let ctx = ui.ctx().clone();
         self.before(&ctx, || "software mode, the CPU draws into the window (softbuffer)".to_string());
+        // how long the CPU takes for a frame, for the log (frames 2 to 4)
+        match self.watch.frames {
+            2 => backend.set_capture_frame_time(true),
+            3..=5 => {
+                if let Some(t) = backend.last_frame_time() {
+                    diag::line(&format!("software mode: frame {} took {:.1} ms to draw", self.watch.frames - 1, t.as_secs_f64() * 1000.0));
+                }
+                if self.watch.frames == 5 {
+                    backend.set_capture_frame_time(false);
+                }
+            }
+            _ => {}
+        }
         match self.check {
             Check::Pending if self.watch.frames >= 2 => {
                 backend.request_pixel_check();

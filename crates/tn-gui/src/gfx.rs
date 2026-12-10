@@ -8,6 +8,10 @@ use eframe::egui_wgpu::{wgpu, SurfaceErrorAction, WgpuConfiguration, WgpuSetup};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
+/// `TURBONACRITH_GUI_TEST_GPU_FAIL=1` (tests only): the `gpu` window finds no adapter, to test
+/// the restart in `software` mode.
+pub const TEST_FAIL_ENV: &str = "TURBONACRITH_GUI_TEST_GPU_FAIL";
+
 /// One line about an adapter.
 pub fn describe(i: &wgpu::AdapterInfo) -> String {
     format!("{:?} \"{}\" ({:?}, driver \"{}\" {})", i.backend, i.name, i.device_type, i.driver, i.driver_info)
@@ -77,6 +81,9 @@ pub fn wgpu_options() -> WgpuConfiguration {
     let mut cfg = WgpuConfiguration::default();
     let WgpuSetup::CreateNew(ref mut create) = cfg.wgpu_setup else { return cfg };
     create.native_adapter_selector = Some(Arc::new(|adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>| {
+        if std::env::var_os(TEST_FAIL_ENV).is_some_and(|v| v == "1") {
+            return Err(format!("{TEST_FAIL_ENV}=1: no adapter, on purpose"));
+        }
         // only adapters that can present to this window
         let usable: Vec<&wgpu::Adapter> = adapters.iter().filter(|a| surface.is_none_or(|s| a.is_surface_supported(s))).collect();
         for a in adapters {
