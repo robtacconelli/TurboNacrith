@@ -632,6 +632,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn window_and_sink_limits() {
+        let o = |window, sinks| BackendOpts { window, sinks, ..Default::default() };
+        assert!(check_opts(&o(2048, 4)).is_ok());
+        assert!(check_opts(&o(64, 0)).is_ok());
+        assert!(check_opts(&o(2049, 4)).is_err());
+        assert!(check_opts(&o(65536, 4)).is_err());
+        assert!(check_opts(&o(0, 0)).is_err());
+        assert!(check_opts(&o(4, 4)).is_err());
+    }
+
+    #[test]
     fn cdf_fast_matches_reference() {
         let t = tn_model::tables::Tables::new(10000.0, 64, 1);
         let mut seed = 7u64;
