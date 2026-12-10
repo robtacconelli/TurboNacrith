@@ -5,9 +5,9 @@
 # the release builds it (MSVC, static DXC).
 name: GUI start
 
+# Run by hand (workflow_dispatch). ci.yml and release.yml run the same start test (without the
+# crash cases) as a gate.
 on:
-  push:
-    branches: [fix/gui-software-device]
   workflow_dispatch:
 
 permissions:

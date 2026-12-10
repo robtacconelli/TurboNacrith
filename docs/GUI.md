@@ -291,7 +291,8 @@ was built so that this cannot happen silently, and so that such a PC gets a work
   - Every line is written to the file at once. The log stops taking ordinary lines at 1 MiB.
   - `TURBONACRITH_GUI_LOG=debug` adds the libraries' debug messages.
 - **Message boxes.** When the window cannot be opened, or a panic ends the app, a native message
-  box says what happened and where the log is (MessageBoxW on Windows, `rfd` elsewhere).
+  box says what happened and where the log is (MessageBoxW on Windows; `rfd` on macOS, and on
+  Linux through `zenity` when it is installed, else the text goes to stderr and the log only).
   `TURBONACRITH_GUI_NO_DIALOGS=1` turns them off (the start tests use it).
 - **The start test** (`.github/scripts/gui-start.ps1` on Windows, `gui-start.sh` elsewhere; in
   `ci.yml`, in `release.yml` on every package, and in `gui-start.yml`):
@@ -316,8 +317,14 @@ What was observed (GitHub runners, 2026-12-10):
 - With this change, on the same runner: the automatic choice is `software` and draws; `gpu`
   forced draws on WARP; the forced crash leaves the crash note and the marker, and the next
   start uses `software` and tells the user.
-- macOS runner: `gpu` (Metal, "Apple Paravirtual device") and `software` both draw.
-- Linux runner (Xvfb): see the CI logs; winit needs `libxkbcommon-x11` on X11.
+- macOS runner: `gpu` (Metal, "Apple Paravirtual device") and `software` both draw; a `gpu`
+  window that fails before drawing (test variable) is followed by a `software` start.
+- Linux runner (Ubuntu 22.04, Xvfb, Mesa lavapipe): the automatic choice is `software`; `gpu`
+  forced draws on lavapipe. winit needs `libxkbcommon-x11` on X11 (without it the start panics,
+  now with a log entry and a message).
+- Time to draw a frame in `software` mode, 1180x760, from the log [INDICATIVE]: 2 to 10 ms on the
+  runners and on the development machine, up to 28 ms for an early frame on the Linux runner.
+- Not tried: a real PC without a graphics card, and a CPU without AVX2 or SSE4.1.
 
 Compute on a software adapter: the app's device list and automatic choice do not use a software
 adapter; the user can still pick one by hand. On the Windows runner the release build (static
@@ -370,7 +377,7 @@ What it would need:
 `scripts/gui-test.sh` needs no display: `egui_kittest` draws through the software Vulkan
 driver.
 
-- `--lib`: 65 unit tests. They cover address parsing (Unix and Windows forms, archive
+- `--lib`: 80 unit tests. They cover address parsing (Unix and Windows forms, archive
   insides), places and Up, listing (links, hidden, non-UTF-8), archive listing, natural
   order and sorting, selection, cursor, history, type-to-find (including 50,000 rows),
   destination names and plan outputs, device filtering, config, jobs, estimates, errors
@@ -400,6 +407,11 @@ driver.
   - a damaged file fails with a plain-words "damaged" error.
 - `--test screens`: renders the screenshots below.
 
+- `--lib` also covers the start logic: the choice of the drawing mode, the crash marker and the
+  modes to avoid, the frame bookkeeping (`start.rs`), the adapter choice (`gfx.rs`), the log
+  (rotation, filter, UTC time; `diag.rs`) and the drawn-frame check (`window.rs`).
+- The start test of the real binary is `.github/scripts/gui-start.*` (see "Drawing the window").
+
 `scripts/xvfb-session.sh` runs the real binary on Xvfb :99, driven with xdotool.
 `scripts/wine-session.sh` runs the Windows build under Wine on :98.
 
@@ -427,6 +439,8 @@ driver.
 
 ## Not verified
 
+- The PC where the white window and the silent exit were seen: neither the cause there nor the
+  `software` mode on it (see "Drawing the window").
 - A real Windows machine (only Wine): the native dialogs, `explorer /select,`, the
   Recycle Bin through `trash`, hidden and system attributes on NTFS, long paths.
 - The trash on any desktop: the tests use `FakeShell` only, so that no real file is ever
