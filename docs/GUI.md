@@ -256,9 +256,10 @@ white window, and the app closed a few seconds later without any message. This s
 was built so that this cannot happen silently, and so that such a PC gets a working window.
 
 - **Two drawing modes.**
-  - `gpu`: eframe with wgpu (Vulkan, Metal, DirectX 12 or OpenGL). The adapter is chosen by
-    `gfx::pick`: one that can present to the window; hardware before software; discrete, then
-    integrated; Vulkan or Metal, then DirectX 12, then OpenGL.
+  - `gpu`: eframe with wgpu on Vulkan, Metal or DirectX 12 (OpenGL only when `gpu` is forced,
+    see below). The adapter is chosen by `gfx::pick`: one that can present to the window;
+    hardware before software; discrete, then integrated; Vulkan or Metal, then DirectX 12, then
+    OpenGL.
   - `software`: the CPU draws the window and softbuffer copies it to the screen (GDI on
     Windows, X11 or Wayland shared memory on Linux, Core Graphics on macOS). No graphics API and no
     graphics driver are involved. It uses `egui_software_backend`, vendored and ported to egui 0.38
@@ -266,17 +267,48 @@ was built so that this cannot happen silently, and so that such a PC gets a work
 - **The choice at start** (`start.rs`, `main.rs`):
   - `--renderer gpu|software`, or the environment variable `TURBONACRITH_RENDERER`, forces one.
   - Otherwise the app lists the graphics adapters first (`gfx::probe`, the same listing as
-    `tn devices`; no device is created). If all of them are software rasterisers (WARP,
-    llvmpipe, lavapipe, SwiftShader), or there are none, the window is drawn in `software` mode.
-    Otherwise in `gpu` mode.
-  - If the `gpu` window cannot be opened, or a panic ends it before its first frame, the app
-    starts itself again in `software` mode and says why in the status bar.
+    `tn devices`; no device is created). The window is drawn in `gpu` mode only when a
+    hardware adapter on **Vulkan, Metal or DirectX 12** exists. Otherwise in `software` mode,
+    with the reason in the log: all adapters are software rasterisers (WARP, llvmpipe,
+    lavapipe, SwiftShader), there are none, or the only hardware path is OpenGL (`drawing mode:
+    software (only an OpenGL device can draw: ...)`).
+  - **No OpenGL for the window unless forced.** wgpu's OpenGL backend on an old driver hung in
+    the first frame and then panicked (the field case below). In automatic mode eframe's wgpu
+    instance is created without the OpenGL backend, and a window that only a software adapter
+    could draw is refused (the app then restarts in `software` mode, which does the same work
+    without a driver). `--renderer gpu` allows both; `WGPU_BACKEND=gl` with it selects OpenGL.
+    On Linux this means that a machine whose only hardware path is OpenGL (older Intel GPUs
+    without Vulkan, Nouveau without Vulkan) gets `software` mode; llvmpipe and lavapipe were
+    software already. Windows PCs whose graphics card has neither a DirectX 12 nor a Vulkan
+    driver (Intel before Haswell, for example) get `software` mode too.
+- **When the `gpu` window fails** (`rescue.rs`; only when its mode was chosen automatically):
+  - it cannot be opened, a panic ends it, or it hangs while starting (below): the app starts
+    itself again with `--renderer software`, which says why in the status bar for 40 s. The
+    failed process then ends at once (`TerminateProcess` on Windows, `_exit` elsewhere): no
+    destructors, no waiting for the new process. A panic of the UI thread does this from the
+    panic hook, before anything is unwound, so nothing is torn down on a device that no longer
+    responds. Failures before the start is confirmed (below) also make this build of the app
+    use `software` mode from then on; failures after it (a lost device during a session) only
+    restart, and a job that was running is stopped (its `.part` file stays).
+  - **The start-up watchdog**: from the moment the `gpu` window opens until its start is
+    confirmed, the window draws at least once a second, and a watchdog thread expects a new
+    frame at least every 10 s. If none comes (and no file dialog or message box is open; time
+    the machine spends asleep does not count), the window is taken as hung and the app restarts
+    in `software` mode as above. It is off when `gpu` mode is forced, and with
+    `TURBONACRITH_GUI_WATCHDOG=0`.
+  - Once a fatal failure has been logged (a panic of the UI thread) the process has 8 s to
+    unwind before the watchdog thread ends it; after the window has closed normally it has
+    10 s. A message box that waits for the user is not cut short.
+  - Panics elsewhere (in the app's own code after the start, or in `software` mode) end the app
+    with a message box, as before.
 - **The crash marker.** A crash inside a driver (an access violation) cannot be caught by the
   app. So at start the app writes `turbonacrith-gui.starting` in its settings folder, with the
   mode it tries. The file is removed when the window has been up for 10 s after its first
-  presented frame, or when the app ends normally. If the next start finds the file, that start
-  died early: the mode is remembered in `turbonacrith-gui.avoid` (for this build of the app),
-  the window is drawn in `software` mode, and the status bar says so for 40 s.
+  presented frame (the start is then "confirmed"), or when the app ends normally. If the next
+  start finds the file, that start died early: the mode is remembered in
+  `turbonacrith-gui.avoid` (for this build of the app), the window is drawn in `software` mode,
+  and the status bar says so for 40 s. A crash does not restart the app at once (the process
+  may be damaged); the next start does the rest.
 - **The log**: `turbonacrith-gui.log` in the settings folder (`%APPDATA%\turbonacrith\config` on
   Windows, `~/.config/turbonacrith` on Linux, `~/Library/Application Support/turbonacrith` on
   macOS, or `TURBONACRITH_CONFIG_DIR`).
@@ -285,9 +317,20 @@ was built so that this cannot happen silently, and so that such a PC gets a work
     drawing mode and why, the window created, the adapter and surface format, the first frame,
     the first frame presented, the start confirmed, and the end. Warnings and errors of eframe,
     egui-wgpu and wgpu are added.
-  - A panic is written with a backtrace. On Windows an unhandled exception (an access violation,
-    say) is written with its code, the module it happened in (for example `d3d10warp.dll+0x...`),
-    and a backtrace; then Windows ends the process as before.
+  - A failure of the window says how far it got: `the window failed (gpu mode; 1 frame begun,
+    none presented, start not yet confirmed): ...`.
+  - A panic is written with the stack as `module+offset` return addresses
+    (`turbonacrith-gui.exe+0x1a2b3c ...`). Release builds have no symbols; a build of the same
+    commit with symbols (same toolchain, `CARGO_PROFILE_RELEASE_STRIP=none`) turns the offsets
+    of `turbonacrith-gui` into function names: on Windows with WinDbg (`ln
+    turbonacrith_gui+0x1a2b3b`), or for a MinGW build `x86_64-w64-mingw32-addr2line -f -C -e
+    turbonacrith-gui.exe 0x<ImageBase + offset - 1>` (ImageBase from `objdump -p`, usually
+    0x140000000); on Linux `addr2line -f -C -e turbonacrith-gui 0x<offset - 1>`. That the
+    layout of a rebuilt binary matches the released one was not checked. Rust's own backtrace
+    with names is added in debug builds and with `RUST_BACKTRACE=1` (resolving names can take
+    seconds). On Windows an unhandled exception (an access violation, say) is written with its
+    code, the module it happened in (for example `d3d10warp.dll+0x...`) and the stack; then the
+    process ends at once with the exception's code.
   - Every line is written to the file at once. The log stops taking ordinary lines at 1 MiB.
   - `TURBONACRITH_GUI_LOG=debug` adds the libraries' debug messages.
 - **Message boxes.** When the window cannot be opened, or a panic ends the app, a native message
@@ -302,11 +345,20 @@ was built so that this cannot happen silently, and so that such a PC gets a work
   - it is still running after 20 to 40 s;
   - it ends with exit code 0 when asked: on Windows by a close request to its window
     (`WM_CLOSE`), elsewhere by the hidden option `--exit-after <seconds>`.
+  - **the restart** (`GUI_START_EXPECT=restart` / `-Expect restart`): the `gpu` window is
+    made to fail with the hidden switch `TURBONACRITH_GUI_TEST_GPU_FAIL` (with it the automatic
+    choice is `gpu` on any adapter, software ones included): `1` no adapter, `panic:<s>` a panic
+    at the first frame after `s` seconds, `hang:<s>` the UI thread stops there, `lost:<s>` the
+    window's wgpu device is destroyed there. The test checks that the first process logged the
+    failure, started the `software` one, and was gone within 5 s of the failure with exit code
+    0; that exactly one app process (on Linux: one app window, `xwininfo`) is left; and that it
+    draws, tells the user why and ends cleanly. `ci.yml` and `release.yml` run `panic:3` (as on
+    the PC with the old OpenGL driver: a first frame, then a panic) and `hang:3` on Windows,
+    Linux and macOS.
   - `gui-start.yml` also crashes the app on purpose at its first frame
     (`TURBONACRITH_GUI_TEST_CRASH=1`, a write to address 0) and checks the crash note, the exit
-    code 0xC0000005 and the next start in `software` mode with the notice. On macOS it makes the
-    `gpu` window fail before drawing (`TURBONACRITH_GUI_TEST_GPU_FAIL=1`) and checks the restart in
-    `software` mode.
+    code 0xC0000005 and the next start in `software` mode with the notice; and it runs the
+    restart with `1` (before drawing) and `lost:12` (after the start was confirmed).
 
 What was observed (GitHub runners, 2026-12-10):
 - Windows runner (only WARP, Windows build 10.0.26100, release-style build with the static DXC):
@@ -325,6 +377,39 @@ What was observed (GitHub runners, 2026-12-10):
 - Time to draw a frame in `software` mode, 1180x760, from the log [INDICATIVE]: 2 to 10 ms on the
   runners and on the development machine, up to 28 ms for an early frame on the Linux runner.
 - Not tried: a real PC without a graphics card, and a CPU without AVX2 or SSE4.1.
+
+The field case of 0.2.0-preview.1 (2026-12-10; the log of both starts was sent): a Windows 11 PC
+with an Intel HD Graphics 2500 (Ivy Bridge, a CPU with AVX but no AVX2) whose only graphics
+driver is an OpenGL 4.0 driver from 2013; DirectX 12 had only WARP.
+- What happened: the automatic choice was `gpu`, and the window was drawn through wgpu's
+  OpenGL backend on the Intel adapter (the only hardware adapter that could present). The
+  first frame began at 0.68 s and was never presented. At 3.07 s wgpu-core panicked in
+  `Surface::take_presentation` ("wait_indefinitely() should never timeout"): it waits for the
+  device before (re)configuring or dropping the surface, and the OpenGL backend caps that
+  "indefinite" wait at `i32::MAX` ns (about 2.1 s) and reports a failed wait as a timeout
+  (wgpu-hal 31, `gles/fence.rs`). So the GPU work of the first frame did not finish within
+  2.1 s (or the wait failed). The unwinding then took until 7.39 s (probably `glFinish` in the
+  queue's destructor; not verified), and the app started itself again in `software` mode,
+  which worked.
+- The white "(Not responding)" window that stayed next to the working one: the first process
+  waited for the new one (`Command::status`) instead of ending, and on Windows winit destroys a
+  window by a posted message that only a running event loop handles. The first window was
+  therefore never destroyed and never answered Windows again until the user closed the new
+  window. Now the first process ends right after starting the new one (and a panic restarts
+  before anything is unwound).
+- The cause is wgpu's OpenGL backend on that 2013 driver. It is avoided by not drawing the
+  window through OpenGL at all (the rule above): that PC now starts in `software` mode
+  directly. Not yet re-tested on that PC.
+- The log line said "before its first frame" although a first frame had begun (it had not
+  been presented); the stack was useless (`<unknown>` frames of a stripped build). Both are
+  fixed (see "The log").
+
+Tested here (Linux, Xvfb, Mesa lavapipe and llvmpipe; 2026-12-11), with the switch above: a
+panic at 3 s, a hang at 3 s (restart at 13 s), no adapter, and a device destroyed at 3 s and at
+12 s (after the start was confirmed: egui-wgpu then panics with "Failed to create staging
+buffer", which counts as a graphics failure): each time the first process was gone 0.03 to 0.16
+s after the failure it logged, one window was left, and the `software` window drew and ended
+normally. `--renderer gpu` with `WGPU_BACKEND=gl` drew through OpenGL (llvmpipe).
 
 Compute on a software adapter: the app's device list and automatic choice do not use a software
 adapter; the user can still pick one by hand. On the Windows runner the release build (static
@@ -377,7 +462,7 @@ What it would need:
 `scripts/gui-test.sh` needs no display: `egui_kittest` draws through the software Vulkan
 driver.
 
-- `--lib`: 80 unit tests. They cover address parsing (Unix and Windows forms, archive
+- `--lib`: 84 unit tests. They cover address parsing (Unix and Windows forms, archive
   insides), places and Up, listing (links, hidden, non-UTF-8), archive listing, natural
   order and sorting, selection, cursor, history, type-to-find (including 50,000 rows),
   destination names and plan outputs, device filtering, config, jobs, estimates, errors
@@ -407,9 +492,11 @@ driver.
   - a damaged file fails with a plain-words "damaged" error.
 - `--test screens`: renders the screenshots below.
 
-- `--lib` also covers the start logic: the choice of the drawing mode, the crash marker and the
-  modes to avoid, the frame bookkeeping (`start.rs`), the adapter choice (`gfx.rs`), the log
-  (rotation, filter, UTC time; `diag.rs`) and the drawn-frame check (`window.rs`).
+- `--lib` also covers the start logic: the choice of the drawing mode (including OpenGL-only
+  and software-only adapter sets), the crash marker and the modes to avoid, the frame
+  bookkeeping (`start.rs`), the adapter choice and the window's backends (`gfx.rs`), the test
+  switch and which panics count as graphics failures (`rescue.rs`), the log (rotation,
+  filter, UTC time; `diag.rs`) and the drawn-frame check (`window.rs`).
 - The start test of the real binary is `.github/scripts/gui-start.*` (see "Drawing the window").
 
 `scripts/xvfb-session.sh` runs the real binary on Xvfb :99, driven with xdotool.
@@ -441,6 +528,13 @@ driver.
 
 - The PC where the white window and the silent exit were seen: neither the cause there nor the
   `software` mode on it (see "Drawing the window").
+- The PC with the Intel HD Graphics 2500 and its OpenGL 4.0 driver (the field case of
+  0.2.0-preview.1): the new rule (`software` mode at once) and the immediate end of a failed
+  window are tested on Linux and in the CI start tests, not on that PC. wgpu's OpenGL backend
+  on Windows was not exercised here at all.
+- The start-up watchdog on a slow machine: a start whose first frame takes more than 10 s
+  (a very slow shader compilation, say) would be taken as hung and restarted in `software`
+  mode.
 - A real Windows machine (only Wine): the native dialogs, `explorer /select,`, the
   Recycle Bin through `trash`, hidden and system attributes on NTFS, long paths.
 - The trash on any desktop: the tests use `FakeShell` only, so that no real file is ever
