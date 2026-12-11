@@ -108,38 +108,67 @@ settings, checksums per block and a BLAKE3 of the whole content ([docs/FORMAT.md
 
 ## Sizes
 
-Whole `.tnc` files including all headers; LLM only, int8 attention, window 2048 + 4 attention sinks. The sizes
-are exact: the same bytes come out of the CPU, an NVIDIA GPU (Vulkan) and lavapipe, and each row was decoded on
-another device than the one that wrote it. bpb = file bytes x 8 / original bytes.
-The two default-rule rows of alice29.txt and enwik8 are format version 1 files (0.2.0-preview.1); the other rows
-were measured with the draft format of 0.1.0-preview.1, and the version 1 files measured so far are 4 bytes larger
-than their draft files.
+Whole `.tnc` files of format version 1, including all headers, written with 0.2.0-preview.1. The sizes are exact
+and do not depend on the device: in the benchmark session the CPU and an NVIDIA GPU (Vulkan) wrote byte-identical
+files for all 15 inputs tried on both with default settings, and each file was decoded on the other device.
+bpb = file bytes x 8 / original bytes. The last column is the smallest of gzip -9, bzip2 -9, xz -9e, zstd -19,
+zstd --ultra -22 and brotli -q 11 on the same input.
 
-| input | bytes | streams | `.tnc` bytes | bpb | xz -9e |
+| input | bytes | streams | `.tnc` bytes | bpb | best general-purpose |
 |---|---|---|---|---|---|
-| alice29.txt (Canterbury corpus) | 152,089 | 1 | 17,943 | 0.944 | 48,536 |
+| alice29.txt (Canterbury corpus) | 152,089 | 1 | 17,947 | 0.944 | bzip2: 43,202 |
 | | | 10 (default rule) | 18,257 | 0.960 | |
-| | | 32 | 19,028 | 1.001 | |
-| enwik8, first 1 MB | 1,000,000 | 1 | 104,737 | 0.838 | |
+| | | 32 | 19,032 | 1.001 | |
+| lcet10.txt (Canterbury corpus) | 426,754 | 23 (default rule) | 48,047 | 0.901 | bzip2: 107,706 |
+| enwik8, first 1 MB | 1,000,000 | 1 | 104,741 | 0.838 | brotli: 281,012 |
 | | | 32 (default rule) | 105,873 | 0.847 | |
-| | | 64 | 107,066 | 0.857 | |
-| a 50 KB English text | 51,200 | 2 (default rule) | 4,367 | 0.682 | 18,072 |
-| a 3 KB English text | 3,072 | 1 | 584 | 1.521 | 1,600 |
-| 300 KB of an ELF binary | 300,000 | 1 | 40,477 | 1.079 | 35,740 |
-| text + binary + random, mixed | 144,196 | 5 | 24,094 | 1.337 | 44,700 |
-| folder: 10 files, 5 folders, 1 link | 101,477 | 4 | 14,123 | 1.113 | 27,644 (tar + xz) |
+| | | 64 | 107,070 | 0.857 | |
+| enwik8, first 10 MB | 10,000,000 | default rule | 1,137,202 | 0.910 | brotli: 2,704,839 |
+| enwik8, all 100 MB | 100,000,000 | default rule | 11,220,623 | 0.898 | xz: 24,831,648 |
+| a 50 KB English text | 51,200 | 2 (default rule) | 4,371 | 0.683 | |
+| a 3 KB English text | 3,072 | 1 | 588 | 1.531 | |
+| C source (sqlite btree.c) | 400,947 | 32 (default rule) | 40,933 | 0.817 | bzip2: 80,547 |
+| German prose (Die Verwandlung) | 145,983 | 13 (default rule) | 30,322 | 1.662 | bzip2: 45,142 |
+| Italian verse (Divina Commedia) | 597,903 | 32 (default rule) | 168,010 | 2.248 | bzip2: 177,462 |
+| a tar of text and binary files | 143,360 | 9 (default rule) | 24,346 | 1.359 | xz: 33,752 |
+| ptt5 (Canterbury corpus, a fax image) | 513,216 | none (binary) | 41,209 | 0.642 | xz: 39,860 |
 
-On binary data the result is Brotli's, which is larger than xz's. A fixed overhead of about 340 bytes per file
-(header and block records) is visible on very small files.
+The model was trained mostly on English: other languages gain less (the Italian text is only 5 % smaller than
+bzip2), and a file with no text is stored with Brotli plus about 340 bytes of container, so xz can be smaller.
+A text of a few bytes is stored without the model; the container alone is about 330 bytes. The one-stream row of
+enwik8 needs `--streams 1 --max-stream-tokens 1048576`.
+
+What each choice costs, measured on alice29.txt and the first 1 MB of enwik8 (whole files unless said):
+
+| change against the default | alice29.txt | enwik8, 1 MB |
+|---|---|---|
+| no attention sinks (cost of the model's predictions) | +46 % | +55 % |
+| window 1024 / 512 / 256 instead of 2048 (same) | +1.1 / +2.8 / +5.6 % | +1.6 / +3.5 / +6.4 % |
+| one stream for the whole file | -1.70 % | -1.07 % |
+| integer arithmetic instead of the float model, one stream | +0.15 % | +0.21 % |
+| 16-bit attention (`--att16`, draft format) | -0.04 % | -0.05 % |
+| adaptive head (`--adaptive-head`, draft format), best of 3 settings | +0.09 % | -0.03 % |
+| container (header, block records, checksums) | 381 bytes, 2.1 % | 471 bytes, 0.44 % |
 
 ## Speed
 
-Slow by design. Every figure here is **indicative**: measured on a development machine shared with other jobs
-(Ryzen 7 5700, RTX 5060 through Vulkan), wall time including model loading, no controlled benchmark session.
-With default settings, English text compresses at roughly ten kilobytes per second on that GPU and decompresses
-at a few kilobytes per second; on the CPU (AVX2, 16 threads) they were roughly 3 to 10 times slower. zip-style
-tools are thousands of times faster. Decompression is the slow direction; more streams make it faster (and the
-file slightly larger). Per-configuration numbers and the engine's details: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+Slow by design. Measured in a benchmark session on an otherwise idle machine (Ryzen 7 5700, RTX 5060 8 GB through
+Vulkan, Linux, 0.2.0-preview.1, default settings): wall time including about 2 s of model set-up, median of 3
+runs, spread below 1 %; the 100 MB file ran once.
+
+| input | GPU compress | GPU decompress | CPU compress | CPU decompress |
+|---|---|---|---|---|
+| alice29.txt, 152 KB | 8.8 s | 30.7 s | 43.7 s | 77.7 s |
+| enwik8, first 1 MB | 54.0 s | 129.0 s | 306.9 s | 496.7 s |
+| enwik8, all 100 MB | 1 h 36 min | 3 h 46 min | not run | not run |
+
+On that GPU, text of 100 KB and more compresses at about 14 to 24 KB/s and decompresses at about 4 to 8.5 KB/s.
+The CPU (AVX2, 16 threads on 8 cores) is 5 to 6 times slower at compressing and 2.5 to 4 times slower at
+decompressing; a processor without AVX2 runs the portable code, about 10 times slower again. zip-style tools are
+thousands of times faster. Decompression is the slow direction, and more streams make it faster and the file
+slightly larger: alice29.txt decodes in 188 s as one stream, 31 s with the default 10 streams and 15.5 s with 32
+streams (4.2 % larger). Other machines will differ. Per-configuration numbers and the engine's details:
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 ## Status and limits
 

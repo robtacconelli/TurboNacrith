@@ -39,7 +39,7 @@ tn --version                                  # release, commit, and the file fo
   on English text. `--streams 1` gives the smallest file and the slowest decompression.
 - `--block-size` (default 4M, at most 64M, the largest block of format version 1): blocks are independent, memory is
   bounded by the block.
-- `--att16`: the int16 attention variant (about 0.07 % smaller on alice29, slower, twice the KV memory). Not in
+- `--att16`: the int16 attention variant (0.04 % smaller on alice29 with default settings, 0.07 % as one stream; slower, twice the KV memory). Not in
   format version 1: the output is a draft file (format version 0, no compatibility promise), and compress prints
   one warning line saying so.
 - `--adaptive-head[=K]`: optional per-stream logit bias learned online (NUMERICS.md appendix A). Off by default.
