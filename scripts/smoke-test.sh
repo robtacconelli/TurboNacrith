@@ -16,10 +16,11 @@ mkdir -p "$WORK"
 
 # tests/golden/v1/streams.orig (2,600 B) compressed with default settings: 701 B, format
 # version 1, made on Linux (CPU AVX2, NVIDIA Vulkan and lavapipe give the same bytes). It
-# depends on the creator string "tn 0.2.0-preview.1" in the header, so it also catches a
-# changed package version. (Release 0.1.0-preview.1 wrote 697 B, draft format 0.)
+# depends on the creator string "tn 0.2.0-preview.2" in the header, so it also catches a
+# changed package version. (0.2.0-preview.1 wrote 701 B with SHA-256 12ff090d...; release
+# 0.1.0-preview.1 wrote 697 B, draft format 0.)
 SAMPLE=$ROOT/tests/golden/v1/streams.orig
-WANT=12ff090df9ce233da3dd3425b7fc5463223969457776c64fdfbe52fe29381f84
+WANT=8e4b7b253adfeb90e1b5c338cb9b5927724b651d5596a663cc6be09f43513b29
 
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi

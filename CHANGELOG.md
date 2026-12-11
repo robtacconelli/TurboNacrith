@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.2.0-preview.2 (2026-12)
+
+A fix of the desktop app's start. The `.tnc` format (version 1) and the numerics (`numerics-1`) are unchanged:
+files are the same as those of 0.2.0-preview.1 except for the creator string in the header (`tn 0.2.0-preview.2`).
+
+### Desktop app
+
+- A Windows 11 PC with an Intel HD Graphics 2500, whose only graphics driver is an OpenGL 4.0 driver from 2013,
+  could not start 0.2.0-preview.1 cleanly: the window was drawn through OpenGL, its first frame never appeared,
+  and after 3 s wgpu stopped with an internal error ("wait_indefinitely() should never timeout"). The app then
+  started again in software mode and worked, but the first window stayed on the screen, white and "Not
+  responding", until the app was closed.
+- The window is no longer drawn through OpenGL unless `--renderer gpu` is given: the `gpu` drawing mode needs a
+  graphics card with a Vulkan, Metal or DirectX 12 driver. Otherwise the processor draws the window (`software`
+  mode), which is what that PC now gets at once. On Linux this also applies to older graphics cards that have
+  only OpenGL.
+- When the `gpu` window fails (it cannot be opened, the graphics stack panics, or the device is lost), the app
+  starts again in software mode and the failed process ends at once, so no dead window is left behind. A window
+  that stops drawing while it starts (10 s without a frame) is treated the same way. A hard crash (Windows) ends
+  the process at once after it is logged.
+- The log says how far a failed window got (frames begun, first frame presented or not, start confirmed or not)
+  and writes stacks as module+offset, which can be turned into function names with a build that has symbols.
+- The start test of every CI run and of every release package now also makes the `gpu` window fail on purpose
+  (a panic after the first frame, and a hang) and checks the restart: the first process is gone within 5 s and
+  one window is left.
+
+### Other
+
+- The reference sample of the smoke test (`tests/golden/v1/streams.orig`, default settings) is 701 bytes as
+  before, with a new SHA-256 because of the creator string: `8e4b7b25...43513b29` (the same bytes on the CPU, an
+  NVIDIA card and lavapipe on Linux).
+
 ## 0.2.0-preview.1 (2026-12)
 
 The `.tnc` file format is frozen as **format version 1**. Files of format version 1 stay readable by every later
