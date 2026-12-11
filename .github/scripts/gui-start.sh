@@ -28,7 +28,7 @@ LOG=$D/config/turbonacrith-gui.log
 PREV=$D/config/turbonacrith-gui.previous.log
 now() { python3 -c 'import time; print(f"{time.time():.2f}")' 2>/dev/null || date +%s; }
 # awk does the arithmetic (no bc on every runner)
-calc() { awk "BEGIN { print $1 }"; }
+calc() { awk "BEGIN { print ($1) }"; }   # parentheses: without them BSD awk reads "<" as a redirection
 shot() {
   if [ "$(uname)" = Darwin ]; then
     screencapture -x "$1" 2>/dev/null || true
