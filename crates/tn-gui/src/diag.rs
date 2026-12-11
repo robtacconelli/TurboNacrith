@@ -209,17 +209,19 @@ pub fn install_panic_hook() {
 }
 
 /// The stack of the current thread for the log. A release build has no symbols, so the frames
-/// are given as `module+offset` (return addresses relative to the module's load address; a
-/// build of the same commit with symbols turns them into function names, e.g. with
-/// `addr2line -e turbonacrith-gui 0x1234` or WinDbg's `ln turbonacrith_gui+0x1234`). When the
-/// build has symbols, Rust's own backtrace with function names follows.
+/// are given as `module+offset`: return addresses relative to the module's load address. A
+/// build of the same commit with symbols turns them into function names (docs/GUI.md, "The
+/// log"). In a debug build, or with `RUST_BACKTRACE` set, Rust's own backtrace follows when it
+/// has names (resolving them can take seconds, which a restart should not wait for).
 pub fn backtrace_text() -> String {
     let frames = stack_frames(48);
     let mut s = if frames.is_empty() { "stack: (not available)".to_string() } else { format!("stack (module+offset, innermost first): {}", frames.join(" ")) };
-    let bt = std::backtrace::Backtrace::force_capture().to_string();
-    // the names are of use only when this crate's own functions were found
-    if bt.contains("tn_gui::") || bt.contains("turbonacrith_gui::") {
-        s += &format!("\nbacktrace:\n{bt}");
+    if cfg!(debug_assertions) || std::env::var_os("RUST_BACKTRACE").is_some_and(|v| v != "0") {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        // the names are of use only when this crate's own functions were found
+        if bt.contains("tn_gui::") || bt.contains("turbonacrith_gui::") {
+            s += &format!("\nbacktrace:\n{bt}");
+        }
     }
     s
 }
