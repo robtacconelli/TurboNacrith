@@ -54,6 +54,13 @@ jobs:
           $cfg = "$out\crash-config"
           & $s -Exe $exe -Name crash -AppArgs '--demo --renderer gpu' -Env 'TURBONACRITH_GUI_TEST_CRASH=1' -Config $cfg -Seconds 20 -Expect crash -Out $out; $fail += $LASTEXITCODE
           & $s -Exe $exe -Name after-crash -AppArgs '--demo' -Config $cfg -Seconds 20 -Out $out -MustLog 'the previous start \(mode Some\("gpu"\)', 'told the user: ', 'drawing mode: software'; $fail += $LASTEXITCODE
+          # the gpu window fails (on purpose) before drawing, after its first frame, by hanging, and
+          # after its start was confirmed (device lost): each time the app starts again in software
+          # mode, the first process is gone within 5 s and one window is left
+          & $s -Exe $exe -Name gpu-fails-early -AppArgs '--demo' -Env 'TURBONACRITH_GUI_TEST_GPU_FAIL=1' -Expect restart -MustLogFirst 'no frame begun' -Seconds 20 -Out $out; $fail += $LASTEXITCODE
+          & $s -Exe $exe -Name gpu-fails-later -AppArgs '--demo' -Env 'TURBONACRITH_GUI_TEST_GPU_FAIL=panic:3' -Expect restart -MustLogFirst 'first presented at', 'a panic on purpose' -Seconds 20 -Out $out; $fail += $LASTEXITCODE
+          & $s -Exe $exe -Name gpu-hangs -AppArgs '--demo' -Env 'TURBONACRITH_GUI_TEST_GPU_FAIL=hang:3' -Expect restart -MustLogFirst 'taken as hung' -Seconds 20 -Out $out; $fail += $LASTEXITCODE
+          & $s -Exe $exe -Name gpu-lost -AppArgs '--demo' -Env 'TURBONACRITH_GUI_TEST_GPU_FAIL=lost:12' -Expect restart -MustLogFirst 'start confirmed\)' -Seconds 30 -Out $out; $fail += $LASTEXITCODE
           exit $fail
       - name: Summary
         if: always()
@@ -98,12 +105,14 @@ jobs:
           "${X[@]}" $S "$APP" demo-auto "$OUT" 20 --demo || fail=1
           "${X[@]}" $S "$APP" demo-gpu "$OUT" 20 --demo --renderer gpu || fail=1
           "${X[@]}" $S "$APP" demo-software "$OUT" 20 --demo --renderer software || fail=1
-          # the gpu window fails before drawing (on purpose): the app starts again in software mode
-          if [ "$RUNNER_OS" = macOS ]; then
-            TURBONACRITH_GUI_TEST_GPU_FAIL=1 $S "$APP" gpu-fails "$OUT" 20 --demo || fail=1
-            grep -q "told the user: The graphics card could not draw the window" "$OUT/gpu-fails/config/turbonacrith-gui.log" || { echo "FAIL gpu-fails: no notice"; fail=1; }
-            grep -q "starting again in software mode" "$OUT/gpu-fails/config/turbonacrith-gui.previous.log" || { echo "FAIL gpu-fails: no restart"; fail=1; }
-          fi
+          # the gpu window fails (on purpose) before drawing, after its first frame, by hanging, and
+          # after its start was confirmed (device lost): each time the app starts again in software
+          # mode, the first process is gone within 5 s and one process (one window) is left
+          export GUI_START_EXPECT=restart
+          GUI_START_FIRST_LOG='no frame begun' TURBONACRITH_GUI_TEST_GPU_FAIL=1 "${X[@]}" $S "$APP" gpu-fails-early "$OUT" 20 --demo || fail=1
+          GUI_START_FIRST_LOG='first presented at .*: a panic: simulated graphics failure' TURBONACRITH_GUI_TEST_GPU_FAIL=panic:3 "${X[@]}" $S "$APP" gpu-fails-later "$OUT" 20 --demo || fail=1
+          GUI_START_FIRST_LOG='taken as hung' TURBONACRITH_GUI_TEST_GPU_FAIL=hang:3 "${X[@]}" $S "$APP" gpu-hangs "$OUT" 20 --demo || fail=1
+          GUI_START_FIRST_LOG='start confirmed\)' TURBONACRITH_GUI_TEST_GPU_FAIL=lost:12 "${X[@]}" $S "$APP" gpu-lost "$OUT" 20 --demo || fail=1
           exit $fail
       - name: Summary
         if: always()

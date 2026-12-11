@@ -82,9 +82,9 @@ jobs:
 
       # The desktop app starts, draws its window (a read-back of a presented frame), stays up and
       # ends with exit code 0 when its window is closed (.github/scripts/gui-start.*; docs/GUI.md).
-      - name: "Desktop app start: Linux packages (Xvfb, xkbcommon)"
+      - name: "Desktop app start: Linux packages (Xvfb, xkbcommon, software Vulkan)"
         if: runner.os == 'Linux'
-        run: sudo apt-get install -y -q xvfb libxkbcommon-x11-0
+        run: sudo apt-get install -y -q xvfb libxkbcommon-x11-0 mesa-vulkan-drivers libvulkan1
 
       - name: "Desktop app start (Windows: closed with WM_CLOSE)"
         if: runner.os == 'Windows'
@@ -94,6 +94,11 @@ jobs:
           $s = "$PWD/.github/scripts/gui-start.ps1"; $exe = "$PWD\target\release\turbonacrith-gui.exe"; $out = "$env:PROBE/gui-start"
           & $s -Exe $exe -Name demo -AppArgs '--demo' -Seconds 30 -Out $out; $f = $LASTEXITCODE
           & $s -Exe $exe -Name normal -Seconds 30 -Out $out; $f += $LASTEXITCODE
+          # the gpu window fails after its first frame (a panic, as with an old OpenGL driver) and
+          # hangs while starting: the app starts again in software mode, the first process is gone
+          # within 5 s of the failure and one window is left
+          & $s -Exe $exe -Name gpu-fails-later -AppArgs '--demo' -Env 'TURBONACRITH_GUI_TEST_GPU_FAIL=panic:3' -Expect restart -MustLogFirst 'first presented at', 'a panic on purpose' -Seconds 30 -Out $out; $f += $LASTEXITCODE
+          & $s -Exe $exe -Name gpu-hangs -AppArgs '--demo' -Env 'TURBONACRITH_GUI_TEST_GPU_FAIL=hang:3' -Expect restart -MustLogFirst 'taken as hung' -Seconds 30 -Out $out; $f += $LASTEXITCODE
           exit $f
 
       - name: "Desktop app start (Linux on Xvfb, macOS)"
@@ -103,6 +108,11 @@ jobs:
           X=(); [ "$RUNNER_OS" = Linux ] && X=(xvfb-run -a -s "-screen 0 1280x800x24")
           "${X[@]}" .github/scripts/gui-start.sh "$PWD/target/release/turbonacrith-gui" demo "$PROBE/gui-start" 20 --demo
           "${X[@]}" .github/scripts/gui-start.sh "$PWD/target/release/turbonacrith-gui" normal "$PROBE/gui-start" 20
+          # the gpu window fails after its first frame (a panic, as with an old OpenGL driver) and
+          # hangs while starting: the app starts again in software mode, the first process is gone
+          # within 5 s of the failure and one process (one window) is left
+          GUI_START_EXPECT=restart GUI_START_FIRST_LOG='first presented at .*: a panic: simulated graphics failure' TURBONACRITH_GUI_TEST_GPU_FAIL=panic:3 "${X[@]}" .github/scripts/gui-start.sh "$PWD/target/release/turbonacrith-gui" gpu-fails-later "$PROBE/gui-start" 20 --demo
+          GUI_START_EXPECT=restart GUI_START_FIRST_LOG='taken as hung' TURBONACRITH_GUI_TEST_GPU_FAIL=hang:3 "${X[@]}" .github/scripts/gui-start.sh "$PWD/target/release/turbonacrith-gui" gpu-hangs "$PROBE/gui-start" 20 --demo
 
       - name: Tests without the model
         run: scripts/ci-tests.sh
