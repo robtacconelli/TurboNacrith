@@ -9,7 +9,7 @@ xz). It runs on any GPU (through Vulkan, Metal or DirectX 12) or on the CPU, and
 machine decodes on any other. It is slow by design (kilobytes per second) and is meant for text you want to
 keep small, not for everyday zipping.
 
-> **Preview (0.2.0-preview.1).** Files are written in **format version 1, which is frozen: every later
+> **Preview (0.2.0-preview.2).** Files are written in **format version 1, which is frozen: every later
 > release will open them.** Draft files made with the first preview (0.1.0-preview.1, format version 0) still
 > open in this release, without that promise. `tn info` says which one a file is. The program itself is a
 > preview: keep your originals.
