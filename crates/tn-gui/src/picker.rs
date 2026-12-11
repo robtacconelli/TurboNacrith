@@ -11,11 +11,14 @@ pub trait Picker {
 /// The system's own dialogs (via `rfd`: GTK/portal on Linux, Cocoa on macOS, Win32 on Windows).
 pub struct NativePicker;
 
+/// While a dialog is open the UI thread waits in it: the start-up watchdog (`rescue.rs`) knows.
 impl Picker for NativePicker {
     fn pick_files(&mut self) -> Vec<PathBuf> {
+        let _open = crate::rescue::DialogOpen::new();
         rfd::FileDialog::new().set_title("Add files").pick_files().unwrap_or_default()
     }
     fn pick_folder(&mut self, title: &str) -> Option<PathBuf> {
+        let _open = crate::rescue::DialogOpen::new();
         rfd::FileDialog::new().set_title(title).pick_folder()
     }
 }

@@ -9,8 +9,9 @@
 //! Hidden test option: `--exit-after <seconds>` closes the window after that long.
 //!
 //! The start sequence: open the log, choose the drawing mode (forced, crash marker, adapter
-//! check), write the crash marker, open the window. If the `gpu` window fails or panics before
-//! its first frame, the app starts itself again in `software` mode and says why.
+//! check), write the crash marker, open the window. If the `gpu` window fails, panics or hangs
+//! before its start is confirmed (or fails in the graphics stack later), the app starts itself
+//! again in `software` mode, says why, and the failed process ends at once (`rescue.rs`).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -23,6 +24,7 @@ use tn_gui::backend::CodecBackend;
 use tn_gui::config::ConfigStore;
 use tn_gui::diag;
 use tn_gui::picker::NativePicker;
+use tn_gui::rescue::{self, TestFail};
 use tn_gui::start::{self, FrameWatch, Mode};
 use tn_gui::ui::Gui;
 use tn_gui::window::Window;
@@ -116,14 +118,15 @@ fn viewport() -> egui::ViewportBuilder {
 
 /// Open the window in `mode` and run until it closes. `Err`: it could not be opened or ended
 /// by a panic (the text says which).
-fn run(mode: Mode, args: &Args, dir: Option<PathBuf>, notice: Option<String>, started: Instant) -> Result<(), String> {
+fn run(mode: Mode, forced: bool, args: &Args, dir: Option<PathBuf>, notice: Option<String>, started: Instant) -> Result<(), String> {
     let (demo, path, exit_after) = (args.demo, args.path.clone(), args.exit_after);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || -> Result<(), String> {
         let watch = FrameWatch::new(dir, mode, exit_after);
         match mode {
             Mode::Gpu => {
-                let options = eframe::NativeOptions { viewport: viewport(), wgpu_options: tn_gui::gfx::wgpu_options(), ..Default::default() };
+                let options = eframe::NativeOptions { viewport: viewport(), wgpu_options: tn_gui::gfx::wgpu_options(forced), ..Default::default() };
                 diag::line("window: opening (gpu mode: eframe with wgpu)");
+                rescue::arm_start_watchdog();
                 eframe::run_native(
                     tn_gui::APP_NAME,
                     options,
@@ -150,9 +153,10 @@ fn run(mode: Mode, args: &Args, dir: Option<PathBuf>, notice: Option<String>, st
             }
         }
     }));
+    rescue::disarm_start_watchdog();
     match result {
         Ok(r) => r,
-        Err(payload) => Err(format!("internal error: {}", diag::last_panic().unwrap_or_else(|| diag::panic_text(&*payload)))),
+        Err(payload) => Err(format!("panic: {}", diag::last_panic().unwrap_or_else(|| diag::panic_text(&*payload)))),
     }
 }
 
@@ -198,7 +202,12 @@ fn main() {
     let avoid = dir.as_deref().map(|d| start::read_avoid(d, build)).unwrap_or_default();
     let mut choice = start::choose(forced, &avoid, failed.as_ref());
     if choice.mode == Mode::Gpu && forced.is_none() {
-        choice = start::with_adapters(choice, false, &tn_gui::gfx::probe());
+        let adapters = tn_gui::gfx::probe();
+        match TestFail::from_env() {
+            // tests of the restart: gpu whatever the adapters are
+            Some(t) => choice.reason = format!("{} ({}={t:?}: the adapter check is ignored)", choice.reason, rescue::TEST_FAIL_ENV),
+            None => choice = start::with_adapters(choice, false, &adapters),
+        }
     }
     diag::line(&format!("drawing mode: {} ({})", choice.mode.name(), choice.reason));
     let notice = std::env::var(start::NOTICE_ENV).ok().filter(|n| !n.is_empty()).or(choice.notice.clone());
@@ -208,34 +217,34 @@ fn main() {
         }
     }
 
-    match run(choice.mode, &args, dir.clone(), notice, started) {
+    rescue::init(rescue::Plan { mode: choice.mode, forced: forced.is_some(), dir: dir.clone(), build: build.to_string(), passthrough: args.passthrough.clone() }, started);
+
+    match run(choice.mode, forced.is_some(), &args, dir.clone(), notice, started) {
         Ok(()) => diag::line("ended normally"),
         Err(e) => {
-            let presented = start::PRESENTED.load(std::sync::atomic::Ordering::SeqCst);
-            diag::line_always(&format!("the window failed ({} mode, {}): {e}", choice.mode.name(), if presented { "after drawing" } else { "before its first frame" }));
+            // a panic of the graphics stack has already been handled by the panic hook (restart
+            // or not); here: eframe's errors (no adapter, no surface) and the other panics
+            if rescue::restart_wanted(rescue::is_confirmed() && e.starts_with("panic: ") && rescue::graphics_panic(&e)) {
+                // the same start once more, drawn by the CPU, in a new process (an event loop
+                // cannot be created twice in one); this process ends there
+                let err = rescue::restart_in_software(&e, &e);
+                diag::line_always(&format!("could not start again: {err}"));
+            } else {
+                diag::line_always(&format!("the window failed ({} mode; {}): {e}", choice.mode.name(), rescue::progress()));
+            }
             if let Some(d) = dir.as_deref() {
                 start::clear_marker(d);
             }
-            if choice.mode == Mode::Gpu && !presented && forced.is_none() {
-                // the same start once more, drawn by the CPU, in a new process (an event loop
-                // cannot be created twice in one)
-                if let Some(d) = dir.as_deref() {
-                    start::add_avoid(d, build, Mode::Gpu);
-                }
-                let text = format!("The graphics card could not draw the window ({e}). The processor draws it instead.");
-                diag::line("starting again in software mode");
-                let status = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(&args.passthrough).args(["--renderer", "software"]).env(start::NOTICE_ENV, &text).status());
-                match status {
-                    Ok(s) => std::process::exit(s.code().unwrap_or(1)),
-                    Err(err) => diag::line_always(&format!("could not start again: {err}")),
-                }
-            }
-            if presented {
+            // the message waits for the user; nothing else may keep the process
+            rescue::cancel_deadline();
+            let code = if rescue::presented() {
                 diag::message_box("TurboNacrith stopped", &format!("TurboNacrith stopped because of an error:\n{e}{where_log}"));
-                std::process::exit(101);
-            }
-            diag::message_box("TurboNacrith could not start", &format!("The window could not be opened ({} mode): {e}{where_log}", choice.mode.name()));
-            std::process::exit(1);
+                101
+            } else {
+                diag::message_box("TurboNacrith could not start", &format!("The window could not be opened ({} mode): {e}{where_log}", choice.mode.name()));
+                1
+            };
+            rescue::hard_exit(code);
         }
     }
 }

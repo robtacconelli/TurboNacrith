@@ -7,8 +7,9 @@
 //!   free of any UI type and tested without a window;
 //! - [`app`]: the application state and what every button does;
 //! - [`ui`]: drawing with egui (the only module that needs a renderer);
-//! - [`window`], [`gfx`], [`start`], [`diag`]: the window in its two drawing modes (wgpu or
-//!   the CPU), the choice between them, the crash marker, the log and the panic hook.
+//! - [`window`], [`gfx`], [`start`], [`diag`], [`rescue`]: the window in its two drawing modes
+//!   (wgpu or the CPU), the choice between them, the crash marker, the log, the panic hook, and
+//!   the restart in `software` mode when the `gpu` window fails or hangs.
 
 pub mod app;
 pub mod backend;
@@ -25,6 +26,7 @@ pub mod gfx;
 pub mod jobs;
 pub mod location;
 pub mod picker;
+pub mod rescue;
 pub mod shell;
 pub mod start;
 pub mod testutil;

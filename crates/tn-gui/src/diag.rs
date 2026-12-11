@@ -9,7 +9,8 @@
 //! - The panic hook writes the panic and a backtrace to the log and keeps the text for the
 //!   message box that `main` shows.
 //! - On Windows an unhandled exception (an access violation inside a driver, say) is written to
-//!   the log with the module it happened in; then Windows ends the process as usual.
+//!   the log with the module it happened in; then the process ends at once with the exception's
+//!   code.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -178,23 +179,118 @@ pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// Write every panic, with a backtrace, to the log (and to stderr as before).
+/// Write every panic, with a backtrace, to the log (and to stderr as before). A panic of the UI
+/// thread (`main`) is fatal: [`crate::rescue::after_ui_panic`] may start the app again in
+/// `software` mode and end this process at once; otherwise the process has
+/// [`crate::rescue::TEARDOWN_SECS`] to unwind and show its message.
 pub fn install_panic_hook() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("unnamed").to_string();
+        let ui = name == "main";
+        if ui {
+            // whatever happens below (a hang in a driver, a second panic), the process ends
+            crate::rescue::end_within(crate::rescue::TEARDOWN_SECS, 101);
+        }
         let msg = panic_text(info.payload());
         let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
-        let bt = std::backtrace::Backtrace::force_capture();
-        line_always(&format!("PANIC in thread '{name}' at {at}: {msg}\nbacktrace:\n{bt}"));
-        if name == "main" {
+        line_always(&format!("PANIC in thread '{name}' at {at}: {msg}\n{}", backtrace_text()));
+        if ui {
             if let Ok(mut p) = LAST_PANIC.lock() {
                 *p = Some(format!("{msg} ({at})"));
             }
         }
         default(info);
+        if ui {
+            crate::rescue::after_ui_panic(&msg, &at);
+        }
     }));
+}
+
+/// The stack of the current thread for the log. A release build has no symbols, so the frames
+/// are given as `module+offset` (return addresses relative to the module's load address; a
+/// build of the same commit with symbols turns them into function names, e.g. with
+/// `addr2line -e turbonacrith-gui 0x1234` or WinDbg's `ln turbonacrith_gui+0x1234`). When the
+/// build has symbols, Rust's own backtrace with function names follows.
+pub fn backtrace_text() -> String {
+    let frames = stack_frames(48);
+    let mut s = if frames.is_empty() { "stack: (not available)".to_string() } else { format!("stack (module+offset, innermost first): {}", frames.join(" ")) };
+    let bt = std::backtrace::Backtrace::force_capture().to_string();
+    // the names are of use only when this crate's own functions were found
+    if bt.contains("tn_gui::") || bt.contains("turbonacrith_gui::") {
+        s += &format!("\nbacktrace:\n{bt}");
+    }
+    s
+}
+
+/// Up to `max` return addresses of the current thread as `module+0xoffset`.
+#[cfg(windows)]
+fn stack_frames(max: usize) -> Vec<String> {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut buf = vec![std::ptr::null_mut(); max.min(62)];
+    let n = unsafe { RtlCaptureStackBackTrace(0, buf.len() as u32, buf.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    compact(buf[..n.min(buf.len())].iter().map(|&a| module_of(a as usize)).collect())
+}
+
+#[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn stack_frames(max: usize) -> Vec<String> {
+    use std::ffi::{c_int, c_void};
+    extern "C" {
+        fn _Unwind_Backtrace(trace: extern "C" fn(*mut c_void, *mut c_void) -> c_int, data: *mut c_void) -> c_int;
+        fn _Unwind_GetIP(ctx: *mut c_void) -> usize;
+    }
+    struct Acc {
+        ips: Vec<usize>,
+        max: usize,
+    }
+    extern "C" fn each(ctx: *mut c_void, data: *mut c_void) -> c_int {
+        // SAFETY: `data` is the `Acc` passed below; `ctx` comes from the unwinder
+        let acc = unsafe { &mut *(data as *mut Acc) };
+        let ip = unsafe { _Unwind_GetIP(ctx) };
+        if ip != 0 {
+            acc.ips.push(ip);
+        }
+        // _URC_NO_REASON goes on, _URC_END_OF_STACK stops
+        if acc.ips.len() >= acc.max {
+            5
+        } else {
+            0
+        }
+    }
+    let mut acc = Acc { ips: Vec::with_capacity(max), max };
+    unsafe { _Unwind_Backtrace(each, &mut acc as *mut Acc as *mut c_void) };
+    compact(acc.ips.iter().map(|&ip| unix_module_of(ip)).collect())
+}
+
+#[cfg(not(any(windows, all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))))]
+fn stack_frames(_max: usize) -> Vec<String> {
+    Vec::new()
+}
+
+/// `name+0x1234` for a code address (`dladdr`).
+#[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn unix_module_of(addr: usize) -> String {
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::dladdr(addr as *const libc::c_void, &mut info) };
+    if ok == 0 || info.dli_fname.is_null() {
+        return format!("?+0x{addr:x}");
+    }
+    let full = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }.to_string_lossy().to_string();
+    let name = full.rsplit('/').next().unwrap_or(&full).to_string();
+    format!("{name}+0x{:x}", addr.wrapping_sub(info.dli_fbase as usize))
+}
+
+/// Exact repeats in a row are folded (`a+0x10 (x3)`), so deep recursion does not fill the log.
+fn compact(frames: Vec<String>) -> Vec<String> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for f in frames {
+        match out.last_mut() {
+            Some((last, n)) if *last == f => *n += 1,
+            _ => out.push((f, 1)),
+        }
+    }
+    out.into_iter().map(|(f, n)| if n > 1 { format!("{f} (x{n})") } else { f }).collect()
 }
 
 /// The last panic of the main thread (for the message box).
@@ -212,6 +308,7 @@ pub fn message_box(title: &str, text: &str) {
         line("(message box suppressed by TURBONACRITH_GUI_NO_DIALOGS)");
         return;
     }
+    let _open = crate::rescue::DialogOpen::new();
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND};
@@ -229,8 +326,8 @@ pub fn message_box(title: &str, text: &str) {
 
 // ---- hard crashes (Windows) -----------------------------------------------------------------
 
-/// Write unhandled exceptions (access violations and the like) to the log before Windows ends
-/// the process. Nothing else is done: the process still ends with the exception's code.
+/// Write unhandled exceptions (access violations and the like) to the log, then end the process
+/// at once (`TerminateProcess`) with the exception's code.
 #[cfg(windows)]
 pub fn install_crash_note() {
     use windows_sys::Win32::System::Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_POINTERS};
@@ -260,8 +357,13 @@ pub fn install_crash_note() {
             _ => String::new(),
         };
         line_always(&format!("CRASH: exception 0x{code:08X}{what} at 0x{addr:x} in {module}, thread '{thread}'; the process ends now"));
-        let bt = std::backtrace::Backtrace::force_capture();
-        line_always(&format!("crash backtrace:\n{bt}"));
+        line_always(&format!("crash {}", backtrace_text()));
+        // end at once with the exception's code: handing the exception on to Windows (error
+        // reporting) can keep the dead window on the screen for a long time
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            TerminateProcess(GetCurrentProcess(), code);
+        }
         EXCEPTION_CONTINUE_SEARCH
     }
 

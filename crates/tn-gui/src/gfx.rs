@@ -1,16 +1,20 @@
 //! The wgpu side of the window: the adapter check before the window opens ([`probe`]) and
 //! eframe's wgpu settings ([`wgpu_options`]), with every step written to the log (adapters
 //! found, adapter chosen, device requested, surface problems).
+//!
+//! The rule (see `start.rs`): the window is drawn through Vulkan, Metal or DirectX 12 on a
+//! hardware adapter. OpenGL and software adapters draw it only when `gpu` mode is forced. The
+//! check before the window and eframe's own choice apply the same rule: in automatic mode
+//! eframe's wgpu instance does not even load the OpenGL backend.
 
 use crate::diag;
+use crate::rescue::{self, TestFail};
 use crate::start::Adapters;
 use eframe::egui_wgpu::{wgpu, SurfaceErrorAction, WgpuConfiguration, WgpuSetup};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-/// `TURBONACRITH_GUI_TEST_GPU_FAIL=1` (tests only): the `gpu` window finds no adapter, to test
-/// the restart in `software` mode.
-pub const TEST_FAIL_ENV: &str = "TURBONACRITH_GUI_TEST_GPU_FAIL";
+pub use crate::rescue::TEST_FAIL_ENV;
 
 /// One line about an adapter.
 pub fn describe(i: &wgpu::AdapterInfo) -> String {
@@ -39,33 +43,50 @@ pub fn pick(infos: &[wgpu::AdapterInfo]) -> Option<usize> {
     (0..infos.len()).min_by_key(|&k| (is_software(&infos[k]), rank(&infos[k]), backend_rank(infos[k].backend)))
 }
 
-/// The backends eframe's wgpu uses (`WGPU_BACKEND` overrides, as in eframe).
-fn backends() -> wgpu::Backends {
+/// Whether the window may be drawn through this backend without `--renderer gpu`.
+pub fn window_backend(b: wgpu::Backend) -> bool {
+    matches!(b, wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12)
+}
+
+/// The backends of the adapter check (`WGPU_BACKEND` overrides, as in eframe): all of them,
+/// so that the log shows what the machine has.
+fn probe_backends() -> wgpu::Backends {
     wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL)
+}
+
+/// The backends eframe's wgpu may use for the window: OpenGL only when `allow_gl` (forced
+/// `gpu` mode). `WGPU_BACKEND` narrows them further.
+pub fn window_backends(allow_gl: bool) -> wgpu::Backends {
+    let allowed = if allow_gl { wgpu::Backends::PRIMARY | wgpu::Backends::GL } else { wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12 };
+    wgpu::Backends::from_env().unwrap_or(allowed) & allowed
 }
 
 /// Sort found adapters into [`Adapters`].
 pub fn summarize(infos: &[wgpu::AdapterInfo]) -> Adapters {
-    let list = |sw: bool| infos.iter().filter(|i| is_software(i) == sw).map(describe).collect::<Vec<_>>().join("; ");
-    if infos.iter().any(|i| !is_software(i)) {
-        Adapters::Hardware(list(false))
+    let list = |f: &dyn Fn(&wgpu::AdapterInfo) -> bool| infos.iter().filter(|i| f(i)).map(describe).collect::<Vec<_>>().join("; ");
+    let hardware = |i: &wgpu::AdapterInfo| !is_software(i) && window_backend(i.backend);
+    let hardware_gl = |i: &wgpu::AdapterInfo| !is_software(i) && !window_backend(i.backend);
+    if infos.iter().any(hardware) {
+        Adapters::Hardware(list(&hardware))
+    } else if infos.iter().any(hardware_gl) {
+        Adapters::OpenGlOnly(list(&hardware_gl))
     } else if infos.is_empty() {
         Adapters::None
     } else {
-        Adapters::SoftwareOnly(list(true))
+        Adapters::SoftwareOnly(list(&|i| is_software(i)))
     }
 }
 
 /// List the graphics adapters (no device is created; the same enumeration `tn devices` does).
 pub fn probe() -> Adapters {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: backends(),
+        backends: probe_backends(),
         flags: wgpu::InstanceFlags::from_build_config().with_env(),
         backend_options: wgpu::BackendOptions::from_env_or_default(),
         memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
         display: None,
     });
-    let adapters = pollster::block_on(instance.enumerate_adapters(backends()));
+    let adapters = pollster::block_on(instance.enumerate_adapters(probe_backends()));
     let infos: Vec<wgpu::AdapterInfo> = adapters.iter().map(|a| a.get_info()).collect();
     for i in &infos {
         diag::line(&format!("adapter check: {}{}", describe(i), if is_software(i) { " [software]" } else { "" }));
@@ -76,13 +97,22 @@ pub fn probe() -> Adapters {
     summarize(&infos)
 }
 
-/// eframe's wgpu configuration: our adapter choice ([`pick`]) and log lines.
-pub fn wgpu_options() -> WgpuConfiguration {
+/// eframe's wgpu configuration: the backends ([`window_backends`]), our adapter choice
+/// ([`pick`]) and log lines. `forced`: `gpu` mode was asked for, so OpenGL and software
+/// adapters may draw. Otherwise a window that only a software adapter could draw is refused
+/// (the app then starts again in `software` mode, which does the same work without a driver).
+pub fn wgpu_options(forced: bool) -> WgpuConfiguration {
+    let test = TestFail::from_env();
+    // the test switch draws on whatever there is (runners have only software adapters)
+    let allow_software = forced || test.is_some();
     let mut cfg = WgpuConfiguration::default();
     let WgpuSetup::CreateNew(ref mut create) = cfg.wgpu_setup else { return cfg };
-    create.native_adapter_selector = Some(Arc::new(|adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>| {
-        if std::env::var_os(TEST_FAIL_ENV).is_some_and(|v| v == "1") {
-            return Err(format!("{TEST_FAIL_ENV}=1: no adapter, on purpose"));
+    create.instance_descriptor.backends = window_backends(forced);
+    diag::line(&format!("window: wgpu backends {:?}", create.instance_descriptor.backends));
+    create.native_adapter_selector = Some(Arc::new(move |adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>| {
+        rescue::heartbeat();
+        if test == Some(TestFail::NoAdapter) {
+            return Err(format!("{TEST_FAIL_ENV}: no adapter, on purpose"));
         }
         // only adapters that can present to this window
         let usable: Vec<&wgpu::Adapter> = adapters.iter().filter(|a| surface.is_none_or(|s| a.is_surface_supported(s))).collect();
@@ -93,6 +123,8 @@ pub fn wgpu_options() -> WgpuConfiguration {
         }
         let infos: Vec<wgpu::AdapterInfo> = usable.iter().map(|a| a.get_info()).collect();
         match pick(&infos) {
+            Some(k) if !allow_software && is_software(&infos[k]) => Err(format!("only a software adapter can draw this window ({}); the CPU draws it better without a driver", describe(&infos[k]))),
+            Some(k) if !forced && !window_backend(infos[k].backend) => Err(format!("only {} can draw this window; OpenGL is not used unless --renderer gpu is given", describe(&infos[k]))),
             Some(k) => {
                 diag::line(&format!("window: adapter chosen {} (of {} that can present)", describe(&infos[k]), infos.len()));
                 Ok(usable[k].clone())
@@ -102,6 +134,7 @@ pub fn wgpu_options() -> WgpuConfiguration {
     }));
     let base = create.device_descriptor.clone();
     create.device_descriptor = Arc::new(move |adapter: &wgpu::Adapter| {
+        rescue::heartbeat();
         diag::line("window: requesting the device; then the surface is configured and the shaders compiled");
         base(adapter)
     });
@@ -140,7 +173,19 @@ mod tests {
         assert_eq!(pick(&[]), None);
 
         assert!(matches!(summarize(&[warp.clone(), iris.clone()]), Adapters::Hardware(s) if s.contains("Iris") && !s.contains("Basic")));
+        assert!(matches!(summarize(&[warp.clone(), info("Intel(R) HD Graphics 2500", T::IntegratedGpu, B::Gl)]), Adapters::OpenGlOnly(s) if s.starts_with("Gl ")));
         assert!(matches!(summarize(&[warp.clone()]), Adapters::SoftwareOnly(s) if s.contains("Basic Render Driver")));
         assert_eq!(summarize(&[]), Adapters::None);
+    }
+
+    #[test]
+    fn the_window_backends_leave_out_opengl_unless_forced() {
+        if std::env::var_os("WGPU_BACKEND").is_some() {
+            return; // the environment decides then
+        }
+        assert!(!window_backends(false).contains(wgpu::Backends::GL));
+        assert!(window_backends(false).contains(wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12));
+        assert!(window_backends(true).contains(wgpu::Backends::GL | wgpu::Backends::VULKAN));
+        assert!(window_backend(wgpu::Backend::Dx12) && !window_backend(wgpu::Backend::Gl));
     }
 }

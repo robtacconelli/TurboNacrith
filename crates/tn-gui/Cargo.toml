@@ -43,8 +43,9 @@ open = "5.3"
 trash = "5.4"
 
 [target.'cfg(windows)'.dependencies]
-# the drive list (GetLogicalDrives) and drive names; the crash note and message box (diag.rs)
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Time", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+# the drive list (GetLogicalDrives) and drive names; the crash note and message box (diag.rs);
+# the immediate end of a failed process (TerminateProcess, rescue.rs)
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Time", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

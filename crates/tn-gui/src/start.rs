@@ -3,9 +3,13 @@
 //! Drawing modes ([`Mode`]): `gpu` (eframe with wgpu) and `software` (the CPU draws into the
 //! window; no graphics API and no driver involved). The choice ([`choose`], [`with_adapters`]):
 //! - `--renderer <gpu|software>` or `TURBONACRITH_RENDERER` forces one;
-//! - a machine whose only graphics adapters are software rasterisers (WARP, llvmpipe) gets
-//!   `software`: it does the same work on the CPU without the driver stack;
-//! - otherwise `gpu`, unless it crashed at start before (below).
+//! - `gpu` only when a hardware adapter on Vulkan, Metal or DirectX 12 exists. The window is
+//!   never drawn through OpenGL unless `gpu` is forced: wgpu's OpenGL backend on an old driver
+//!   (an Intel HD Graphics 2500 with an OpenGL 4.0 driver from 2013, Windows 11) hung in the
+//!   first frame and then panicked. A machine whose only hardware path is OpenGL, or whose
+//!   adapters are all software rasterisers (WARP, llvmpipe), gets `software`: the CPU draws
+//!   the window without any driver;
+//! - and not `gpu` if it crashed at start before (below).
 //!
 //! A crash inside a graphics driver (an access violation) cannot be caught by the app. So:
 //! - at start the app writes a marker file naming the drawing mode it tries
@@ -27,13 +31,15 @@ pub const CONFIRM_SECS: f64 = 10.0;
 /// Set by a start whose `gpu` window failed before drawing, for the `software` start it runs.
 pub const NOTICE_ENV: &str = "TURBONACRITH_START_NOTICE";
 
-/// Whether this process has presented a frame (set at the start of the second frame).
-pub static PRESENTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Until the start is confirmed the window draws at least this often (seconds), so that the
+/// start-up watchdog (`rescue.rs`) can tell a hung window from an idle one.
+pub const START_TICK_SECS: f64 = 1.0;
 
 /// How the window is drawn, best first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// eframe with wgpu: Vulkan, Metal, DirectX 12 or OpenGL, on the adapter `gfx::pick` takes
+    /// eframe with wgpu: Vulkan, Metal or DirectX 12 (OpenGL only when forced), on the adapter
+    /// `gfx::pick` takes
     Gpu,
     /// drawn by the CPU into the window (softbuffer; no graphics API, no driver)
     Software,
@@ -154,23 +160,28 @@ pub fn choose(forced: Option<Mode>, avoid: &[Mode], failed: Option<&FailedStart>
 /// What the adapter check before the window found (see `gfx::probe`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Adapters {
-    /// at least one hardware adapter (its description)
+    /// at least one hardware adapter on Vulkan, Metal or DirectX 12 (their descriptions)
     Hardware(String),
+    /// hardware only through OpenGL (the OpenGL adapters' descriptions)
+    OpenGlOnly(String),
     /// only software rasterisers (their descriptions)
     SoftwareOnly(String),
     /// none at all
     None,
 }
 
-/// Apply the adapter check: without a hardware adapter, `gpu` becomes `software` (unless forced).
+/// Apply the adapter check: without a hardware adapter on Vulkan, Metal or DirectX 12, `gpu`
+/// becomes `software` (unless forced).
 pub fn with_adapters(c: Choice, forced: bool, a: &Adapters) -> Choice {
     if forced || c.mode != Mode::Gpu {
         return c;
     }
+    let software = |reason: String| Choice { mode: Mode::Software, reason, notice: c.notice.clone() };
     match a {
-        Adapters::Hardware(_) => c,
-        Adapters::SoftwareOnly(names) => Choice { mode: Mode::Software, reason: format!("only software graphics adapters ({names}): the CPU draws the window"), notice: c.notice },
-        Adapters::None => Choice { mode: Mode::Software, reason: "no graphics adapter found: the CPU draws the window".to_string(), notice: c.notice },
+        Adapters::Hardware(_) => c.clone(),
+        Adapters::OpenGlOnly(names) => software(format!("only an OpenGL device can draw: {names}; the window is not drawn through OpenGL unless --renderer gpu is given, so the CPU draws it")),
+        Adapters::SoftwareOnly(names) => software(format!("only software graphics adapters ({names}): the CPU draws the window")),
+        Adapters::None => software("no graphics adapter found: the CPU draws the window".to_string()),
     }
 }
 
@@ -208,22 +219,21 @@ impl FrameWatch {
     /// Called at the start of every frame with the seconds since the app started.
     pub fn frame(&mut self, t: f64) -> FrameActions {
         self.frames += 1;
+        crate::rescue::frame_started(self.frames, t);
         let mut a = FrameActions { first: self.frames == 1, ..FrameActions::default() };
         if self.frames <= 2 {
             a.repaint_after = Some(0.0);
         }
         if self.frames == 2 {
             self.presented_at = Some(t);
-            PRESENTED.store(true, std::sync::atomic::Ordering::SeqCst);
             crate::diag::line(&format!("first frame presented ({} mode; the second frame has started)", self.mode.name()));
         }
-        if let Some(p) = self.presented_at {
-            if !self.confirmed {
-                if t - p >= CONFIRM_SECS {
-                    self.confirm("the window has been up for a while");
-                } else {
-                    a.repaint_after = Some(a.repaint_after.unwrap_or(f64::MAX).min(CONFIRM_SECS - (t - p)));
-                }
+        if !self.confirmed {
+            match self.presented_at {
+                Some(p) if t - p >= CONFIRM_SECS => self.confirm("the window has been up for a while"),
+                // a frame every second until then (the start-up watchdog), and one at the time
+                Some(p) => a.repaint_after = Some(a.repaint_after.unwrap_or(f64::MAX).min(CONFIRM_SECS - (t - p)).min(START_TICK_SECS)),
+                None => a.repaint_after = Some(a.repaint_after.unwrap_or(f64::MAX).min(START_TICK_SECS)),
             }
         }
         if let Some(e) = self.exit_after {
@@ -240,6 +250,7 @@ impl FrameWatch {
 
     fn confirm(&mut self, why: &str) {
         self.confirmed = true;
+        crate::rescue::confirmed();
         if let Some(d) = &self.dir {
             clear_marker(d);
         }
@@ -277,6 +288,7 @@ pub fn forced_mode(args: &[String], env: Option<String>) -> Result<Option<Mode>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui_wgpu::wgpu;
 
     #[test]
     fn names_round_trip_and_chain_order() {
@@ -339,6 +351,45 @@ mod tests {
         assert_eq!(with_adapters(c, false, &hw).mode, Mode::Software);
     }
 
+    fn info(name: &str, t: wgpu::DeviceType, b: wgpu::Backend) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo { name: name.into(), ..wgpu::AdapterInfo::new(t, b) }
+    }
+
+    #[test]
+    fn opengl_alone_does_not_draw_the_window() {
+        use crate::gfx::summarize;
+        use wgpu::{Backend as B, DeviceType as T};
+        let best = || choose(None, &[], None);
+        // the PC of the field report: WARP on DirectX 12, the Intel HD Graphics 2500 on OpenGL 4.0
+        let warp = info("Microsoft Basic Render Driver", T::Cpu, B::Dx12);
+        let hd2500 = info("Intel(R) HD Graphics 2500", T::IntegratedGpu, B::Gl);
+        let a = summarize(&[warp.clone(), hd2500.clone()]);
+        assert!(matches!(&a, Adapters::OpenGlOnly(s) if s.contains("HD Graphics 2500") && !s.contains("Basic")), "{a:?}");
+        let c = with_adapters(best(), false, &a);
+        assert_eq!(c.mode, Mode::Software);
+        assert!(c.reason.starts_with("only an OpenGL device can draw: Gl \"Intel(R) HD Graphics 2500\""), "{}", c.reason);
+        // OpenGL alone
+        let c = with_adapters(best(), false, &summarize(&[hd2500.clone()]));
+        assert_eq!(c.mode, Mode::Software);
+        // a Vulkan hardware adapter draws
+        let vk = info("NVIDIA GeForce RTX 5060", T::DiscreteGpu, B::Vulkan);
+        assert_eq!(with_adapters(best(), false, &summarize(&[vk.clone()])).mode, Mode::Gpu);
+        // DirectX 12 and Metal hardware too, also next to OpenGL
+        let dx = info("Intel(R) Iris(R) Plus Graphics", T::IntegratedGpu, B::Dx12);
+        let mtl = info("Apple M2", T::IntegratedGpu, B::Metal);
+        let a = summarize(&[warp.clone(), hd2500.clone(), dx.clone()]);
+        assert!(matches!(&a, Adapters::Hardware(s) if s.contains("Iris") && !s.contains("2500")), "{a:?}");
+        assert_eq!(with_adapters(best(), false, &a).mode, Mode::Gpu);
+        assert_eq!(with_adapters(best(), false, &summarize(&[mtl])).mode, Mode::Gpu);
+        // llvmpipe on OpenGL and lavapipe on Vulkan are software
+        let llvm_gl = info("llvmpipe (LLVM 20.1.2, 256 bits)", T::Cpu, B::Gl);
+        let lvp = info("llvmpipe (LLVM 20.1.2, 256 bits)", T::Cpu, B::Vulkan);
+        assert!(matches!(summarize(&[llvm_gl, lvp]), Adapters::SoftwareOnly(_)));
+        // forced gpu keeps gpu (OpenGL then draws)
+        let forced = choose(Some(Mode::Gpu), &[], None);
+        assert_eq!(with_adapters(forced, true, &summarize(&[warp, hd2500])).mode, Mode::Gpu);
+    }
+
     #[test]
     fn the_marker_goes_once_the_window_has_been_up() {
         let dir = crate::testutil::temp_dir("start-watch");
@@ -352,7 +403,9 @@ mod tests {
         assert_eq!(w.presented_at, Some(0.2));
         assert_eq!(a.repaint_after, Some(0.0));
         let a = w.frame(3.2);
-        assert!((a.repaint_after.unwrap() - (CONFIRM_SECS - 3.0)).abs() < 1e-9, "{a:?}");
+        assert_eq!(a.repaint_after, Some(START_TICK_SECS), "a frame every second until confirmed");
+        let a = w.frame(CONFIRM_SECS - 0.3);
+        assert!((a.repaint_after.unwrap() - 0.5).abs() < 1e-9, "{a:?}");
         assert!(read_marker(&dir).is_some(), "not yet");
         let a = w.frame(0.2 + CONFIRM_SECS);
         assert!(w.confirmed);
@@ -372,7 +425,7 @@ mod tests {
         let a = w.frame(1.0);
         assert!(!a.close);
         let a = w.frame(2.0);
-        assert!((a.repaint_after.unwrap() - 3.0).abs() < 1e-9);
+        assert_eq!(a.repaint_after, Some(START_TICK_SECS));
         assert!(w.frame(5.0).close);
         assert!(!w.frame(5.1).close, "only once");
         assert!(read_marker(&dir).is_some());

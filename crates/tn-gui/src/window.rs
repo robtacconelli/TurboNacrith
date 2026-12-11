@@ -4,6 +4,7 @@
 //! presented frame to tell a drawn window from a blank one (the start test does that).
 
 use crate::diag;
+use crate::rescue::{self, TestFail};
 use crate::start::{FrameWatch, Mode};
 use crate::ui::Gui;
 use egui::Context;
@@ -31,6 +32,8 @@ pub struct Window {
     /// told to the user once the window is up (the previous start crashed)
     notice: Option<String>,
     check: Check,
+    /// the test switch `TURBONACRITH_GUI_TEST_GPU_FAIL` (gpu mode only), until it has struck
+    test_fail: Option<TestFail>,
 }
 
 /// The line that says a frame was drawn: `distinct` colours among the sampled pixels. A window
@@ -48,7 +51,42 @@ pub fn distinct_colours(pixels: &[egui::Color32]) -> usize {
 impl Window {
     pub fn new(gui: Gui, watch: FrameWatch, started: Instant, notice: Option<String>) -> Window {
         let check = if watch.mode == Mode::Software || std::env::var_os(CHECK_ENV).is_some_and(|v| v == "1") { Check::Pending } else { Check::Off };
-        Window { gui, watch, started, notice, check }
+        let test_fail = if watch.mode == Mode::Gpu { TestFail::from_env().filter(|t| t.at().is_some()) } else { None };
+        Window { gui, watch, started, notice, check, test_fail }
+    }
+
+    /// The test switch strikes at its time (gpu mode): a panic, a hang or a lost device.
+    fn test_failure(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        let Some(t) = self.test_fail else { return };
+        let now = self.started.elapsed().as_secs_f64();
+        let at = t.at().unwrap_or(f64::MAX);
+        if now < at {
+            // an idle window draws nothing: a frame at that time
+            ctx.request_repaint_after(Duration::from_secs_f64(at - now));
+            return;
+        }
+        self.test_fail = None;
+        let what = format!("{} at {now:.2} s, frame {}", rescue::TEST_FAIL_ENV, self.watch.frames);
+        match t {
+            TestFail::Panic(_) => {
+                diag::line(&format!("{what}: a panic on purpose"));
+                rescue::simulated_gpu_panic(&format!("simulated graphics failure ({what})"));
+            }
+            TestFail::Hang(_) => {
+                diag::line(&format!("{what}: the UI thread stops on purpose"));
+                loop {
+                    std::thread::sleep(Duration::from_secs(3600));
+                }
+            }
+            TestFail::Lost(_) => match frame.wgpu_render_state() {
+                Some(rs) => {
+                    diag::line(&format!("{what}: destroying the window's wgpu device on purpose"));
+                    rs.device.destroy();
+                }
+                None => diag::line(&format!("{what}: no wgpu device to destroy")),
+            },
+            TestFail::NoAdapter => {}
+        }
     }
 
     /// Before drawing: the frame bookkeeping. `what` describes the renderer (first frame only).
@@ -78,16 +116,25 @@ impl Window {
     fn after_exit(&mut self) {
         self.watch.exit();
         self.gui.app.shutdown();
+        // the window is closing: what is left is the teardown of the renderer, which must not
+        // keep the process (and maybe its window) alive on a sick driver
+        rescue::end_within(rescue::CLOSE_SECS, 0);
     }
 }
 
 impl eframe::App for Window {
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // eframe runs this also for a hidden or minimized window: the UI thread is alive
+        rescue::heartbeat();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.before(&ctx, || match frame.wgpu_render_state() {
             Some(rs) => format!("gpu mode, wgpu {} , surface format {:?}", crate::gfx::describe(&rs.adapter.get_info()), rs.target_format),
             None => "gpu mode, no wgpu render state".to_string(),
         });
+        self.test_failure(&ctx, frame);
         // the pixel check: egui-wgpu reads a rendered frame back and calls us with it
         if self.check == Check::Pending && self.watch.frames >= 3 {
             ctx.request_screenshot(|img| diag::line(&check_line(img.width(), img.height(), distinct_colours(img.pixels()))));
