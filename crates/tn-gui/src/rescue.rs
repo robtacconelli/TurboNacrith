@@ -384,8 +384,8 @@ mod tests {
 
     #[test]
     fn graphics_panics_by_location() {
-        assert!(graphics_panic(r"C:\Users\x\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wgpu-core-31.0.1\src\instance.rs:904"));
-        assert!(graphics_panic("/home/x/.cargo/registry/src/i/wgpu-31.0.1/src/backend/wgpu_core.rs:1234"));
+        assert!(graphics_panic(r"D:\a\cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wgpu-core-31.0.1\src\instance.rs:904"));
+        assert!(graphics_panic("/build/cargo/registry/src/i/wgpu-31.0.1/src/backend/wgpu_core.rs:1234"));
         assert!(graphics_panic("vendor/egui-wgpu/src/winit.rs:700"));
         assert!(!graphics_panic("crates/tn-gui/src/app.rs:120"));
         assert!(!graphics_panic("/rustc/abc/library/core/src/option.rs:1"));
